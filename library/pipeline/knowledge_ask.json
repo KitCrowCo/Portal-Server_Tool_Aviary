@@ -8,7 +8,8 @@
     "knowledge_query",
     "knowledge_add"
    ],
-   "about": "the knowledge group that is asked and added to"
+   "about": "the knowledge group that is asked. Several may be asked together: each answers from what it holds, and the answers are given one under the other.",
+   "many": true
   }
  },
  "steps": [
@@ -30,7 +31,8 @@
     },
     "give": {
      "answer": "text"
-    }
+    },
+    "all": true
    }
   }
  ],

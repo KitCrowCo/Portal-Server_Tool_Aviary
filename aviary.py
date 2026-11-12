@@ -3,7 +3,7 @@ What it holds: a library (pipelines, binding profiles, providers, anything else 
 Use: rid = await AVIARY.start("pipeline id" or a plan, inputs, owner=..., profiles=[binding profile ids], pins={role: binding}); AVIARY.view(rid); AVIARY.director.stop / decide; await AVIARY.go(rid)."""
 import json
 from pathlib import Path
-from . import plan as P, roles, steps, providers   # providers: also for callers that show what a provider offers
+from . import plan as P, roles, steps, providers, access   # providers: also for callers that show what a provider offers
 from .library import Library
 from .director import Director
 from .measure import Measure
@@ -19,6 +19,7 @@ class Aviary:
         self.director = Director(Path(data) / "runs", self.types, lane=self._lane, on_restart=on_restart)
         providers.translator = lambda tid: self.lib.get("translator", tid)
         self.director.aviary, self.bi = self, None   # bi: the portal's built-in parts (file manager, proposed-change store), set when Aviary runs inside a portal
+        self.access = access   # pools: named sets of what providers hold, and who may use what (access.py); roles.place asks it for every run
         self.schedule = Schedule(self, Path(data))   # saved set-ups started by the clock (schedule.py)
         self.measure = Measure(Path(data) / "measure.db", self.director)   # the runs and what their steps measured, as rows: filled from the run folders, asked by whoever shows or plans (measure.py)
 
@@ -33,8 +34,8 @@ class Aviary:
         for role, need in (run.plan.get("roles") or {}).items():
             cands, pin = roles.candidates(self.lib, role, run.meta.get("profiles", [])), (run.meta.get("pins") or {}).get(role)
             if need.get("optional") and not cands and not pin: continue   # an optional role nobody filled stays empty: the steps that use it give nothing, and the rest goes on
-            bound[role] = await roles.place(self.lib, role, need, cands, pin, roles.facts(need, start, run.meta.get("case")))
-        self.director.caps.update({b["lane"]: int(b.get("streams", 1)) for b in bound.values()})
+            bound[role] = await roles.place(self.lib, role, need, cands, pin, roles.facts(need, start, run.meta.get("case")), owner=run.meta.get("owner", ""))
+        self.director.caps.update({x["lane"]: int(x.get("streams", 1)) for b in bound.values() for x in (b, *b.get("also", []))})
         run.meta["bound"] = bound
 
     async def start(self, plan, inputs: dict = None, owner: str = "", profiles: list = (), pins: dict = None, priority: int = 0, watch=None, may: list = (), case: dict = None) -> str:
@@ -50,7 +51,7 @@ class Aviary:
         It belongs to the parent's owner, uses the parent's profiles and pins, and reports to whoever watches the parent. roles: {its role: the parent's role that fills it}, where the names differ."""
         if rid not in self.director.runs:
             self.director.create(plan, inputs, parent.meta.get("owner", ""), parent.meta.get("priority", 0), rid=rid)
-            same = {r: {k: parent.meta["bound"][mine][k] for k in ("provider", "asset")} for r, mine in (roles or {}).items()}
+            same = {r: {k: parent.meta["bound"][mine][k] for k in ("provider", "asset", "also") if k in parent.meta["bound"][mine]} for r, mine in (roles or {}).items()}
             self.director.runs[rid].meta.update(profiles=parent.meta.get("profiles", []), pins={**parent.meta.get("pins", {}), **same}, parent=parent.id, may=parent.meta.get("may", []), case=parent.meta.get("case", {}))
         child = self.director.runs[rid]
         if parent.emit not in child.watchers: child.watchers.append(parent.emit)

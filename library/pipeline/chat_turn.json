@@ -49,6 +49,12 @@
    "label": "Thinking",
    "type": "boolean",
    "default": false
+  },
+  "session": {
+   "label": "Cache session",
+   "default": "",
+   "internal": true,
+   "hint": "Names the model's kept state for this piece of work, so a machine that keeps such state (the llama program's KV ring) continues from it instead of reading everything again. A conversation gives its own id."
   }
  },
  "steps": [
@@ -105,7 +111,8 @@
    "id": "answer",
    "type": "capability",
    "needs": [
-    "framed"
+    "framed",
+    "session"
    ],
    "gives": [
     "text",
@@ -117,7 +124,10 @@
     "capability": "chat",
     "body": {
      "messages": "{framed}",
-     "think": "{think}"
+     "think": "{think}",
+     "options": {
+      "cache_session": "{session}"
+     }
     },
     "give": {
      "text": "text",

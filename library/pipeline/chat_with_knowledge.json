@@ -26,8 +26,9 @@
     "knowledge_query",
     "knowledge_add"
    ],
-   "about": "the knowledge group asked first - optional: left empty, the answer is written without it",
-   "optional": true
+   "about": "the knowledge group whose passages the answer is written from. Several may be used together. Optional: left empty, the answer is written without any.",
+   "optional": true,
+   "many": true
   }
  },
  "params": {
@@ -64,6 +65,12 @@
    "of": "library",
    "default": {},
    "hint": "What the program behind the group takes for a question. Left empty, an option is not sent and the program's own default holds."
+  },
+  "session": {
+   "label": "Cache session",
+   "default": "",
+   "internal": true,
+   "hint": "Names the model's kept state for this piece of work, so a machine that keeps such state (the llama program's KV ring) continues from it instead of reading everything again. A conversation gives its own id."
   }
  },
  "steps": [
@@ -114,7 +121,8 @@
     },
     "give": {
      "found": "text"
-    }
+    },
+    "all": true
    }
   },
   {
@@ -171,7 +179,8 @@
    "id": "answer",
    "type": "capability",
    "needs": [
-    "framed"
+    "framed",
+    "session"
    ],
    "gives": [
     "text",
@@ -183,7 +192,10 @@
     "capability": "chat",
     "body": {
      "messages": "{framed}",
-     "think": "{think}"
+     "think": "{think}",
+     "options": {
+      "cache_session": "{session}"
+     }
     },
     "give": {
      "text": "text",

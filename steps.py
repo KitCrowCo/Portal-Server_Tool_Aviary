@@ -17,16 +17,27 @@ def _empty(ctx, config: dict) -> bool:
 
 async def capability(config: dict, inputs: dict, ctx) -> dict:
     """Any capability, through a role. config: {"role", "capability", "body": the request ({key} filled from inputs), "give": {name: part of the answer}}.
-    Parts: text, thinking, tool_calls, result (and result.<field>), usage (and usage.<field>), seconds, job. While it works, what the provider reports is passed to whoever watches the run (ctx.run.emit). The binding's own body values come first, the step's over them; the asset is the binding's.
+    Parts: text, thinking, tool_calls, result (and result.<field>), usage (and usage.<field>), seconds, job. "all": true - where the role holds several assets (its binding's "also"), every one is asked and the answers are joined. While it works, what the provider reports is passed to whoever watches the run (ctx.run.emit). The binding's own body values come first, the step's over them ("options" joined key by key, so a binding's context size and a step's cache session both hold); the asset is the binding's.
     "detached": true - the work goes on at the provider even if Aviary stops, and a run picked up later joins it there instead of asking twice. For long work; a short answer someone is waiting on does not need it."""
     if _empty(ctx, config): return {name: None for name in config.get("give") or {"text": "text"}}
-    b, p = _bound(ctx, config["role"])
-    t0 = time.time()
-    rid, body = f"""{ctx.run.id}.{ctx.step["id"]}""", {**b.get("body", {}), **P.render(config.get("body") or {}, inputs), **({"model": b["asset"]} if b.get("asset") and config.get("model", True) else {})}   # "model": false - asked of the role's provider without naming its asset (a program that is not a model, like a prompt encoder beside an image model)
-    out = await (providers.run_detached(p, config["capability"], body, rid) if config.get("detached") else providers.run(p, config["capability"], body, rid, on_event=lambda ev: ctx.run.emit(ctx.step, ev)))
-    out["seconds"] = round(time.time() - t0, 3)
-    ctx.run.note("work", step=ctx.step["id"], role=config["role"], capability=config["capability"], provider=p["id"], asset=b.get("asset", ""), usage=out.get("usage") or {})   # where the work was done and what the provider reported of it, kept with the run whatever the plan gives or keeps: the source of measure.py's rows
-    return {name: _dig(out, part) for name, part in (config.get("give") or {"text": "text"}).items()}
+    first, lib = ctx.run.meta["bound"][config["role"]], ctx.director.aviary.lib
+    async def one(b: dict, n: int) -> dict:
+        p, t0 = lib.get("provider", b["provider"]), time.time()
+        mine = P.render(config.get("body") or {}, inputs)
+        rid, body = f"""{ctx.run.id}.{ctx.step["id"]}""" + (f"+{n}" if n else ""), {**b.get("body", {}), **mine, **({"options": {**b["body"]["options"], **mine["options"]}} if isinstance(b.get("body", {}).get("options"), dict) and isinstance(mine.get("options"), dict) else {}), **({"model": b["asset"]} if b.get("asset") and config.get("model", True) else {})}   # "model": false - asked of the role's provider without naming its asset (a program that is not a model, like a prompt encoder beside an image model)
+        out = await (providers.run_detached(p, config["capability"], body, rid) if config.get("detached") else providers.run(p, config["capability"], body, rid, on_event=lambda ev: ctx.run.emit(ctx.step, ev)))
+        out["seconds"] = round(time.time() - t0, 3)
+        ctx.run.note("work", step=ctx.step["id"], role=config["role"], capability=config["capability"], provider=p["id"], asset=b.get("asset", ""), usage=out.get("usage") or {})   # where the work was done and what the provider reported of it, kept with the run whatever the plan gives or keeps: the source of measure.py's rows
+        return out
+    give = config.get("give") or {"text": "text"}
+    if not (config.get("all") and first.get("also")): return {name: _dig(out, part) for out in [await one(first, 0)] for name, part in give.items()}
+    used = [first, *first["also"]]   # "all": true - the same asked of every asset the role holds, at once; texts are joined under each asset's name, lists are joined, anything else is given as a list in the role's order
+    outs = await asyncio.gather(*(one(b, n) for n, b in enumerate(used)))
+    def joined(part: str):
+        vals = [_dig(o, part) for o in outs]
+        if all(isinstance(v, str) or v is None for v in vals): return "\n\n".join(f"""[from {b["asset"]}]\n{v}""" for b, v in zip(used, vals) if v)
+        return [x for v in vals for x in v] if all(isinstance(v, list) for v in vals) else vals
+    return {name: joined(part) for name, part in give.items()}
 
 async def describe(config: dict, inputs: dict, ctx) -> dict:
     """What a role's provider says about itself. config: {"role", "verbs": [describe | state | memory | modules | offer | assets | interface], "give": name}."""
