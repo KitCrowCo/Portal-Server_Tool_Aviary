@@ -25,6 +25,7 @@ async def capability(config: dict, inputs: dict, ctx) -> dict:
     rid, body = f"""{ctx.run.id}.{ctx.step["id"]}""", {**b.get("body", {}), **P.render(config.get("body") or {}, inputs), **({"model": b["asset"]} if b.get("asset") and config.get("model", True) else {})}   # "model": false - asked of the role's provider without naming its asset (a program that is not a model, like a prompt encoder beside an image model)
     out = await (providers.run_detached(p, config["capability"], body, rid) if config.get("detached") else providers.run(p, config["capability"], body, rid, on_event=lambda ev: ctx.run.emit(ctx.step, ev)))
     out["seconds"] = round(time.time() - t0, 3)
+    ctx.run.note("work", step=ctx.step["id"], role=config["role"], capability=config["capability"], provider=p["id"], asset=b.get("asset", ""), usage=out.get("usage") or {})   # where the work was done and what the provider reported of it, kept with the run whatever the plan gives or keeps: the source of measure.py's rows
     return {name: _dig(out, part) for name, part in (config.get("give") or {"text": "text"}).items()}
 
 async def describe(config: dict, inputs: dict, ctx) -> dict:

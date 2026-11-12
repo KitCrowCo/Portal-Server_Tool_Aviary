@@ -44,6 +44,13 @@
    "label": "Thinking",
    "type": "boolean",
    "default": false
+  },
+  "options": {
+   "label": "The knowledge group's own options",
+   "type": "options",
+   "of": "library",
+   "default": {},
+   "hint": "What the program behind the group takes for a question. Left empty, an option is not sent and the program's own default holds."
   }
  },
  "steps": [
@@ -62,10 +69,25 @@
    }
   },
   {
+   "id": "opts",
+   "type": "expr",
+   "needs": [
+    "options"
+   ],
+   "gives": [
+    "find_options"
+   ],
+   "config": {
+    "expr": "{**options, 'only_need_context': True}",
+    "give": "find_options"
+   }
+  },
+  {
    "id": "find",
    "type": "capability",
    "needs": [
-    "question"
+    "question",
+    "find_options"
    ],
    "gives": [
     "found"
@@ -75,9 +97,7 @@
     "capability": "knowledge_query",
     "body": {
      "query": "{question}",
-     "options": {
-      "only_need_context": true
-     }
+     "options": "{find_options}"
     },
     "give": {
      "found": "text"

@@ -1,11 +1,12 @@
 """aviary.py - Aviary, the portal's AI work tool: carries out plans for anyone in the portal that wants AI work done, and has no pages of its own.
-What it holds: a library (pipelines, binding profiles, providers, anything else kept as JSON objects), a director for the runs, and the step types. Other tools and modules add step types (AVIARY.types) and shipped library folders (AVIARY.lib.shipped).
+What it holds: a library (pipelines, binding profiles, providers, anything else kept as JSON objects), a director for the runs, the step types, and what the runs measured as rows (AVIARY.measure, measure.py). Other tools and modules add step types (AVIARY.types) and shipped library folders (AVIARY.lib.shipped).
 Use: rid = await AVIARY.start("pipeline id" or a plan, inputs, owner=..., profiles=[binding profile ids], pins={role: binding}); AVIARY.view(rid); AVIARY.director.stop / decide; await AVIARY.go(rid)."""
 import json
 from pathlib import Path
 from . import plan as P, roles, steps, providers   # providers: also for callers that show what a provider offers
 from .library import Library
 from .director import Director
+from .measure import Measure
 from .providers import ProviderError
 
 TOOL_META = {"label": "Aviary", "icon": "&#x2699;", "description": "Carries out pipelines: plans as data, roles bound to providers, runs that can be picked up"}
@@ -17,6 +18,7 @@ class Aviary:
         self.director = Director(Path(data) / "runs", self.types, lane=self._lane, on_restart=on_restart)
         providers.translator = lambda tid: self.lib.get("translator", tid)
         self.director.aviary, self.bi = self, None   # bi: the portal's built-in parts (file manager, proposed-change store), set when Aviary runs inside a portal
+        self.measure = Measure(Path(data) / "measure.db", self.director)   # the runs and what their steps measured, as rows: filled from the run folders, asked by whoever shows or plans (measure.py)
 
     def _lane(self, run, step: dict): return (run.meta.get("bound", {}).get((step.get("config") or {}).get("role")) or {}).get("lane")
 
