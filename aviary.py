@@ -7,6 +7,7 @@ from . import plan as P, roles, steps, providers   # providers: also for callers
 from .library import Library
 from .director import Director
 from .measure import Measure
+from .schedule import Schedule
 from .providers import ProviderError
 
 TOOL_META = {"label": "Aviary", "icon": "&#x2699;", "description": "Carries out pipelines: plans as data, roles bound to providers, runs that can be picked up"}
@@ -18,7 +19,10 @@ class Aviary:
         self.director = Director(Path(data) / "runs", self.types, lane=self._lane, on_restart=on_restart)
         providers.translator = lambda tid: self.lib.get("translator", tid)
         self.director.aviary, self.bi = self, None   # bi: the portal's built-in parts (file manager, proposed-change store), set when Aviary runs inside a portal
+        self.schedule = Schedule(self, Path(data))   # saved set-ups started by the clock (schedule.py)
         self.measure = Measure(Path(data) / "measure.db", self.director)   # the runs and what their steps measured, as rows: filled from the run folders, asked by whoever shows or plans (measure.py)
+
+    def status(self, kind: str, oid: str) -> str: return self.schedule.status(oid) if kind == "schedule" else ""   # what a library object is doing now, for the kinds that do something by themselves
 
     def _lane(self, run, step: dict): return (run.meta.get("bound", {}).get((step.get("config") or {}).get("role")) or {}).get("lane")
 
@@ -100,5 +104,6 @@ def init_module(env):
     AVIARY = Aviary(Path(env["data_dir"]), [Path(__file__).parent / "library"])
     AVIARY.bi = env["tools"]["built_ins"]
     env["register_startup"](AVIARY.open)
+    env["register_startup"](AVIARY.schedule.loop)
     print(f"""[aviary] ready | shipped pipelines: {sorted(f.stem for f in (Path(__file__).parent / "library" / "pipeline").glob("*.json")) or "NONE - expected in " + str(Path(__file__).parent / "library" / "pipeline")}""")
     for f in AVIARY.lib.stale(): print(f"--- aviary: {f} is retired (no longer shipped) and ignored; it can be deleted ---")

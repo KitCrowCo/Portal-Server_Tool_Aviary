@@ -35,6 +35,19 @@
    "label": "Conversation so far",
    "type": "list"
   },
+  "prompt": {
+   "label": "Prompt",
+   "pick": "prompt",
+   "default": "",
+   "hint": "A prompt kept in the library, put before the standing instructions."
+  },
+  "contexts": {
+   "label": "Contexts",
+   "pick": "context",
+   "many": true,
+   "default": [],
+   "hint": "Contexts kept in the library, added after the prompt."
+  },
   "system": {
    "label": "Standing instructions",
    "default": "",
@@ -105,18 +118,52 @@
    }
   },
   {
+   "id": "know",
+   "type": "texts",
+   "needs": [
+    "contexts",
+    "system"
+   ],
+   "gives": [
+    "background"
+   ],
+   "config": {
+    "kind": "context",
+    "ids": "{contexts}",
+    "after": "{system}",
+    "give": "background"
+   }
+  },
+  {
+   "id": "stand",
+   "type": "texts",
+   "needs": [
+    "prompt",
+    "background"
+   ],
+   "gives": [
+    "standing"
+   ],
+   "config": {
+    "kind": "prompt",
+    "ids": "{prompt}",
+    "after": "{background}",
+    "give": "standing"
+   }
+  },
+  {
    "id": "frame",
    "type": "expr",
    "needs": [
     "messages",
-    "system",
+    "standing",
     "found"
    ],
    "gives": [
     "framed"
    ],
    "config": {
-    "expr": "([{'role': 'system', 'content': (system + '\\n\\n' if system else '') + ('What the knowledge group holds on this:\\n' + str(found) if found else '')}] if system or found else []) + messages",
+    "expr": "([{'role': 'system', 'content': (standing + '\\n\\n' if standing else '') + ('What the knowledge group holds on this:\\n' + str(found) if found else '')}] if standing or found else []) + messages",
     "give": "framed"
    }
   },

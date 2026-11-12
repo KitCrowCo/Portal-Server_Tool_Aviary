@@ -48,6 +48,77 @@ async def shape(config: dict, inputs: dict, ctx) -> dict:
     """Values built from inputs, no work done. config: {"set": {name: template}}."""
     return P.render(config["set"], inputs)
 
+# --- agent: a model that works in rounds and may call pipelines as its tools ---
+
+_JSON_TYPES = {"integer": "integer", "number": "number", "boolean": "boolean", "list": "array", "items": "array", "object": "object", "options": "object"}
+_CALL = re.compile(r"```(?:json|tool)?\s*(\{.*?\})\s*```", re.DOTALL)
+
+def _tool(eng, spec) -> dict:
+    """One tool an agent may call: a pipeline of the library. spec: its id, or {"pipeline": id, "name": what the model calls it, "about": what it is told it does, "fixed": {input: value the plan sets and the model does not see}, "give": [which of its results go back]}. What goes back by default is what the pipeline's last step gives."""
+    spec = {"pipeline": spec} if isinstance(spec, str) else spec
+    plan, fixed = eng.lib.get("pipeline", spec["pipeline"]), spec.get("fixed") or {}
+    props = {k: {"type": _JSON_TYPES.get(p.get("type"), "string"), "description": " ".join(x for x in (p.get("label", ""), p.get("hint", "")) if x)} for k, p in (plan.get("params") or {}).items() if k not in fixed}
+    return {"name": spec.get("name") or spec["pipeline"], "plan": plan, "fixed": fixed, "give": spec.get("give") or plan["steps"][-1].get("gives", []), "schema": {"type": "function", "function": {"name": spec.get("name") or spec["pipeline"], "description": spec.get("about") or plan.get("objective") or plan.get("name", ""), "parameters": {"type": "object", "properties": props, "required": [k for k, p in (plan.get("params") or {}).items() if k not in fixed and "default" not in p]}}}}
+
+def _written_calls(text: str, tools: dict) -> list:
+    """Tool calls a model wrote into its answer instead of making them the program's way: a fenced JSON object {"tool": name, "arguments": {...}} per call. Only names that are tools count; anything else in the text is left alone."""
+    out = []
+    for m in _CALL.finditer(text or ""):
+        try: d = json.loads(m.group(1))
+        except ValueError: continue
+        if isinstance(d, dict) and d.get("tool") in tools: out.append({"name": d["tool"], "arguments": d.get("arguments") or {}})
+    return out
+
+async def agent(config: dict, inputs: dict, ctx) -> dict:
+    """A model working in rounds: it answers, or calls tools; each call is a run of a library pipeline (a real run, named after this step), whose results go back to it; until it answers without calling anything.
+    config: {"role", "messages": template of the conversation so far, "system": template (optional), "tools": [see _tool] or a template giving that list, "rounds": the most rounds (40), "written": true to also tell the model how to write a call into its text and to read such calls (for models and programs without tool calling of their own), "result_chars": how much of one result goes back (20000), "body": more for each request, "give": {name: part}}.
+    Parts given: text (the answer), messages (the whole exchange, tool rounds included), calls ([{round, name, arguments, run, state}]), rounds, open (true when the rounds ran out before an answer).
+    A tool's run belongs to this run: the same owner, limits, profiles and pins. A tool that fails gives the model its error, and the model goes on. Where the exchange stands is kept with the run after every round, so a run picked up later goes on from there instead of starting over."""
+    eng, me, sid = ctx.director.aviary, ctx.run, ctx.step["id"]
+    b, p = _bound(ctx, config["role"])
+    tools = {t["name"]: t for t in (_tool(eng, s) for s in (P.render(config.get("tools") or [], inputs) or []))}
+    kept = me.dir / "agent" / f"{sid}.json"
+    state = json.loads(kept.read_text()) if kept.exists() else {"messages": list(P.render(config["messages"], inputs)), "calls": [], "round": 0}
+    system, written = str(P.render(config.get("system", ""), inputs) or ""), bool(P.render(config.get("written", False), inputs))
+    if written and tools: system = "\n\n".join(x for x in (system, "You can use these tools. To use one, write a fenced block: ```json\n{\"tool\": \"<name>\", \"arguments\": {...}}\n``` and nothing after it; you are then given its result. Tools:\n" + "\n".join(json.dumps(t["schema"]["function"], ensure_ascii=False) for t in tools.values())) if x)
+    most, cap = int(P.render(config.get("rounds", 40), inputs) or 40), int(config.get("result_chars", 20000))
+    async def call(n: int, i: int, c: dict) -> dict:
+        rid, t = f"{me.id}~{sid}~{n}.{i}", tools.get(c["name"])
+        if not t: return {"error": f"""there is no tool named {c["name"]}; the tools are: {", ".join(tools) or "none"}"""}
+        args = c["arguments"] if isinstance(c["arguments"], dict) else json.loads(c["arguments"] or "{}")
+        try: st = await eng.sub(me, rid, t["plan"], {**{k: v for k, v in args.items() if k in (t["plan"].get("params") or {})}, **t["fixed"]}, config.get("roles"))
+        except (ValueError, RuntimeError) as e: return {"error": str(e), "run": rid}
+        child = eng.director.runs[rid]
+        return {"run": rid, "state": st, **({k: child.data.get(k) for k in t["give"]} if st == "done" else {"error": child.meta.get("error", st)})}
+    while state["round"] < most:
+        n, t0 = state["round"], time.time()
+        out = await providers.run(p, "chat", {**b.get("body", {}), **P.render(config.get("body") or {}, inputs), "model": b["asset"], "messages": ([{"role": "system", "content": system}] if system else []) + state["messages"], **({"tools": [t["schema"] for t in tools.values()]} if tools else {})}, f"{me.id}.{sid}.{n}", on_event=lambda ev: ctx.run.emit(ctx.step, ev))
+        me.note("work", step=sid, role=config["role"], capability="chat", provider=p["id"], asset=b.get("asset", ""), usage={**(out.get("usage") or {}), "seconds": round(time.time() - t0, 3)})
+        calls = out.get("tool_calls") or (_written_calls(out["text"], tools) if written else [])
+        state["messages"].append({"role": "assistant", "content": out["text"], **({"tool_calls": [{"type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]} if out.get("tool_calls") else {})})
+        if calls:
+            results = await asyncio.gather(*(call(n, i, c) for i, c in enumerate(calls)))
+            for c, r in zip(calls, results):
+                body = json.dumps({k: v for k, v in r.items() if k not in ("run", "state")}, ensure_ascii=False, default=str)
+                state["messages"].append({"role": "tool", "name": c["name"], "tool_name": c["name"], "content": body if len(body) <= cap else body[:cap] + f"... (cut: {len(body)} characters in all)"})
+                state["calls"].append({"round": n, "name": c["name"], "arguments": c["arguments"], "run": r.get("run", ""), "state": r.get("state", "refused")})
+        state["round"] = n + 1
+        kept.parent.mkdir(exist_ok=True)
+        kept.write_text(json.dumps(state, ensure_ascii=False))
+        if not calls: break
+    done = {"text": state["messages"][-1]["content"] if state["messages"][-1]["role"] == "assistant" else "", "messages": state["messages"], "calls": state["calls"], "rounds": state["round"], "open": state["messages"][-1]["role"] != "assistant" or bool(state["messages"][-1].get("tool_calls"))}
+    return {name: _dig(done, part) for name, part in (config.get("give") or {"text": "text"}).items()}
+
+async def texts(config: dict, inputs: dict, ctx) -> dict:
+    """Texts kept in the library (prompts, contexts, skills: any kind whose objects have a text), joined into one. config: {"kind", "ids": an input's template or a list (one id, a list of ids, or nothing), "field": which part ("text"), "join": what goes between them (a blank line), "before"/"after": templates put around the whole, "give": name}.
+    Nothing chosen gives "before" and "after" alone. An id the library does not hold stops the run: a text that was asked for and is missing is never left out silently."""
+    lib, ids = ctx.director.aviary.lib, P.render(config.get("ids"), inputs)
+    ids = [i for i in (ids if isinstance(ids, list) else [ids]) if i]
+    missing = [i for i in ids if not lib.has(config["kind"], i)]
+    if missing: raise ValueError(f"""the library holds no {config["kind"]} named {", ".join(missing)}""")
+    parts = [str(P.render(config.get("before", ""), inputs) or ""), *(str(lib.get(config["kind"], i).get(config.get("field", "text"), "")) for i in ids), str(P.render(config.get("after", ""), inputs) or "")]
+    return {config.get("give", "text"): config.get("join", "\n\n").join(p for p in parts if p.strip())}
+
 _SAFE = {"len": len, "str": str, "int": int, "float": float, "bool": bool, "min": min, "max": max, "abs": abs, "sum": sum, "any": any, "all": all, "sorted": sorted, "round": round, "list": list, "dict": dict, "tuple": tuple, "zip": zip, "range": range, "enumerate": enumerate, "reversed": reversed, "isinstance": isinstance, "next": next, "iter": iter, "set": set, "map": map, "filter": filter}
 
 async def expr(config: dict, inputs: dict, ctx) -> dict:
@@ -156,4 +227,4 @@ async def fetch(config: dict, inputs: dict, ctx) -> dict:
     dest.write_bytes(await providers.fetch(p, config.get("location", "outputs"), src))
     return {config.get("give", "file"): rel}
 
-TYPES = {"fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write}
+TYPES = {"fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "agent": agent}
