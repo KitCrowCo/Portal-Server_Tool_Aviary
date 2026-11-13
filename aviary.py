@@ -8,6 +8,7 @@ from .library import Library
 from .director import Director
 from .measure import Measure
 from .schedule import Schedule
+from .resources import Resources
 from .providers import ProviderError
 
 TOOL_META = {"label": "Aviary", "icon": "&#x2699;", "description": "Carries out pipelines: plans as data, roles bound to providers, runs that can be picked up"}
@@ -21,6 +22,7 @@ class Aviary:
         self.director.aviary, self.bi = self, None   # bi: the portal's built-in parts (file manager, proposed-change store), set when Aviary runs inside a portal
         self.access = access   # pools: named sets of what providers hold, and who may use what (access.py); roles.place asks it for every run
         self.schedule = Schedule(self, Path(data))   # saved set-ups started by the clock (schedule.py)
+        self.resources = Resources(Path(data) / "resources.db", self.lib)   # what is available as it really is: parts, links, models and copies, stated beside measured (resources.py)
         self.measure = Measure(Path(data) / "measure.db", self.director)   # the runs and what their steps measured, as rows: filled from the run folders, asked by whoever shows or plans (measure.py)
 
     def status(self, kind: str, oid: str) -> str: return self.schedule.status(oid) if kind == "schedule" else ""   # what a library object is doing now, for the kinds that do something by themselves

@@ -1,0 +1,171 @@
+"""resources.py - what is available, as it really is (decision D-05): groupings, their parts, models and where their copies are, and every figure with what it is said to be beside what it was measured to be.
+One SQLite file (resources.db beside the library):
+  groups(id, kind, name, provider)        a machine, a site, an outside service - a grouping of parts, for naming and entering them; the planner reads parts and paths
+  parts(id, grp, kind, name, attrs)       cpu, ram, gpu, storage (one per place the machine keeps things), link (a path between two groups: "a~b")
+  models(id, name, facts)                 one row per distinct model file, whatever it is called where (identity: architecture and exact size; name and size where the header cannot be read); facts are its header's
+  copies(model, grp, name, location, size, t)   where a copy of it is, under the name that machine uses
+  figures(subject, key, stated, measured, n, unit, source, t)   one figure of a part, a model, or a model on a group ("<model>@<group>"): stated is the label or a value computed from labels (a first guess); measured is the running mean of tests, n how many; confidence = n / (n + 2)
+Sync rebuilds groups, parts, models and copies from what the providers report; figures are kept and only added to. Nothing here decides placement: the planner and Asio read it.
+estimate(): a figure not measured on one group, guessed from what was measured elsewhere (decode speed from the group's measured memory rate per byte of the model), marked as an estimate."""
+import json, time, sqlite3, asyncio
+from pathlib import Path
+from . import providers
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS groups(id TEXT PRIMARY KEY, kind TEXT, name TEXT, provider TEXT);
+CREATE TABLE IF NOT EXISTS parts(id TEXT PRIMARY KEY, grp TEXT, kind TEXT, name TEXT, attrs TEXT);
+CREATE TABLE IF NOT EXISTS models(id TEXT PRIMARY KEY, name TEXT, facts TEXT);
+CREATE TABLE IF NOT EXISTS copies(model TEXT, grp TEXT, name TEXT, location TEXT, size INTEGER, t REAL, PRIMARY KEY(model, grp, name));
+CREATE TABLE IF NOT EXISTS figures(subject TEXT, key TEXT, stated REAL, measured REAL, n INTEGER DEFAULT 0, unit TEXT, source TEXT, t REAL, PRIMARY KEY(subject, key));
+"""
+PORTAL = "portal"   # the group every carried file passes through
+
+def conf(n: int) -> float: return round(n / (n + 2), 2)
+
+class Resources:
+    def __init__(self, path: Path, lib):
+        self.path, self.lib = path, lib
+        with self._db() as db: db.executescript(SCHEMA)
+
+    def _db(self): return sqlite3.connect(self.path)
+
+    # --- Figures ---
+
+    def state(self, subject: str, key: str, value, unit: str = "", source: str = "label"):
+        """What a part or model says it is (or what follows from that by calculation). Measurements are never touched."""
+        if value is None: return
+        with self._db() as db: db.execute("INSERT INTO figures(subject, key, stated, unit, source, t) VALUES (?,?,?,?,?,?) ON CONFLICT(subject, key) DO UPDATE SET stated=excluded.stated, unit=excluded.unit, t=excluded.t", (subject, key, float(value), unit, source, time.time()))
+
+    def measure(self, subject: str, key: str, value: float, unit: str = "", source: str = "test"):
+        """One measurement folded into the running mean."""
+        with self._db() as db:
+            row = db.execute("SELECT measured, n FROM figures WHERE subject=? AND key=?", (subject, key)).fetchone()
+            m, n = (row or (None, 0))[0], (row or (None, 0))[1] or 0
+            new = value if m is None else (m * n + value) / (n + 1)
+            db.execute("INSERT INTO figures(subject, key, measured, n, unit, source, t) VALUES (?,?,?,?,?,?,?) ON CONFLICT(subject, key) DO UPDATE SET measured=?, n=?, source=excluded.source, t=excluded.t, unit=COALESCE(NULLIF(excluded.unit, ''), figures.unit)", (subject, key, new, n + 1, unit, source, time.time(), new, n + 1))
+
+    def figures(self, subject: str = "", prefix: bool = False) -> dict:
+        """{subject: {key: {stated, measured, n, conf, unit, source, t, best}}}; best is measured where there is a measurement, else stated."""
+        with self._db() as db: rows = db.execute("SELECT subject, key, stated, measured, n, unit, source, t FROM figures" + (" WHERE subject LIKE ?" if prefix else " WHERE subject=?" if subject else ""), (subject + "%",) if prefix else (subject,) if subject else ()).fetchall()
+        out = {}
+        for s, k, st, me, n, u, src, t in rows: out.setdefault(s, {})[k] = {"stated": st, "measured": me, "n": n or 0, "conf": conf(n or 0), "unit": u, "source": src, "t": t, "best": me if me is not None else st}
+        return out
+
+    def estimate(self, model: str, grp: str) -> dict:
+        """Decode speed of a model on a group where it was not measured: the group's effective memory rate (measured decode speed x bytes read per token, over the models measured there; else its memory test) over this model's bytes per token. Marked as an estimate; None when nothing is known."""
+        f, m = self.figures(prefix=True), self.model(model)
+        if not m: return {}
+        per_tok = lambda mid: (self.model(mid) or {}).get("size", 0) * min(1.0, ((self.model(mid) or {}).get("facts", {}).get("experts_used") or 1) / ((self.model(mid) or {}).get("facts", {}).get("experts") or 1))   # bytes read per token: the whole file, or the used share of experts (rough: shared weights not counted apart)
+        rates = [d["decode_tps"]["measured"] * per_tok(s.split("@")[0]) for s, d in f.items() if s.endswith("@" + grp) and d.get("decode_tps", {}).get("measured")]
+        rate = sum(rates) / len(rates) if rates else (f.get(f"{grp}/ram", {}).get("mem_gb_s", {}).get("best") or 0) * 1e9 * 0.6   # a memory test reads faster than inference does; 0.6 is a first guess, replaced as soon as one model is measured there
+        return {"decode_tps": round(rate / per_tok(model), 1), "from": f"{len(rates)} model(s) measured here" if rates else "the memory test only", "estimate": True} if rate and per_tok(model) else {}
+
+    # --- Groups, parts, models, copies ---
+
+    def groups(self) -> list:
+        with self._db() as db: return [dict(zip(("id", "kind", "name", "provider"), r)) for r in db.execute("SELECT id, kind, name, provider FROM groups ORDER BY name")]
+
+    def parts(self, grp: str = "") -> list:
+        with self._db() as db: return [{**dict(zip(("id", "grp", "kind", "name"), r[:4])), "attrs": json.loads(r[4] or "{}")} for r in db.execute("SELECT id, grp, kind, name, attrs FROM parts" + (" WHERE grp=?" if grp else ""), (grp,) if grp else ())]
+
+    def model(self, mid: str) -> dict:
+        with self._db() as db: r = db.execute("SELECT id, name, facts FROM models WHERE id=?", (mid,)).fetchone()
+        return {"id": r[0], "name": r[1], "facts": json.loads(r[2] or "{}"), "size": int(mid.rsplit("-", 1)[-1]) if mid.rsplit("-", 1)[-1].isdigit() else 0} if r else {}
+
+    def models(self) -> list:
+        with self._db() as db:
+            ms = [{"id": r[0], "name": r[1], "facts": json.loads(r[2] or "{}")} for r in db.execute("SELECT id, name, facts FROM models ORDER BY name")]
+            cs = db.execute("SELECT model, grp, name, location, size FROM copies").fetchall()
+        return [{**m, "size": int(m["id"].rsplit("-", 1)[-1]), "copies": [dict(zip(("grp", "name", "location", "size"), c[1:])) for c in cs if c[0] == m["id"]]} for m in ms]
+
+    def _put(self, db, table: str, row: dict): db.execute(f"""INSERT OR REPLACE INTO {table}({", ".join(row)}) VALUES ({", ".join("?" * len(row))})""", [json.dumps(v) if isinstance(v, (dict, list)) else v for v in row.values()])
+
+    async def _sync_one(self, p: dict) -> dict:
+        """One provider's machine as a group of parts, its models and copies. Answers what was found, or the error."""
+        g = p["id"]
+        try: node, locs, ms = await asyncio.gather(providers.machine(p, "GET", "/node", timeout=10.0), providers.machine(p, "GET", "/locations", timeout=10.0), providers.machine(p, "GET", "/models", timeout=20.0))
+        except providers.ProviderError as e: return {"group": g, "error": str(e)}
+        hw = node.get("hardware") or {}
+        with self._db() as db:
+            db.execute("DELETE FROM parts WHERE grp=?", (g,))
+            db.execute("DELETE FROM copies WHERE grp=?", (g,))
+            self._put(db, "groups", {"id": g, "kind": "machine", "name": p.get("name") or g, "provider": g})
+            self._put(db, "parts", {"id": f"{g}/cpu", "grp": g, "kind": "cpu", "name": hw.get("cpu", ""), "attrs": {k: hw.get(k) for k in ("cores", "threads", "arch", "cpu_features")}})
+            self._put(db, "parts", {"id": f"{g}/ram", "grp": g, "kind": "ram", "name": "memory", "attrs": {"swap_gb": hw.get("swap_gb"), "limit_gb": hw.get("cgroup_mem_limit_gb")}})
+            for i, gpu in enumerate(hw.get("gpus") or []): self._put(db, "parts", {"id": f"{g}/gpu{i}", "grp": g, "kind": "gpu", "name": str(gpu.get("name") if isinstance(gpu, dict) else gpu), "attrs": gpu if isinstance(gpu, dict) else {}})
+            for loc in locs.get("locations", []): self._put(db, "parts", {"id": f"""{g}/storage/{loc["name"]}""", "grp": g, "kind": "storage", "name": loc["name"], "attrs": {"path": loc["path"], **(loc.get("disk") or {})}})
+        self.state(f"{g}/cpu", "threads", hw.get("threads"), "threads")
+        self.state(f"{g}/ram", "total_gb", hw.get("ram_gb"), "GB")
+        for loc in locs.get("locations", []): self.state(f"""{g}/storage/{loc["name"]}""", "total_gb", (loc.get("disk") or {}).get("total_gb"), "GB", "reported by the machine")
+        found = 0
+        for m in [m for m in ms.get("models", []) if m.get("size")]:
+            facts = {}
+            if "chat" in m.get("capabilities", []) or "embed" in m.get("capabilities", []):
+                try: facts = await providers.machine(p, "GET", f"""/api/model/facts?model={m["name"]}""", timeout=20.0)
+                except providers.ProviderError: facts = {}   # a program without header facts (or an older node): the model is still listed, by size
+            mid = f"""{facts["general.architecture"]}-{m["size"]}""" if facts.get("general.architecture") else f"""{m["name"].replace("-", "_")}-{m["size"]}"""   # the same file under other names is one model; without its header, a name and size are all there is to tell files apart
+            with self._db() as db:
+                if facts or not db.execute("SELECT 1 FROM models WHERE id=?", (mid,)).fetchone(): self._put(db, "models", {"id": mid, "name": m["name"], "facts": {**{k: v for k, v in facts.items() if k not in ("name", "size", "source")}, "capabilities": m.get("capabilities", [])}})
+                self._put(db, "copies", {"model": mid, "grp": g, "name": m["name"], "location": m.get("standby") and f"""{m["standby"]} (off)""" or "", "size": m["size"], "t": time.time()})
+            for k, unit in (("params_b", "B params"), ("block_count", "layers"), ("kv_bytes_per_token_f16", "bytes/token (f16 cache)"), ("context_length", "tokens"), ("bpw", "bits/weight")): self.state(mid, k, facts.get(k), unit, "file header" if k != "kv_bytes_per_token_f16" else "computed from the header (to be verified)")
+            found += 1
+        return {"group": g, "models": found, "parts": len(self.parts(g))}
+
+    async def sync(self) -> list:
+        """Every Magpie provider read again. Servers that are not Magpie (speaks: ollama) are groups with what they list."""
+        with self._db() as db: self._put(db, "groups", {"id": PORTAL, "kind": "portal", "name": "this portal", "provider": ""})
+        return await asyncio.gather(*(self._sync_one(p) for p in self.lib.list("provider") if not p.get("speaks")))
+
+    # --- Tests (the characterizer: Asio's measured side) ---
+
+    PROMPT = "Write a short paragraph about how rivers shape valleys over long spans of time, then list three examples of famous river valleys."   # the same text every time, so runs compare
+
+    async def test_model(self, p: dict, name: str, mid: str, rounds: int = 2) -> dict:
+        """A model's prefill and decode speed and time to first token on one machine, from its own figures. The first round may include loading; it is kept apart as load_s."""
+        got = []
+        for i in range(rounds):
+            out = await providers.run(p, "chat", {"model": name, "messages": [{"role": "user", "content": self.PROMPT}], "options": {"num_predict": 96}, "stream": False}, f"""characterize.{p["id"]}.{int(time.time())}.{i}""")
+            u = out.get("usage") or {}
+            if i == 0 and rounds > 1: self.measure(f"""{mid}@{p["id"]}""", "first_s", (u.get("total_ms") or 0) / 1000, "s (first run, may include loading)")
+            else: got.append(u)
+        s = f"""{mid}@{p["id"]}"""
+        for u in got:
+            if u.get("gen_ms") and u.get("gen_n"): self.measure(s, "decode_tps", u["gen_n"] / u["gen_ms"] * 1000, "tokens/s")
+            if u.get("prompt_ms") and u.get("prompt_n"): self.measure(s, "prefill_tps", u["prompt_n"] / u["prompt_ms"] * 1000, "tokens/s")
+            if u.get("ttft_ms"): self.measure(s, "ttft_s", u["ttft_ms"] / 1000, "s")
+        return {s: {k: v["measured"] for k, v in self.figures(s).get(s, {}).items()}}
+
+    async def test_machine(self, p: dict) -> dict:
+        """The machine's own speed test (processor, memory, the models place's disk), as measurements of its parts."""
+        sp, g = await providers.machine(p, "POST", "/node/speed", timeout=300.0), p["id"]
+        for k, v in sp.items():
+            if k in ("sig", "t") or not v: continue
+            self.measure(f"""{g}/{"ram" if k.startswith("mem") else "storage/models" if k.startswith("disk") else "cpu"}""", k, v, "GB/s" if "gb_s" in k else "MB/s", "the machine's speed test")
+        return sp
+
+    async def test_link(self, p: dict, mb: int = 32) -> dict:
+        """The path between this portal and one machine, both ways, by writing and reading back a file of mb megabytes in its vault (one file, written over by the next test)."""
+        data, rel, g = bytes(range(256)) * (mb * 4096), "_characterize/link.bin", p["id"]
+        t0 = time.time()
+        await providers.put(p, "vault", rel, data, overwrite=True)
+        up = mb / (time.time() - t0)
+        t0 = time.time()
+        await providers.fetch(p, "vault", rel)
+        down = mb / (time.time() - t0)
+        lid = f"{PORTAL}~{g}"
+        with self._db() as db: self._put(db, "parts", {"id": lid, "grp": PORTAL, "kind": "link", "name": f"""this portal ~ {p.get("name") or g}""", "attrs": {"a": PORTAL, "b": g}})
+        self.measure(lid, "to_mb_s", up, "MB/s")
+        self.measure(lid, "from_mb_s", down, "MB/s")
+        return {"to_mb_s": round(up, 1), "from_mb_s": round(down, 1)}
+
+    async def characterize(self, p: dict, models: list, note=lambda s: None) -> dict:
+        """The tests in order: the machine, the path to it, then each model named ([(name, id)]). Each result is kept as it comes, so a stop keeps what was done."""
+        out = {"machine": await self.test_machine(p)}
+        note("machine tested")
+        out["link"] = await self.test_link(p)
+        note("path tested")
+        for name, mid in models:
+            try: out[name] = await self.test_model(p, name, mid)
+            except providers.ProviderError as e: out[name] = {"error": str(e)}
+            note(f"{name} tested")
+        return out
