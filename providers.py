@@ -51,6 +51,14 @@ async def fetch(p: dict, location: str, path: str) -> bytes:
     if r.status_code != 200: _fail(p, f"""{location}/{path} answered {r.status_code}: {r.text[:300]}""")
     return r.content
 
+async def put(p: dict, location: str, path: str, data: bytes, overwrite: bool = False) -> dict:
+    """A file written into a provider's own locations (PUT /files/<location>/<path>). A name already taken is refused unless overwrite."""
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=600.0, write=600.0, pool=10.0), trust_env=False) as c: r = await c.put(f"""{p["url"]}/files/{location}/{path}""" + ("?overwrite=1" if overwrite else ""), content=data, headers=_head(p))
+    except httpx.HTTPError as e: _fail(p, f"""lost writing {location}/{path}: {type(e).__name__}: {e}""")
+    if r.status_code != 200: _fail(p, f"""writing {location}/{path} answered {r.status_code}: {r.text[:300]}""")
+    return r.json()
+
 def _head(p: dict) -> dict: return {"Authorization": f"""Bearer {p["key"]}"""} if p.get("key") else {}
 
 async def ask(p: dict, verb: str, query: str = "", body: dict = None, timeout: float = 60.0):

@@ -3,18 +3,30 @@
  "group": "images",
  "objective": "A new image from one picked image and a description of the change: how far it may move from the picture is the strength. The result is kept beside the others.",
  "about": [
-  "prompt",
+  "prompt_text",
   "picked"
  ],
  "roles": {
+  "encoder": {
+   "needs": [
+    "text_encode"
+   ],
+   "about": "the encoder model (a Qwen3 8B GGUF) and the machine that encodes. It may be another machine than the painter's: the encoding is carried to the painter."
+  },
   "painter": {
    "needs": [
     "image_generate"
    ],
-   "about": "the image model, and the machine whose prompt encoder goes with it"
+   "about": "the image model and the machine that paints"
   }
  },
  "params": {
+  "saved": {
+   "label": "Kept prompt",
+   "pick": "image_prompt",
+   "default": "",
+   "hint": "One of Sunbird's kept prompts (Sunbird, Prompts)."
+  },
   "picked": {
    "label": "The image to start from",
    "type": "items",
@@ -22,8 +34,10 @@
    "default": []
   },
   "prompt": {
-   "label": "What it should become",
-   "type": "long"
+   "label": "Description",
+   "type": "long",
+   "default": "",
+   "hint": "Written here; with a kept prompt chosen above, this is added after it."
   },
   "strength": {
    "label": "How far from the picture (0 to 1)",
@@ -53,6 +67,17 @@
   "folder": {
    "label": "Folder there",
    "default": "images"
+  },
+  "max_len": {
+   "label": "Prompt tokens kept",
+   "type": "integer",
+   "default": 512,
+   "hint": "Longer prompts are cut here at encoding."
+  },
+  "truncate": {
+   "label": "Cut a longer prompt",
+   "type": "boolean",
+   "default": true
   }
  },
  "steps": [
@@ -110,24 +135,64 @@
    }
   },
   {
-   "id": "encode",
-   "type": "capability",
+   "id": "words",
+   "type": "texts",
    "needs": [
+    "saved",
     "prompt"
    ],
    "gives": [
-    "embed"
+    "prompt_text"
    ],
    "config": {
-    "role": "painter",
+    "kind": "image_prompt",
+    "ids": "{saved}",
+    "after": "{prompt}",
+    "join": "\n",
+    "give": "prompt_text"
+   }
+  },
+  {
+   "id": "encode",
+   "type": "capability",
+   "needs": [
+    "prompt_text",
+    "max_len",
+    "truncate"
+   ],
+   "gives": [
+    "embed",
+    "encoded"
+   ],
+   "config": {
+    "role": "encoder",
     "capability": "text_encode",
-    "model": false,
     "body": {
-     "prompt": "{prompt}"
+     "prompt": "{prompt_text}",
+     "max_sequence_length": "{max_len}",
+     "hard_truncate": "{truncate}"
     },
     "give": {
-     "embed": "result.job_id"
+     "embed": "result.job_id",
+     "encoded": "result.meta"
     }
+   }
+  },
+  {
+   "id": "carry",
+   "type": "carry",
+   "needs": [
+    "embed"
+   ],
+   "gives": [
+    "carried"
+   ],
+   "config": {
+    "from": "encoder",
+    "to": "painter",
+    "location": "vault",
+    "path": "jobs/{embed}",
+    "give": "carried"
    }
   },
   {
@@ -136,11 +201,12 @@
    "once": true,
    "needs": [
     "embed",
-    "prompt",
+    "prompt_text",
     "b64",
     "strength",
     "steps",
-    "seed"
+    "seed",
+    "carried"
    ],
    "gives": [
     "file_name"
@@ -150,7 +216,7 @@
     "capability": "image_generate",
     "detached": true,
     "body": {
-     "prompt": "{prompt}",
+     "prompt": "{prompt_text}",
      "embed_job_id": "{embed}",
      "image": "data:image/png;base64,{b64}",
      "strength": "{strength}",

@@ -1,0 +1,94 @@
+{
+ "name": "Encode a prompt",
+ "group": "images",
+ "objective": "A prompt encoded for the image models, kept on the encoder's machine under a name made from the prompt, the encoder and the length, so painting it again, on any machine, does not encode it again. Gives the encoding's name and what the encoder said of it (tokens, cut or not, time).",
+ "about": [
+  "prompt_text"
+ ],
+ "roles": {
+  "encoder": {
+   "needs": [
+    "text_encode"
+   ],
+   "about": "the encoder model (a Qwen3 8B GGUF) and the machine that encodes. It may be another machine than the painter's: the encoding is carried to the painter."
+  }
+ },
+ "params": {
+  "saved": {
+   "label": "Kept prompt",
+   "pick": "image_prompt",
+   "default": "",
+   "hint": "One of Sunbird's kept prompts (Sunbird, Prompts)."
+  },
+  "prompt": {
+   "label": "Description",
+   "type": "long",
+   "default": "",
+   "hint": "Written here; with a kept prompt chosen above, this is added after it."
+  },
+  "max_len": {
+   "label": "Prompt tokens kept",
+   "type": "integer",
+   "default": 512,
+   "hint": "Longer prompts are cut here at encoding."
+  },
+  "truncate": {
+   "label": "Cut a longer prompt",
+   "type": "boolean",
+   "default": true
+  },
+  "again": {
+   "label": "Encode again even if kept",
+   "type": "boolean",
+   "default": false
+  }
+ },
+ "steps": [
+  {
+   "id": "words",
+   "type": "texts",
+   "needs": [
+    "saved",
+    "prompt"
+   ],
+   "gives": [
+    "prompt_text"
+   ],
+   "config": {
+    "kind": "image_prompt",
+    "ids": "{saved}",
+    "after": "{prompt}",
+    "join": "\n",
+    "give": "prompt_text"
+   }
+  },
+  {
+   "id": "encode",
+   "type": "capability",
+   "needs": [
+    "prompt_text",
+    "max_len",
+    "truncate",
+    "again"
+   ],
+   "gives": [
+    "embed",
+    "encoded"
+   ],
+   "config": {
+    "role": "encoder",
+    "capability": "text_encode",
+    "body": {
+     "prompt": "{prompt_text}",
+     "max_sequence_length": "{max_len}",
+     "hard_truncate": "{truncate}",
+     "force_recompute": "{again}"
+    },
+    "give": {
+     "embed": "result.job_id",
+     "encoded": "result.meta"
+    }
+   }
+  }
+ ]
+}

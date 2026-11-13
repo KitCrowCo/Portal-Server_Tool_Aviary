@@ -238,4 +238,21 @@ async def fetch(config: dict, inputs: dict, ctx) -> dict:
     dest.write_bytes(await providers.fetch(p, config.get("location", "outputs"), src))
     return {config.get("give", "file"): rel}
 
-TYPES = {"fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "agent": agent}
+async def carry(config: dict, inputs: dict, ctx) -> dict:
+    """Files one role's machine made, taken to the machine of another role when the two differ: a prompt encoded on one node and painted on another, a recording heard on one and answered on another. config: {"from": role, "to": role, "location" (the same name on both, "vault"), "path" (template: a file or a folder), "give"}. Through the portal, so no machine is given another's key. A file already there is left as it is (what is carried this way is named by a hash of what made it). Gives the number of files carried; 0 when both roles are on one machine."""
+    (_, src), (_, dst) = _bound(ctx, config["from"]), _bound(ctx, config["to"])
+    loc, path, give = config.get("location", "vault"), P.render(config["path"], inputs).strip("/"), config.get("give", "carried")
+    if src["id"] == dst["id"]: return {give: 0}
+    listing = lambda p: providers.machine(p, "GET", f"/files/{loc}?under={path}&recursive=1")
+    try: have = {f["path"] for f in (await listing(dst))["files"]}
+    except providers.ProviderError: have = set()   # nothing there yet under that name
+    try: files = [f["path"] for f in (await listing(src))["files"] if not f["dir"]]
+    except providers.ProviderError: files = [path]   # a single file has no listing of its own
+    n = 0
+    for f in [f for f in files if f not in have]:
+        await providers.put(dst, loc, f, await providers.fetch(src, loc, f))
+        n += 1
+    ctx.run.note("carried", step=ctx.step["id"], src=src["id"], to=dst["id"], location=loc, path=path, files=n)
+    return {give: n}
+
+TYPES = {"carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "agent": agent}
