@@ -29,6 +29,8 @@ def holds(when: str, case: dict) -> bool:
     try: return bool(eval(when, {"__builtins__": _SAFE, **case})) if when else True
     except NameError: return False
 
+ANY = {"id": "*", "name": "anything that fits", "members": ["*|*"]}   # the pool of everything: a role filled by whatever can do it now, among what the run's owner may use
+
 async def _from_pool(lib, caps: list, c: dict, pool: dict, found: list) -> dict:
     """A pool's member for the role: of those offered that fit as things stand, one already running first (unless the pool says "prefer": "listed"), then the pool's own order."""
     opts = sorted(((p, n) for p, names in found for n in names), key=lambda o: access.rank(pool, o[0]["id"], o[1]))[:24]
@@ -40,7 +42,7 @@ async def _from_pool(lib, caps: list, c: dict, pool: dict, found: list) -> dict:
 
 async def _fit(lib, caps: list, c: dict, owner: str = "") -> dict:
     """One candidate completed (provider decided, the provider's plan, its lane), or ValueError with why not. A candidate names an asset, or a pool whose members it may be any of. Assets a pool keeps from the run's owner are passed over as if not offered, and said when one was asked for by name."""
-    found, plans, pool = [], [], lib.get("pool", c["pool"]) if c.get("pool") else None   # found: (provider, asset names it offers for every capability the role needs)
+    found, plans, pool = [], [], ANY if c.get("pool") == "*" else lib.get("pool", c["pool"]) if c.get("pool") else None   # found: (provider, asset names it offers for every capability the role needs)
     for p in ([lib.get("provider", c["provider"])] if c.get("provider") else lib.list("provider")):
         try: per = [{a["name"] for a in await providers.assets(p, cap)} for cap in caps]
         except providers.ProviderError as e:
