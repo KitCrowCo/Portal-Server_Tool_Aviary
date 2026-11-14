@@ -6,6 +6,10 @@ VERBS = {"describe": "/node", "interface": "/interface", "offer": "/node/capabil
 LONG = httpx.Timeout(connect=10.0, read=None, write=60.0, pool=10.0)   # work takes as long as it takes; only reaching the provider is timed
 
 class ProviderError(RuntimeError): pass
+class Unreachable(ProviderError): """Nothing answered at its address: off, asleep, or out of reach. Not a fault of the provider or of the request."""
+
+DOWN: dict = {}   # provider id -> (time, why): ones that did not answer just now; asked again only after DOWN_S, so one asleep machine does not slow every page and placement
+DOWN_S = 20.0
 
 # --- Translators: a provider that does not speak the contract ("speaks": <translator id> in its record) is asked through a translator, which is data (library kind "translator"): where each verb is asked, how a request becomes its body, which parts of its answer are the contract's. What such a provider cannot answer (memory, modules, plans) is said to be unknown, never guessed. ---
 
@@ -68,9 +72,14 @@ async def ask(p: dict, verb: str, query: str = "", body: dict = None, timeout: f
         if verb == "describe": return {"node": p.get("name") or p["id"], "speaks": p["speaks"], **({k: v for k, v in (await _foreign(p, "GET", tr["describe"]["path"], timeout=timeout)).items() if isinstance(v, (str, int, float))} if tr.get("describe") else {})}
         if verb == "assets": return {"models": await _tr_assets(p, tr, query.partition("capability=")[2])}
         _fail(p, f"""it speaks {p["speaks"]}, which has no {verb}: that is not known for this provider""")
+    if (d := DOWN.get(p["id"])) and d[0] > asyncio.get_running_loop().time() - DOWN_S: raise Unreachable(d[1])
     try:
         async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c: r = await (c.post(f"""{p["url"]}/plan""", headers=_head(p), json=body) if verb == "plan" else c.get(f"""{p["url"]}{VERBS[verb]}{query}""", headers=_head(p)))
+    except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+        DOWN[p["id"]] = (asyncio.get_running_loop().time(), f"""{p.get("name") or p["id"]} ({p["url"]}) is not answering: {type(e).__name__}: {e}""")
+        raise Unreachable(DOWN[p["id"]][1])
     except httpx.HTTPError as e: raise ProviderError(f"""{p.get("name") or p["id"]} ({p["url"]}) cannot be reached: {type(e).__name__}: {e}""")
+    DOWN.pop(p["id"], None)
     if r.status_code != 200: raise ProviderError(f"""{p.get("name") or p["id"]} answered {verb} with {r.status_code}: {r.text[:300]}""")
     return r.json()
 

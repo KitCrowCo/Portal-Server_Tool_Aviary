@@ -1,10 +1,10 @@
 """resources.py - what is available, as it really is (decision D-05): groupings, their parts, models and where their copies are, and every figure with what it is said to be beside what it was measured to be.
 One SQLite file (resources.db beside the library):
   groups(id, kind, name, provider)        a machine, a site, an outside service - a grouping of parts, for naming and entering them; the planner reads parts and paths
-  parts(id, grp, kind, name, attrs)       cpu, ram, gpu, storage (one per place the machine keeps things), link (a path between two groups: "a~b")
+  parts(id, grp, kind, name, attrs)       cpu, ram, gpu, storage (one per place the machine keeps things), link (a path between two groups: "a~b", measured from a, to_mb_s is a to b)
   models(id, name, facts)                 one row per distinct model file, whatever it is called where (identity: architecture and exact size; name and size where the header cannot be read); facts are its header's
   copies(model, grp, name, location, size, t)   where a copy of it is, under the name that machine uses
-  figures(subject, key, stated, measured, n, unit, source, t)   one figure of a part, a model, or a model on a group ("<model>@<group>"): stated is the label or a value computed from labels (a first guess); measured is the running mean of tests, n how many; confidence = n / (n + 2)
+  figures(subject, key, stated, measured, n, unit, source, t)   one figure of a part, a model, or a model on a group ("<model>@<group>": decode_tps, prefill_tps, ttft_s, first_s, ram_gb_loaded, gpu_gb_loaded): stated is the label or a value computed from labels (a first guess); measured is the running mean of tests, n how many; confidence = n / (n + 2)
 Sync rebuilds groups, parts, models and copies from what the providers report; figures are kept and only added to. Nothing here decides placement: the planner and Asio read it.
 estimate(): a figure not measured on one group, guessed from what was measured elsewhere (decode speed from the group's measured memory rate per byte of the model), marked as an estimate."""
 import json, time, sqlite3, asyncio
@@ -60,6 +60,13 @@ class Resources:
         rate = sum(rates) / len(rates) if rates else (f.get(f"{grp}/ram", {}).get("mem_gb_s", {}).get("best") or 0) * 1e9 * 0.6   # a memory test reads faster than inference does; 0.6 is a first guess, replaced as soon as one model is measured there
         return {"decode_tps": round(rate / per_tok(model), 1), "from": f"{len(rates)} model(s) measured here" if rates else "the memory test only", "estimate": True} if rate and per_tok(model) else {}
 
+    def speed(self, name: str, grp: str) -> float:
+        """Decode speed of the copy called name on group grp: measured there, else estimated, else 0 (nothing known). What placement sorts by among things that fit."""
+        with self._db() as db: r = db.execute("SELECT model FROM copies WHERE name=? AND grp=?", (name, grp)).fetchone()
+        if not r: return 0.0
+        f = self.figures(f"{r[0]}@{grp}").get(f"{r[0]}@{grp}", {}).get("decode_tps", {})
+        return f.get("measured") or self.estimate(r[0], grp).get("decode_tps") or 0.0
+
     # --- Groups, parts, models, copies ---
 
     def groups(self) -> list:
@@ -102,7 +109,7 @@ class Resources:
             facts = {}
             if "chat" in m.get("capabilities", []) or "embed" in m.get("capabilities", []):
                 try: facts = await providers.machine(p, "GET", f"""/api/model/facts?model={m["name"]}""", timeout=20.0)
-                except providers.ProviderError: facts = {}   # a program without header facts (or an older node): the model is still listed, by size
+                except providers.ProviderError as e: facts = {"unread": str(e)[:300]}   # a program without header facts (or an older node): the model is still listed, by size, with why its header was not read
             mid = f"""{facts["general.architecture"]}-{m["size"]}""" if facts.get("general.architecture") else f"""{m["name"].replace("-", "_")}-{m["size"]}"""   # the same file under other names is one model; without its header, a name and size are all there is to tell files apart
             with self._db() as db:
                 if facts or not db.execute("SELECT 1 FROM models WHERE id=?", (mid,)).fetchone(): self._put(db, "models", {"id": mid, "name": m["name"], "facts": {**{k: v for k, v in facts.items() if k not in ("name", "size", "source")}, "capabilities": m.get("capabilities", [])}})
@@ -129,11 +136,20 @@ class Resources:
             if i == 0 and rounds > 1: self.measure(f"""{mid}@{p["id"]}""", "first_s", (u.get("total_ms") or 0) / 1000, "s (first run, may include loading)")
             else: got.append(u)
         s = f"""{mid}@{p["id"]}"""
+        await self._loaded(p, name, s)
         for u in got:
             if u.get("gen_ms") and u.get("gen_n"): self.measure(s, "decode_tps", u["gen_n"] / u["gen_ms"] * 1000, "tokens/s")
             if u.get("prompt_ms") and u.get("prompt_n"): self.measure(s, "prefill_tps", u["prompt_n"] / u["prompt_ms"] * 1000, "tokens/s")
             if u.get("ttft_ms"): self.measure(s, "ttft_s", u["ttft_ms"] / 1000, "s")
         return {s: {k: v["measured"] for k, v in self.figures(s).get(s, {}).items()}}
+
+    async def _loaded(self, p: dict, name: str, s: str):
+        """What the model holds once loaded, read from the machine's own account of its running programs (measured there after loading; resident memory otherwise). The figure depends on the context size it was loaded with, which is kept in the source."""
+        sv = next((x for x in (await providers.machine(p, "GET", "/node", timeout=10.0)).get("services", []) if x.get("model") == name), None)
+        if not sv: return
+        lease, how = sv.get("lease") or {}, f"""loaded with context {sv.get("ctx") or "default"}, cache {sv.get("kv") or "default"}"""
+        self.measure(s, "ram_gb_loaded", lease["ram_gb"] if lease.get("measured") else sv.get("rss_gb") or 0, "GB", how)
+        if lease.get("gpu_gb"): self.measure(s, "gpu_gb_loaded", lease["gpu_gb"], "GB", how)
 
     async def test_machine(self, p: dict) -> dict:
         """The machine's own speed test (processor, memory, the models place's disk), as measurements of its parts."""
@@ -158,12 +174,29 @@ class Resources:
         self.measure(lid, "from_mb_s", down, "MB/s")
         return {"to_mb_s": round(up, 1), "from_mb_s": round(down, 1)}
 
+    async def test_link_between(self, a: dict, b: dict, mb: int = 32) -> dict:
+        """The path between two machines, both ways, measured by a itself (b makes a short-lived ticket, so neither holds the other's key). Kept as the link part "a~b": to_mb_s is a to b."""
+        t = await providers.machine(b, "POST", "/node/linktest/ticket", timeout=10.0)
+        got, lid = await providers.machine(a, "POST", "/node/linktest", {"url": b["url"], "ticket": t["ticket"], "mb": mb}, timeout=600.0), f"""{a["id"]}~{b["id"]}"""
+        with self._db() as db: self._put(db, "parts", {"id": lid, "grp": a["id"], "kind": "link", "name": f"""{a.get("name") or a["id"]} ~ {b.get("name") or b["id"]}""", "attrs": {"a": a["id"], "b": b["id"]}})
+        self.measure(lid, "to_mb_s", got["to_mb_s"], "MB/s")
+        self.measure(lid, "from_mb_s", got["from_mb_s"], "MB/s")
+        return got
+
+    def others(self, p: dict) -> list:
+        """The other machines a path test from p goes to: every provider that speaks the node contract, but p."""
+        return [q for q in self.lib.list("provider") if not q.get("speaks") and q["id"] != p["id"]]
+
     async def characterize(self, p: dict, models: list, note=lambda s: None) -> dict:
-        """The tests in order: the machine, the path to it, then each model named ([(name, id)]). Each result is kept as it comes, so a stop keeps what was done."""
+        """The tests in order: the machine, the path to it from this portal, the paths to the other machines, then each model named ([(name, id)]). Each result is kept as it comes, so a stop keeps what was done; a path a machine cannot test (an older node, one that is off) is noted and passed."""
         out = {"machine": await self.test_machine(p)}
         note("machine tested")
         out["link"] = await self.test_link(p)
-        note("path tested")
+        note("path from this portal tested")
+        for q in self.others(p):
+            try: out[f"""link~{q["id"]}"""] = await self.test_link_between(p, q)
+            except providers.ProviderError as e: out[f"""link~{q["id"]}"""] = {"error": str(e)}
+            note(f"""path to {q.get("name") or q["id"]}: {"not tested" if "error" in out[f'link~{q["id"]}'] else "tested"}""")
         for name, mid in models:
             try: out[name] = await self.test_model(p, name, mid)
             except providers.ProviderError as e: out[name] = {"error": str(e)}

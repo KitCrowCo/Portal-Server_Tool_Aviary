@@ -23,6 +23,7 @@ class Aviary:
         self.access = access   # pools: named sets of what providers hold, and who may use what (access.py); roles.place asks it for every run
         self.schedule = Schedule(self, Path(data))   # saved set-ups started by the clock (schedule.py)
         self.resources = Resources(Path(data) / "resources.db", self.lib)   # what is available as it really is: parts, links, models and copies, stated beside measured (resources.py)
+        roles.SPEED = self.resources.speed   # placement prefers, among what fits, what was measured faster
         self.measure = Measure(Path(data) / "measure.db", self.director)   # the runs and what their steps measured, as rows: filled from the run folders, asked by whoever shows or plans (measure.py)
 
     def status(self, kind: str, oid: str) -> str: return self.schedule.status(oid) if kind == "schedule" else ""   # what a library object is doing now, for the kinds that do something by themselves

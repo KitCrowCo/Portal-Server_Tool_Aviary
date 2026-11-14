@@ -29,13 +29,14 @@ def holds(when: str, case: dict) -> bool:
     try: return bool(eval(when, {"__builtins__": _SAFE, **case})) if when else True
     except NameError: return False
 
+SPEED = lambda name, provider: 0.0   # decode speed of a model on a provider, measured or estimated (set by the engine to its resources' speed); among things that fit equally, the faster is taken
 ANY = {"id": "*", "name": "anything that fits", "members": ["*|*"]}   # the pool of everything: a role filled by whatever can do it now, among what the run's owner may use
 
 async def _from_pool(lib, caps: list, c: dict, pool: dict, found: list) -> dict:
-    """A pool's member for the role: of those offered that fit as things stand, one already running first (unless the pool says "prefer": "listed"), then the pool's own order."""
+    """A pool's member for the role: of those offered that fit as things stand, one already running first, then the fastest as measured (or estimated) in the resources, then the pool's own order; a pool that says "prefer": "listed" keeps its own order alone."""
     opts = sorted(((p, n) for p, names in found for n in names), key=lambda o: access.rank(pool, o[0]["id"], o[1]))[:24]
     plans = await asyncio.gather(*(providers.ask(p, "plan", body={"capability": caps[0], "model": n}) for p, n in opts), return_exceptions=True) if caps else [{"fits": "yes"}] * len(opts)
-    fit = sorted((i for i, pl in enumerate(plans) if isinstance(pl, dict) and pl.get("fits") == "yes"), key=lambda i: (pool.get("prefer", "running") == "running" and not plans[i].get("running"), i))
+    fit = sorted((i for i, pl in enumerate(plans) if isinstance(pl, dict) and pl.get("fits") == "yes"), key=lambda i: (pool.get("prefer", "running") == "running" and not plans[i].get("running"), pool.get("prefer") != "listed" and -SPEED(opts[i][1], opts[i][0]["id"]), i))
     if not fit: raise ValueError(f"""nothing in the pool {pool.get("name") or pool["id"]} fits as things are: """ + "; ".join(f"""{n} on {p.get("name") or p["id"]}: {pl.get("will", "") if isinstance(pl, dict) else pl}""" for (p, n), pl in zip(opts, plans)))
     (p, n), pl = opts[fit[0]], plans[fit[0]]
     return {**c, "provider": p["id"], "asset": n, "fits": "yes", "will": pl.get("will", ""), "lane": f"""{p["id"]}/{n}""", "chosen_from": [f"""{q.get("name") or q["id"]}: {m}""" for q, m in opts]}
@@ -76,7 +77,7 @@ async def place(lib, role: str, need: dict, cands: list, pin: dict = None, case:
         try: return {**await _fit_all(lib, caps, pin, owner), "pinned": True, "passed": []}
         except ValueError as e: raise ValueError(f"role {role!r} is pinned to {pin.get('asset')}: {e}")
     passed = []
-    for c in cands or [{}]:
+    for c in cands or [{"pool": "*"}]:   # nothing said for the role: placement over everything that can do it (D-01); a profile's candidates only narrow it
         if not holds(c.get("when", ""), case or {}):
             passed.append({"asset": c.get("asset", ""), "why": f"""not its case ({c["when"]})"""})
             continue
