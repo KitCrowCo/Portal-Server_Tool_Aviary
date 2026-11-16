@@ -1,7 +1,7 @@
 {
  "name": "Add files to a knowledge group",
  "group": "knowledge",
- "objective": "Adds the files picked (a folder stands for every file in it) to a knowledge group, one after the other. Source code goes in as text cut at whole definitions; everything else goes in whole and the group's program reads it (PDFs, office files, text). A file the group holds under the same name is replaced, and one whose content has not changed since it was last added is not sent again - so picking a folder again later is a sync.",
+ "objective": "Adds the files picked (a folder stands for every file in it) to a knowledge group, one after the other. Source code goes in as text cut at whole definitions; everything else goes in whole and the group's program reads it (PDFs, office files, text). A file the group holds under the same name is replaced, and one whose content has not changed since it was last added is not sent again - so picking a folder again later is a sync. A file the group's program refuses (a type it does not read) is left out and named in the summary with the program's own reason; the others still go in.",
  "roles": {
   "library": {
    "needs": [
@@ -35,7 +35,8 @@
     "files"
    ],
    "gives": [
-    "added"
+    "added",
+    "left_out"
    ],
    "keep": true,
    "config": {
@@ -207,7 +208,9 @@
     },
     "give": {
      "added": "added"
-    }
+    },
+    "failed": "left_out",
+    "failed_stop": "{failed_stop}"
    }
   },
   {
@@ -215,13 +218,14 @@
    "type": "expr",
    "needs": [
     "added",
-    "files"
+    "files",
+    "left_out"
    ],
    "gives": [
     "summary"
    ],
    "config": {
-    "expr": "{s: sum(1 for x in added if (x or 'failed') == s) for s in set(x or 'failed' for x in added)}",
+    "expr": "{'counts': {s: sum(1 for x in added if (x or 'left out') == s) for s in set(x or 'left out' for x in added)}, 'left out': [f['item'] + ': ' + f['error'] for f in left_out]}",
     "give": "summary"
    }
   }
@@ -286,6 +290,12 @@
    "label": "Code piece size (characters)",
    "type": "integer",
    "default": 4000
+  },
+  "failed_stop": {
+   "label": "Stop after this many failures in a row",
+   "type": "integer",
+   "default": 0,
+   "hint": "0: never stop - every file the group's program refuses (a type it does not read) is left out and named in the summary with the program's own reason, and the rest go on. Set a number to stop early when failures in a row more likely mean the program or its machine is down."
   }
  }
 }

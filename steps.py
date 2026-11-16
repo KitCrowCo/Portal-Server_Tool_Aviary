@@ -147,14 +147,23 @@ async def chunk(config: dict, inputs: dict, ctx) -> dict:
 async def pipeline(config: dict, inputs: dict, ctx) -> dict:
     """A whole pipeline as one step: its runs are real runs (named after this step, so a run picked up later goes on with them from what they kept).
     config: {"pipeline": id | "plan": a plan written here, "inputs": {its parameter: template over this step's inputs}, "give": {name here: key there}, "roles": {its role: this run's role}}.
-    "each": input name of a list - one run per item ({item} and {n} in "inputs"), their gives as lists. "carry": [keys] - the items run in turn, each given what the one before left under those keys, and the last values are given. "in_turn": true - one after the other without carrying anything. Otherwise the items run as the means allow."""
+    "each": input name of a list - one run per item ({item} and {n} in "inputs"), their gives as lists. "carry": [keys] - the items run in turn, each given what the one before left under those keys, and the last values are given. "in_turn": true - one after the other without carrying anything. Otherwise the items run as the means allow.
+    "failed": name - with "each": an item whose run fails is left out instead of stopping this run; it gives nothing under each name, and every such item is given under this name as {"item", "error"} (the error in full) and noted on the run ("left_out"). "failed_stop": how many failures in a row stop the run after all (5; 0 never) - a provider that is down fails every item, a file it cannot read fails one."""
     eng, me, give = ctx.director.aviary, ctx.run, config.get("give") or {}
     plan, items, carry = config.get("plan") or eng.lib.get("pipeline", config["pipeline"]), inputs[config["each"]] if config.get("each") else [None], {k: inputs[k] for k in config.get("carry", []) if k in inputs}
-    name = lambda n: f"""{me.id}~{ctx.step["id"]}""" + (f"~{n}" if config.get("each") else "")
+    name, failed, row = lambda n: f"""{me.id}~{ctx.step["id"]}""" + (f"~{n}" if config.get("each") else ""), [], [0]   # row: failures in a row
     async def one(n, item, carried):
         given = {k: v for k, v in P.render(config.get("inputs") or {}, {**inputs, **carried, "item": item, "n": n}).items() if not (isinstance(v, str) and re.fullmatch(r"\{[\w.@]+\}", v))}   # a value nothing has filled yet (a carried key before the first item) is left to the pipeline's own default
-        if (state := await eng.sub(me, name(n), plan, given, config.get("roles"))) != "done": raise RuntimeError(f"""{name(n)} is {state}: {eng.director.runs[name(n)].meta.get("error", "")}""")
-        return eng.director.runs[name(n)].data
+        if (state := await eng.sub(me, name(n), plan, given, config.get("roles"))) == "done":
+            row[0] = 0
+            return eng.director.runs[name(n)].data
+        why = f"""{name(n)} is {state}: {eng.director.runs[name(n)].meta.get("error", "")}"""
+        if not (config.get("failed") and config.get("each")) or state != "failed": raise RuntimeError(why)   # only a failure is left out: a stop or a held step is someone's decision
+        failed.append({"item": item, "error": why})
+        row[0] += 1
+        me.note("left_out", step=ctx.step["id"], item=item, error=why)
+        if 0 < int(config.get("failed_stop", 5)) <= row[0]: raise RuntimeError(f"""{row[0]} items in a row failed, the last: {why}""")
+        return {}
     try:
         if config.get("carry") or config.get("in_turn"):
             outs = []
@@ -166,7 +175,7 @@ async def pipeline(config: dict, inputs: dict, ctx) -> dict:
         for n in range(len(items)):
             if name(n) in eng.director.runs and eng.director.runs[name(n)].meta["state"] == "running": eng.director.stop(name(n), now=True)
         raise
-    return {**({k: [o.get(v) for o in outs] for k, v in give.items()} if config.get("each") else {k: outs[0].get(v) for k, v in give.items()}), **carry}
+    return {**({k: [o.get(v) for o in outs] for k, v in give.items()} if config.get("each") else {k: outs[0].get(v) for k, v in give.items()}), **carry, **({config["failed"]: failed} if config.get("failed") and config.get("each") else {})}
 
 pipeline.verbatim = ("plan",)   # a plan written inside the step is that pipeline's own text: this run's parameters reach it only through "inputs"
 

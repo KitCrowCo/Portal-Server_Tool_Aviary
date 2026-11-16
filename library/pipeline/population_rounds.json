@@ -1,0 +1,867 @@
+{
+ "name": "Population rounds: regions, people, a move, a synthesis",
+ "group": "worldbuilding",
+ "objective": "A setting tried out by simulation, in four rounds that each keep what they made. 1: a working template per region, written from a knowledge group, so later rounds need not read the whole group. 2: for each origin region, ordinary people in a believable spread (ages, households, occupations in the template's shares), each described with how they act under pressure. 3: every one of them placed in the destination after the same event, at different times since arrival, to see what work, training, businesses, rules, language and clashes that implies. 4: all of it folded into roles, rules and suggestions. The four results are proposed as files in a space; nothing there changes until they are accepted. A stopped run goes on from what it kept.",
+ "roles": {
+  "main": {
+   "needs": [
+    "chat"
+   ],
+   "about": "the model that writes"
+  },
+  "library": {
+   "needs": [
+    "knowledge_query",
+    "knowledge_add"
+   ],
+   "about": "the knowledge group(s) holding the setting. Optional: left empty, the region templates are written from the notes alone.",
+   "optional": true,
+   "many": true
+  }
+ },
+ "keep": true,
+ "about": [
+  "destination"
+ ],
+ "params": {
+  "origins": {
+   "label": "Regions people come from",
+   "type": "list",
+   "hint": "Names as the knowledge group knows them, e.g. [\"North coast\", \"River towns\", \"Hill clans\"]."
+  },
+  "destination": {
+   "label": "Where they move to (the main setting)"
+  },
+  "scenario": {
+   "label": "What happened (the event that moves them)",
+   "type": "long",
+   "hint": "The same for everyone: why they left, how they travelled, what they could bring, how the destination receives them."
+  },
+  "known": {
+   "label": "Jobs, skills and rules already defined there",
+   "type": "long",
+   "default": "",
+   "hint": "What is fixed. Everything else the rounds may propose, marked PROPOSED."
+  },
+  "notes": {
+   "label": "Notes for the region templates",
+   "type": "long",
+   "default": "",
+   "hint": "Anything the knowledge group does not hold, or corrections to it."
+  },
+  "count": {
+   "label": "People per origin region",
+   "type": "integer",
+   "default": 12,
+   "hint": "Each person costs two model calls (profile, outcome). 12 from 3 regions is about 80 calls in all."
+  },
+  "share": {
+   "label": "Newcomers as a share of the destination (%)",
+   "type": "integer",
+   "default": 5
+  },
+  "times": {
+   "label": "Times since arrival, dealt out in turn",
+   "type": "list",
+   "default": [
+    "two weeks",
+    "six months",
+    "two years",
+    "six years"
+   ]
+  },
+  "words": {
+   "label": "Length of a region template (words)",
+   "type": "integer",
+   "default": 500,
+   "advanced": true,
+   "hint": "Every later call carries one or two templates: longer is richer and slower."
+  },
+  "batch": {
+   "label": "Outcomes folded per step in round 4",
+   "type": "integer",
+   "default": 4,
+   "advanced": true,
+   "hint": "Fewer per step fits a smaller context; more is faster."
+  },
+  "failed_stop": {
+   "label": "Stop after this many failed people in a row",
+   "type": "integer",
+   "default": 3,
+   "advanced": true,
+   "hint": "One failed call leaves that person out (named under left_out); several in a row mean the model or machine is down. 0: never stop."
+  },
+  "think": {
+   "label": "Thinking",
+   "type": "boolean",
+   "default": false,
+   "advanced": true
+  },
+  "options": {
+   "label": "The knowledge group's own options",
+   "type": "options",
+   "of": "library",
+   "default": {},
+   "advanced": true
+  },
+  "space": {
+   "label": "Space the results are proposed in",
+   "pick": "space",
+   "default": "common"
+  },
+  "folder": {
+   "label": "Folder in that space",
+   "default": "population_rounds",
+   "hint": "regions.md, people.md, outcomes.md and synthesis.md are proposed here."
+  }
+ },
+ "steps": [
+  {
+   "id": "all",
+   "type": "expr",
+   "needs": [
+    "origins",
+    "destination"
+   ],
+   "gives": [
+    "regions"
+   ],
+   "config": {
+    "expr": "[*origins, destination]",
+    "give": "regions"
+   }
+  },
+  {
+   "id": "round1",
+   "type": "pipeline",
+   "needs": [
+    "regions"
+   ],
+   "gives": [
+    "templates"
+   ],
+   "keep": true,
+   "config": {
+    "plan": {
+     "name": "Template one region",
+     "roles": {
+      "main": {
+       "needs": [
+        "chat"
+       ],
+       "about": "the model that writes"
+      },
+      "library": {
+       "needs": [
+        "knowledge_query",
+        "knowledge_add"
+       ],
+       "about": "the knowledge group(s) holding the setting. Optional: left empty, the region templates are written from the notes alone.",
+       "optional": true,
+       "many": true
+      }
+     },
+     "keep": true,
+     "params": {
+      "region": {},
+      "notes": {},
+      "words": {},
+      "options": {},
+      "think": {}
+     },
+     "steps": [
+      {
+       "id": "q",
+       "type": "expr",
+       "needs": [
+        "region"
+       ],
+       "gives": [
+        "question"
+       ],
+       "config": {
+        "expr": "'Everything known about the region or society called ' + str(region) + ': geography and climate, economy and what people live from, the occupations that exist and roughly how common each is, social classes and who holds power, family and household customs, religion and beliefs, language(s), typical ages and household sizes, recent history, the pressures and dangers people there live with, and how they treat outsiders.'",
+        "give": "question"
+       }
+      },
+      {
+       "id": "ask",
+       "type": "capability",
+       "needs": [
+        "question",
+        "options"
+       ],
+       "gives": [
+        "found"
+       ],
+       "config": {
+        "role": "library",
+        "capability": "knowledge_query",
+        "body": {
+         "query": "{question}",
+         "options": "{options}"
+        },
+        "give": {
+         "found": "text"
+        },
+        "all": true
+       }
+      },
+      {
+       "id": "frame",
+       "type": "expr",
+       "needs": [
+        "region",
+        "found",
+        "notes",
+        "words"
+       ],
+       "gives": [
+        "framed"
+       ],
+       "config": {
+        "expr": "[dict(role='user', content='You are preparing a working template of one region of a fictional setting, for writers who will not have the source notes. Use only what the notes below support; where they are silent, write \"not established\" instead of inventing.\\n\\nREGION: ' + str(region) + '\\n\\nNOTES FROM THE SETTING:\\n' + str(found or '(none found)') + '\\n\\nTHE AUTHOR ADDS:\\n' + str(notes or '(nothing)') + '\\n\\nWrite the template in at most ' + str(words) + ' words under exactly these headings:\\n## Land and livelihood\\n## Occupations and rough shares (a list: occupation - share of working people)\\n## Social order and power\\n## Households, ages, customs\\n## Beliefs and language\\n## Pressures and dangers\\n## Attitude to outsiders\\n## Not established (what the notes leave open)')]",
+        "give": "framed"
+       }
+      },
+      {
+       "id": "write",
+       "type": "capability",
+       "needs": [
+        "framed"
+       ],
+       "gives": [
+        "template"
+       ],
+       "config": {
+        "role": "main",
+        "capability": "chat",
+        "body": {
+         "messages": "{framed}",
+         "think": "{think}"
+        },
+        "give": {
+         "template": "text"
+        }
+       }
+      }
+     ]
+    },
+    "each": "regions",
+    "in_turn": true,
+    "inputs": {
+     "region": "{item}",
+     "notes": "{notes}",
+     "words": "{words}",
+     "options": "{options}",
+     "think": "{think}"
+    },
+    "give": {
+     "templates": "template"
+    }
+   }
+  },
+  {
+   "id": "there",
+   "type": "expr",
+   "needs": [
+    "templates"
+   ],
+   "gives": [
+    "there"
+   ],
+   "config": {
+    "expr": "templates[-1]",
+    "give": "there"
+   }
+  },
+  {
+   "id": "from",
+   "type": "expr",
+   "needs": [
+    "origins",
+    "templates"
+   ],
+   "gives": [
+    "origin_list"
+   ],
+   "config": {
+    "expr": "[dict(region=r, template=t) for r, t in zip(origins, templates)]",
+    "give": "origin_list"
+   }
+  },
+  {
+   "id": "round2",
+   "type": "pipeline",
+   "needs": [
+    "origin_list"
+   ],
+   "gives": [
+    "groups",
+    "rosters",
+    "left_people"
+   ],
+   "keep": true,
+   "config": {
+    "plan": {
+     "name": "People of one region",
+     "roles": {
+      "main": {
+       "needs": [
+        "chat"
+       ],
+       "about": "the model that writes"
+      }
+     },
+     "keep": true,
+     "params": {
+      "origin": {},
+      "count": {},
+      "failed_stop": {},
+      "think": {}
+     },
+     "steps": [
+      {
+       "id": "region",
+       "type": "expr",
+       "needs": [
+        "origin"
+       ],
+       "gives": [
+        "region"
+       ],
+       "config": {
+        "expr": "origin['region']",
+        "give": "region"
+       }
+      },
+      {
+       "id": "template",
+       "type": "expr",
+       "needs": [
+        "origin"
+       ],
+       "gives": [
+        "template"
+       ],
+       "config": {
+        "expr": "origin['template']",
+        "give": "template"
+       }
+      },
+      {
+       "id": "frame",
+       "type": "expr",
+       "needs": [
+        "region",
+        "template",
+        "count"
+       ],
+       "gives": [
+        "framed"
+       ],
+       "config": {
+        "expr": "[dict(role='user', content='REGION TEMPLATE (' + str(region) + '):\\n' + str(template) + '\\n\\nList ' + str(count) + ' people who together are a believable cross-section of this place: ages from children to the old in realistic proportion, both sexes, households that make sense (some related to each other), and occupations in about the shares the template gives - most people do the common work; at most one or two have an unusual trade. Children and the very old have no occupation. Names fit the region and none repeats.\\n\\nOne person per line, nothing else, in exactly this form:\\nname | age | sex | occupation or \"none\" | household (who they live with) | standing (one or two words)')]",
+        "give": "framed"
+       }
+      },
+      {
+       "id": "list",
+       "type": "capability",
+       "needs": [
+        "framed"
+       ],
+       "gives": [
+        "roster"
+       ],
+       "config": {
+        "role": "main",
+        "capability": "chat",
+        "body": {
+         "messages": "{framed}",
+         "think": "{think}"
+        },
+        "give": {
+         "roster": "text"
+        }
+       }
+      },
+      {
+       "id": "lines",
+       "type": "expr",
+       "needs": [
+        "roster"
+       ],
+       "gives": [
+        "lines"
+       ],
+       "config": {
+        "expr": "[l.strip().lstrip('-*0123456789. ').strip() for l in str(roster).splitlines() if l.count('|') >= 4 and l.split('|')[1].strip().isdigit()]",
+        "give": "lines"
+       }
+      },
+      {
+       "id": "each",
+       "type": "pipeline",
+       "needs": [
+        "lines",
+        "region",
+        "template",
+        "roster"
+       ],
+       "gives": [
+        "profiles",
+        "left_out"
+       ],
+       "keep": true,
+       "config": {
+        "plan": {
+         "name": "Describe one person",
+         "roles": {
+          "main": {
+           "needs": [
+            "chat"
+           ],
+           "about": "the model that writes"
+          }
+         },
+         "keep": true,
+         "params": {
+          "line": {},
+          "region": {},
+          "template": {},
+          "roster": {},
+          "think": {}
+         },
+         "steps": [
+          {
+           "id": "frame",
+           "type": "expr",
+           "needs": [
+            "line",
+            "region",
+            "template",
+            "roster"
+           ],
+           "gives": [
+            "framed"
+           ],
+           "config": {
+            "expr": "[dict(role='user', content='REGION TEMPLATE (' + str(region) + '):\\n' + str(template) + '\\n\\nEVERYONE IN THIS GROUP (for consistency: relatives, neighbours, rivals may be among them):\\n' + str(roster) + '\\n\\nDescribe this one person:\\n' + str(line) + '\\n\\nThis is an ordinary member of the community, not a hero: no secret destinies, no rare talents unless the roster line says so. Write under exactly these headings, 2-4 sentences each:\\n## Who they are (name, age, household, standing)\\n## Work and skills (what they can actually do, and how well)\\n## Quirks and habits\\n## Under pressure (how they act when frightened, hungry, insulted, or when plans fail)\\n## With strangers and authority\\n## What they want, what they fear losing')]",
+            "give": "framed"
+           }
+          },
+          {
+           "id": "write",
+           "type": "capability",
+           "needs": [
+            "framed"
+           ],
+           "gives": [
+            "profile"
+           ],
+           "config": {
+            "role": "main",
+            "capability": "chat",
+            "body": {
+             "messages": "{framed}",
+             "think": "{think}"
+            },
+            "give": {
+             "profile": "text"
+            }
+           }
+          }
+         ]
+        },
+        "each": "lines",
+        "failed": "left_out",
+        "failed_stop": "{failed_stop}",
+        "inputs": {
+         "line": "{item}",
+         "region": "{region}",
+         "template": "{template}",
+         "roster": "{roster}",
+         "think": "{think}"
+        },
+        "give": {
+         "profiles": "profile"
+        }
+       }
+      },
+      {
+       "id": "people",
+       "type": "expr",
+       "needs": [
+        "lines",
+        "profiles",
+        "region"
+       ],
+       "gives": [
+        "people"
+       ],
+       "config": {
+        "expr": "[dict(region=region, line=l, profile=p) for l, p in zip(lines, profiles) if p]",
+        "give": "people"
+       }
+      }
+     ]
+    },
+    "each": "origin_list",
+    "in_turn": true,
+    "inputs": {
+     "origin": "{item}",
+     "count": "{count}",
+     "failed_stop": "{failed_stop}",
+     "think": "{think}"
+    },
+    "give": {
+     "groups": "people",
+     "rosters": "roster",
+     "left_people": "left_out"
+    }
+   }
+  },
+  {
+   "id": "deal",
+   "type": "expr",
+   "needs": [
+    "groups",
+    "times"
+   ],
+   "gives": [
+    "people"
+   ],
+   "config": {
+    "expr": "[dict(p, since=times[n % len(times)]) for n, p in enumerate(p for g in groups for p in g)]",
+    "give": "people"
+   }
+  },
+  {
+   "id": "round3",
+   "type": "pipeline",
+   "needs": [
+    "people",
+    "there"
+   ],
+   "gives": [
+    "outcomes",
+    "left_out"
+   ],
+   "keep": true,
+   "config": {
+    "plan": {
+     "name": "One person in the new place",
+     "roles": {
+      "main": {
+       "needs": [
+        "chat"
+       ],
+       "about": "the model that writes"
+      }
+     },
+     "keep": true,
+     "params": {
+      "person": {},
+      "there": {},
+      "destination": {},
+      "scenario": {},
+      "known": {},
+      "share": {},
+      "think": {}
+     },
+     "steps": [
+      {
+       "id": "frame",
+       "type": "expr",
+       "needs": [
+        "person",
+        "there",
+        "destination",
+        "scenario",
+        "known",
+        "share"
+       ],
+       "gives": [
+        "framed"
+       ],
+       "config": {
+        "expr": "[dict(role='user', content='THE NEW PLACE (' + str(destination) + '):\\n' + str(there) + '\\n\\nWORK, SKILLS AND RULES ALREADY ESTABLISHED THERE:\\n' + str(known or '(none yet)') + '\\n\\nWHAT HAPPENED:\\n' + str(scenario) + '\\nNewcomers like this person are about ' + str(share) + '% of the people there.\\n\\nTHE PERSON (from ' + str(person['region']) + '; ' + str(person['line']) + '):\\n' + str(person['profile']) + '\\n\\nTIME SINCE THEY ARRIVED: ' + str(person['since']) + '\\n\\nSay what has realistically become of this person by now, staying true to their profile and to what the new place is - most people end up in ordinary positions; some fail. Where the new place has no established answer, propose the simplest one that fits and mark it PROPOSED. Write under exactly these headings:\\n## Situation now (housing, household, standing)\\n## Work (what they do; which old skill carried over, or what they had to learn)\\n## Training (what, from whom, how long, what it cost them) - or \"none\"\\n## Business or institution this implies (one that must exist for the above to be true)\\n## Language (how they get by; what still fails)\\n## Culture clash (one concrete incident and how it ended)\\n## Rule or custom they ran into (written or unwritten)\\n## Next (where this is heading in a few years)')]",
+        "give": "framed"
+       }
+      },
+      {
+       "id": "write",
+       "type": "capability",
+       "needs": [
+        "framed"
+       ],
+       "gives": [
+        "outcome"
+       ],
+       "config": {
+        "role": "main",
+        "capability": "chat",
+        "body": {
+         "messages": "{framed}",
+         "think": "{think}"
+        },
+        "give": {
+         "outcome": "text"
+        }
+       }
+      }
+     ]
+    },
+    "each": "people",
+    "failed": "left_out",
+    "failed_stop": "{failed_stop}",
+    "inputs": {
+     "person": "{item}",
+     "there": "{there}",
+     "destination": "{destination}",
+     "scenario": "{scenario}",
+     "known": "{known}",
+     "share": "{share}",
+     "think": "{think}"
+    },
+    "give": {
+     "outcomes": "outcome"
+    }
+   }
+  },
+  {
+   "id": "told",
+   "type": "expr",
+   "needs": [
+    "people",
+    "outcomes"
+   ],
+   "gives": [
+    "told"
+   ],
+   "config": {
+    "expr": "['### ' + p['line'].split('|')[0].strip() + ' (from ' + str(p['region']) + ', there ' + str(p['since']) + ')\\n' + o for p, o in zip(people, outcomes) if o]",
+    "give": "told"
+   }
+  },
+  {
+   "id": "batches",
+   "type": "expr",
+   "needs": [
+    "told",
+    "batch"
+   ],
+   "gives": [
+    "batches"
+   ],
+   "config": {
+    "expr": "[told[i:i + max(1, int(batch))] for i in range(0, len(told), max(1, int(batch)))]",
+    "give": "batches"
+   }
+  },
+  {
+   "id": "round4",
+   "type": "pipeline",
+   "needs": [
+    "batches",
+    "there"
+   ],
+   "gives": [
+    "synthesis"
+   ],
+   "keep": true,
+   "config": {
+    "plan": {
+     "name": "Fold outcomes into the synthesis",
+     "roles": {
+      "main": {
+       "needs": [
+        "chat"
+       ],
+       "about": "the model that writes"
+      }
+     },
+     "keep": true,
+     "params": {
+      "item": {},
+      "so_far": {
+       "default": ""
+      },
+      "destination": {},
+      "there": {},
+      "think": {}
+     },
+     "steps": [
+      {
+       "id": "frame",
+       "type": "expr",
+       "needs": [
+        "item",
+        "so_far",
+        "destination",
+        "there"
+       ],
+       "gives": [
+        "framed"
+       ],
+       "config": {
+        "expr": "[dict(role='user', content='You are consolidating a simulation of newcomers settling in ' + str(destination) + ' into material the author can use to complete the setting.\\n\\nTHE PLACE AS ESTABLISHED:\\n' + str(there) + '\\n\\nSYNTHESIS SO FAR:\\n' + str(so_far or '(empty - this is the first batch)') + '\\n\\nNEXT OUTCOMES:\\n' + '\\n'.join(str(x) for x in item) + '\\n\\nWrite the whole synthesis again so that it also covers these outcomes. Merge duplicates, keep counts (how many people each point rests on), keep PROPOSED marks, and never drop a point that is already there. Headings, exactly:\\n## Roles and jobs (role - who fits it - how many took it)\\n## Businesses and institutions that must exist\\n## Training paths (from - to - how long - who teaches)\\n## Rules and customs, written and unwritten\\n## Language: how newcomers get by, at arrival and after years\\n## Culture clashes that recur\\n## Short term against long term (what changes with years there)\\n## People worth following (ordinary people who became interesting, and why)\\n## Contradictions and gaps found in the setting\\n## Suggestions for the setting')]",
+        "give": "framed"
+       }
+      },
+      {
+       "id": "write",
+       "type": "capability",
+       "needs": [
+        "framed"
+       ],
+       "gives": [
+        "synthesis"
+       ],
+       "config": {
+        "role": "main",
+        "capability": "chat",
+        "body": {
+         "messages": "{framed}",
+         "think": "{think}"
+        },
+        "give": {
+         "synthesis": "text"
+        }
+       }
+      }
+     ]
+    },
+    "each": "batches",
+    "carry": [
+     "synthesis"
+    ],
+    "inputs": {
+     "item": "{item}",
+     "so_far": "{synthesis}",
+     "destination": "{destination}",
+     "there": "{there}",
+     "think": "{think}"
+    }
+   }
+  },
+  {
+   "id": "doc_regions",
+   "type": "expr",
+   "needs": [
+    "regions",
+    "templates"
+   ],
+   "gives": [
+    "doc_regions"
+   ],
+   "config": {
+    "expr": "'\\n'.join('# ' + str(r) + '\\n' + '\\n' + str(t) + '\\n' for r, t in zip(regions, templates))",
+    "give": "doc_regions"
+   }
+  },
+  {
+   "id": "doc_people",
+   "type": "expr",
+   "needs": [
+    "people",
+    "left_people"
+   ],
+   "gives": [
+    "doc_people"
+   ],
+   "config": {
+    "expr": "'\\n'.join('# ' + p['line'].split('|')[0].strip() + ' (' + str(p['region']) + ')' + '\\n' + p['line'] + '\\n' + '\\n' + p['profile'] + '\\n' for p in people) + ''.join('\\n- left out: ' + str(f['item']) + ': ' + f['error'] for g in left_people for f in g)",
+    "give": "doc_people"
+   }
+  },
+  {
+   "id": "doc_outcomes",
+   "type": "expr",
+   "needs": [
+    "told",
+    "left_out"
+   ],
+   "gives": [
+    "doc_outcomes"
+   ],
+   "config": {
+    "expr": "'\\n'.join(t + '\\n' for t in told) + ('\\n' + '# Left out' + '\\n' + '\\n'.join('- ' + str(f['item'].get('line', f['item'])) + ': ' + f['error'] for f in left_out) if left_out else '')",
+    "give": "doc_outcomes"
+   }
+  },
+  {
+   "id": "w_regions",
+   "type": "file_write",
+   "once": true,
+   "needs": [
+    "doc_regions",
+    "folder"
+   ],
+   "gives": [
+    "w_regions"
+   ],
+   "config": {
+    "space": "{space}",
+    "path": "{folder}/regions.md",
+    "of": "doc_regions",
+    "give": "w_regions"
+   }
+  },
+  {
+   "id": "w_people",
+   "type": "file_write",
+   "once": true,
+   "needs": [
+    "doc_people",
+    "folder"
+   ],
+   "gives": [
+    "w_people"
+   ],
+   "config": {
+    "space": "{space}",
+    "path": "{folder}/people.md",
+    "of": "doc_people",
+    "give": "w_people"
+   }
+  },
+  {
+   "id": "w_outcomes",
+   "type": "file_write",
+   "once": true,
+   "needs": [
+    "doc_outcomes",
+    "folder"
+   ],
+   "gives": [
+    "w_outcomes"
+   ],
+   "config": {
+    "space": "{space}",
+    "path": "{folder}/outcomes.md",
+    "of": "doc_outcomes",
+    "give": "w_outcomes"
+   }
+  },
+  {
+   "id": "w_synthesis",
+   "type": "file_write",
+   "once": true,
+   "needs": [
+    "synthesis",
+    "folder"
+   ],
+   "gives": [
+    "w_synthesis"
+   ],
+   "config": {
+    "space": "{space}",
+    "path": "{folder}/synthesis.md",
+    "of": "synthesis",
+    "give": "w_synthesis"
+   }
+  }
+ ]
+}

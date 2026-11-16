@@ -105,7 +105,7 @@ class Resources:
         self.state(f"{g}/ram", "total_gb", hw.get("ram_gb"), "GB")
         for loc in locs.get("locations", []): self.state(f"""{g}/storage/{loc["name"]}""", "total_gb", (loc.get("disk") or {}).get("total_gb"), "GB", "reported by the machine")
         found = 0
-        for m in [m for m in ms.get("models", []) if m.get("size")]:
+        for m in [m for m in ms.get("models", []) if m.get("size") and m.get("adapter") != "remote"]:   # a model the machine only passes on from another server (its "remote" program: <source>/<model>) is not a copy it holds; it is listed where it is kept
             facts = {}
             if "chat" in m.get("capabilities", []) or "embed" in m.get("capabilities", []):
                 try: facts = await providers.machine(p, "GET", f"""/api/model/facts?model={m["name"]}""", timeout=20.0)
@@ -118,10 +118,24 @@ class Resources:
             found += 1
         return {"group": g, "models": found, "parts": len(self.parts(g))}
 
+    async def _sync_server(self, p: dict) -> dict:
+        """A server that does not speak the node contract (speaks: ollama, ...) as a group of kind "server": the models it lists, each a copy kept there by the server itself. It says nothing of its machine, and its files are its own to move or remove, so it has no parts and its copies only show where a model is."""
+        g = p["id"]
+        try: ms = await providers.assets(p, timeout=20.0)
+        except providers.ProviderError as e: return {"group": g, "error": str(e)}
+        with self._db() as db:
+            db.execute("DELETE FROM copies WHERE grp=?", (g,))
+            self._put(db, "groups", {"id": g, "kind": "server", "name": p.get("name") or g, "provider": g})
+            for m in ms:
+                mid = f"""{m["name"].replace("-", "_")}-{int(m.get("size") or 0)}"""
+                if not db.execute("SELECT 1 FROM models WHERE id=?", (mid,)).fetchone(): self._put(db, "models", {"id": mid, "name": m["name"], "facts": {"capabilities": m.get("capabilities", [])}})
+                self._put(db, "copies", {"model": mid, "grp": g, "name": m["name"], "location": f"""kept by the {p["speaks"]} server itself""", "size": int(m.get("size") or 0), "t": time.time()})
+        return {"group": g, "models": len(ms), "parts": 0}
+
     async def sync(self) -> list:
-        """Every Magpie provider read again. Servers that are not Magpie (speaks: ollama) are groups with what they list."""
+        """Every provider read again: Magpie nodes as machines with their parts, servers that are not Magpie (speaks: ollama) as groups with the models they list."""
         with self._db() as db: self._put(db, "groups", {"id": PORTAL, "kind": "portal", "name": "this portal", "provider": ""})
-        return await asyncio.gather(*(self._sync_one(p) for p in self.lib.list("provider") if not p.get("speaks")))
+        return await asyncio.gather(*((self._sync_server if p.get("speaks") else self._sync_one)(p) for p in self.lib.list("provider")))
 
     # --- Models as movable resources (D-06): copy, move, remove a copy ---
 
