@@ -1,6 +1,7 @@
 """director.py - carries out plans (plan.py). The plan says what; the director decides how: which steps run together and which one after another, across every run it holds, by what is free and what matters most.
 The director keeps no state of its own that a run depends on. A run is a folder: the plan as it was started, the keys its steps chose to keep, and a journal of what happened. Whatever stops (a step, this process, the machine), a director that opens the folder works out what is left from the keys that exist (plan.wanted) and goes on from there - or from the start, when the plan kept nothing.
 Step types are functions given to the director: async fn(config, inputs, ctx) -> {key: value}. The director knows none of them.
+A warm run (run.meta["warm"]) walks a plan without doing it, to bring up ahead what a real run with the same inputs would use: step types marked warm (fn.warm: they only read, or know a warm run of their own) run as usual, every other step gives None under each key it gives, and a step that fails gives None too, so every step the inputs lead to is reached and its roles placed. Nothing of it is kept.
 Lanes are how steps share something scarce: lane(run, step) names what a step would occupy (a model on a machine, a repository) and caps says how many steps a lane takes at once (1 unless given). Steps in different lanes, or in none, run together. This is where a plan's graph becomes a list when the means require it, without the plan changing.
 Files per run, under <root>/<run id>/: plan.json, run.json (state), kept/<key>.json, once/<step id> (a started once-step), journal.jsonl."""
 import shutil, json, time, uuid, asyncio
@@ -42,8 +43,9 @@ class Run:
         return {**self.meta, "id": self.id, "name": self.plan.get("name", ""), "done": [s["id"] for s in self.plan["steps"] if P.mark(s) in have], "busy": sorted(self.busy), "course": P.course(self.plan, have), "unreached": P.unreached(self.plan, have)}
 
 class Director:
-    def __init__(self, root: Path, types: dict, lane=None, caps: dict = None, on_restart: str = "ask"):
+    def __init__(self, root: Path, types: dict, lane=None, caps: dict = None, on_restart: str = "ask", place=None):
         self.root, self.types, self.lane, self.caps, self.runs, self.held = Path(root), types, lane or (lambda run, step: None), caps or {}, {}, {}   # held: lane -> {(run id, step id)}
+        self.place, self.placing = place, set()   # place: async fn(run, roles) that decides who fills roles a step is about to use; placing: (run id, step id) waiting on it
         self.on_restart = on_restart   # what happens to a run that was under way when its director stopped, unless its plan says otherwise: "ask" (it waits) or "continue"
         self.root.mkdir(parents=True, exist_ok=True)
 
@@ -119,6 +121,11 @@ class Director:
                 if step.get("once") and (run.dir / "once" / step["id"]).exists():
                     run.state("held", held_at=step["id"], error=f"""{step["id"]} was started before and its end was not kept: decide whether it may run again""")
                     break
+                if self.place and (todo := P.roles_of(run.plan, step) - set(run.meta.setdefault("bound", {}))):   # a role first used now is placed now (a branch not taken never needs its machine); the step starts once it is
+                    if (run.id, step["id"]) not in self.placing:
+                        self.placing.add((run.id, step["id"]))
+                        asyncio.ensure_future(self._placed(run, step, todo))
+                    continue
                 lane = self.lane(run, step)
                 if lane and len(self.held.setdefault(lane, set())) >= self.caps.get(lane, 1): continue
                 if lane: self.held[lane].add((run.id, step["id"]))
@@ -126,17 +133,30 @@ class Director:
                 run.busy[step["id"]] = asyncio.ensure_future(self._step(run, step, lane))
             if run.meta["state"] == "running" and not run.busy and not ready: run.state("done", ended=time.time(), unreached=P.unreached(run.plan, set(run.data)))
 
+    async def _placed(self, run: Run, step: dict, todo: set):
+        """The roles a step is about to use, placed; a role that cannot be filled leaves the run "unplaced" with the reason (go again once a binding or a machine has changed)."""
+        try: await self.place(run, todo)
+        except Exception as e:   # ValueError (nothing fits) or a provider fault, said where the run shows it
+            if run.meta["state"] == "running" and not run.busy: run.state("unplaced", error=f"""{step["id"]}: {e}""")
+            elif run.meta["state"] == "running": run.meta["error"] = f"""{step["id"]}: {e}"""
+        self.placing.discard((run.id, step["id"]))
+        self._fill()
+
     async def _step(self, run: Run, step: dict, lane):
         run.note("start", step=step["id"], lane=lane)
         t0, out, err = time.time(), None, None
         took = {**{k: run.data[k] for k in P.needs(step)}, **{name: [run.data[k] for k in ks] if isinstance(ks, list) else run.data[ks] for name, ks in step.get("from", {}).items()}}
-        try: out = {**{step.get("as", {}).get(k, k): v for k, v in (await self.types[step["type"]](step.get("config") or {}, took, SimpleNamespace(run=run, step=step, director=self)) or {}).items()}, P.mark(step): True}
+        warm, fn = run.meta.get("warm"), self.types[step["type"]]
+        try: out = {**({k: None for k in P.gives(step)} if warm and not getattr(fn, "warm", False) else {step.get("as", {}).get(k, k): v for k, v in (await fn(step.get("config") or {}, took, SimpleNamespace(run=run, step=step, director=self)) or {}).items()}), P.mark(step): True}   # a warm run walks the plan without doing it: a type not marked warm (one that changes something) is not run
         except asyncio.CancelledError: err = "stopped"
-        except Exception as e: err = f"{type(e).__name__}: {e}"
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            if warm: out, err = {**{k: None for k in P.gives(step)}, P.mark(step): True}, None   # a warm run goes on past a step that fails on the empty values before it
+            if warm: run.note("warm_skip", step=step["id"], why=f"{type(e).__name__}: {e}"[:300])
         if lane: self.held[lane].discard((run.id, step["id"]))
         del run.busy[step["id"]]
         if out:
-            if P.keeps(run.plan, step): run.keep(out)
+            if P.keeps(run.plan, step) and not warm: run.keep(out)
             run.data.update(out)
         run.note("end", step=step["id"], seconds=round(time.time() - t0, 3), kept=bool(out) and P.keeps(run.plan, step), **({"error": err} if err else {}))
         if err and err != "stopped" and run.meta["state"] == "running": run.state("failed", error=f"""{step["id"]}: {err}""")

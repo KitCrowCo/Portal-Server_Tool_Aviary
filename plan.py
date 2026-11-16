@@ -15,6 +15,10 @@ import re, itertools
 def mark(step: dict) -> str: return f"""@{step["id"]}"""
 def needs(step: dict) -> set: return set(step.get("needs", []))
 def gives(step: dict) -> set: return set(step.get("gives", []))
+def roles_of(plan: dict, step: dict) -> set:
+    """The plan's roles a step works through (its config's "role", or "from" and "to" for one that carries between two)."""
+    c = step.get("config") or {}
+    return {c[k] for k in ("role", "from", "to") if isinstance(c.get(k), str) and c[k] in (plan.get("roles") or {})}
 def keeps(plan: dict, step: dict) -> bool: return bool(step.get("keep", plan.get("keep", False)))
 def given(plan: dict) -> set: return {*(plan.get("params") or {}), *(plan.get("data") or {})}
 

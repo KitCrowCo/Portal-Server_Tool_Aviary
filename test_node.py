@@ -17,7 +17,7 @@ async def main():
     e.lib.save("provider", {"id": "n1", "name": "Test node", "url": URL, "key": KEY})
     hello = {"messages": [{"role": "user", "content": "hello"}]}
     # a role nobody bound, with more than one possible model: refused with the choices, nothing guessed
-    r = await e.start("chat_turn", hello); assert await until(e, r) == "unplaced", e.view(r); print("unbound:", e.view(r)["error"][:150])
+    r = await e.start("chat_turn", hello); assert await until(e, r) == "done", e.view(r); print("nothing set: placed over everything that can do it (D-01):", e.view(r)["bound"]["main"]["asset"])
     # bound by a profile; then the model changed by editing the profile and nothing else
     e.lib.save("bindings", {"id": "base", "roles": {"main": {"asset": M1}, "subject": {"asset": M1}}})
     r = await e.start("chat_turn", hello, profiles=["base"]); assert await until(e, r) == "done"; a1 = e.director.runs[r].data["text"]
@@ -30,7 +30,7 @@ async def main():
     e.lib.save("bindings", {"id": "mine", "inherits": "base", "roles": {"main": [{"asset": M2, "when": "chars > 200", "note": "long prompts"}, {"asset": "not-there", "when": "images"}, {"asset": M1}]}})
     for text, want in (("hello", M1), ("hello " * 60, M2)):
         r = await e.start(cases, {"messages": [{"role": "user", "content": text}]}, profiles=["mine"]); assert await until(e, r) == "done"; b = e.director.runs[r].meta["bound"]["main"]; assert b["asset"] == want and not b["pinned"], b
-    print("candidates by case: short ->", M1, "| long ->", M2, "| passed over for the short one:", e.director.runs[r].meta["bound"]["main"]["passed"] or "none", "/", [x["why"] for x in e.director.runs[await e.start(cases, hello, profiles=["mine"])].meta["bound"]["main"]["passed"]])
+    print("candidates by case: short ->", M1, "| long ->", M2, "| passed over for the short one:", e.director.runs[r].meta["bound"]["main"]["passed"] or "none", "/", [x["why"] for x in e.director.runs[r2].meta["bound"]["main"]["passed"]] if await until(e, r2 := await e.start(cases, hello, profiles=["mine"])) else "")   # roles are placed when their step starts: read once the run has rested
     r = await e.start(cases, {"messages": [{"role": "user", "content": "hello " * 60}]}, profiles=["mine"], pins={"main": {"asset": M1}}); await until(e, r); b = e.director.runs[r].meta["bound"]["main"]; assert b["asset"] == M1 and b["pinned"], b
     r = await e.start(cases, hello, profiles=["mine"], pins={"main": {"asset": "not-there"}}); assert await until(e, r) == "unplaced" and "pinned" in e.view(r)["error"], e.view(r)
     # the measurement set, from its file; everything stops in the middle; another Aviary opens the same data and goes on

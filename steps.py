@@ -1,6 +1,6 @@
 """steps.py - the step types Aviary ships. Each is one function: async fn(config, inputs, ctx) -> {name: value}; config is the step's own data, inputs are the keys it needs, by the names it uses.
 None of them knows a machine, a model or a program: work on a provider goes through the role the step names (ctx.run.meta["bound"][role], decided by roles.place)."""
-import re, sys, json, time, base64, asyncio, fnmatch, hashlib
+import mimetypes, re, sys, json, time, base64, asyncio, fnmatch, hashlib
 from . import plan as P, providers, text
 
 def _dig(d, path: str):
@@ -8,25 +8,30 @@ def _dig(d, path: str):
     return d
 
 def _bound(ctx, role: str) -> tuple:
-    b = ctx.run.meta["bound"][role]
+    b = ctx.run.meta["bound"][role]   # placed by the director before the step started (Aviary.bind)
     return b, ctx.director.aviary.lib.get("provider", b["provider"])
 
 def _empty(ctx, config: dict) -> bool:
     """An optional role nobody filled: the step gives nothing (None under each name) instead of failing the run."""
-    return config["role"] not in ctx.run.meta.get("bound", {}) and bool((ctx.run.plan.get("roles") or {}).get(config["role"], {}).get("optional"))
+    return ctx.run.meta.get("bound", {}).get(config["role"], ...) is None
+
+def _body(b: dict, config: dict, inputs: dict) -> dict:
+    """The request a capability step sends to the provider its role was placed on: the binding's own body (its options), the step's body over it, and the placed asset as the model. "model": false - asked of the role's provider without naming its asset (a program that is not a model, like a prompt encoder beside an image model)"""
+    mine = P.render(config.get("body") or {}, inputs)
+    return {**b.get("body", {}), **mine, **({"options": {**b["body"]["options"], **mine["options"]}} if isinstance(b.get("body", {}).get("options"), dict) and isinstance(mine.get("options"), dict) else {}), **({"model": b["asset"]} if b.get("asset") and config.get("model", True) else {})}
 
 async def capability(config: dict, inputs: dict, ctx) -> dict:
     """Any capability, through a role. config: {"role", "capability", "body": the request ({key} filled from inputs), "give": {name: part of the answer}}.
-    Parts: text, thinking, tool_calls, result (and result.<field>), usage (and usage.<field>), seconds, job. "all": true - where the role holds several assets (its binding's "also"), every one is asked and the answers are joined. While it works, what the provider reports is passed to whoever watches the run (ctx.run.emit). The binding's own body values come first, the step's over them ("options" joined key by key, so a binding's context size and a step's cache session both hold); the asset is the binding's.
+    Parts: text, thinking, tool_calls, result (and result.<field>), usage (and usage.<field>), seconds, job, provider and asset (where it was done). "all": true - where the role holds several assets (its binding's "also"), every one is asked and the answers are joined. While it works, what the provider reports is passed to whoever watches the run (ctx.run.emit). The binding's own body values come first, the step's over them ("options" joined key by key, so a binding's context size and a step's cache session both hold); the asset is the binding's.
     "detached": true - the work goes on at the provider even if Aviary stops, and a run picked up later joins it there instead of asking twice. For long work; a short answer someone is waiting on does not need it."""
     if _empty(ctx, config): return {name: None for name in config.get("give") or {"text": "text"}}
     first, lib = ctx.run.meta["bound"][config["role"]], ctx.director.aviary.lib
+    if ctx.run.meta.get("warm"): return await _warm(config, inputs, ctx, first)
     async def one(b: dict, n: int) -> dict:
         p, t0 = lib.get("provider", b["provider"]), time.time()
-        mine = P.render(config.get("body") or {}, inputs)
-        rid, body = f"""{ctx.run.id}.{ctx.step["id"]}""" + (f"+{n}" if n else ""), {**b.get("body", {}), **mine, **({"options": {**b["body"]["options"], **mine["options"]}} if isinstance(b.get("body", {}).get("options"), dict) and isinstance(mine.get("options"), dict) else {}), **({"model": b["asset"]} if b.get("asset") and config.get("model", True) else {})}   # "model": false - asked of the role's provider without naming its asset (a program that is not a model, like a prompt encoder beside an image model)
+        rid, body = f"""{ctx.run.id}.{ctx.step["id"]}""" + (f"+{n}" if n else ""), {**_body(b, config, inputs), **({"priority": ctx.run.meta["priority"]} if ctx.run.meta.get("priority") else {})}   # a run started with priority: the machine closes what stands in its way as soon as that has finished what it is doing
         out = await (providers.run_detached(p, config["capability"], body, rid) if config.get("detached") else providers.run(p, config["capability"], body, rid, on_event=lambda ev: ctx.run.emit(ctx.step, ev)))
-        out["seconds"] = round(time.time() - t0, 3)
+        out.update(seconds=round(time.time() - t0, 3), provider=p["id"], asset=b.get("asset", ""))   # where it was done: a result kept on that machine (an encoding) names it
         ctx.run.note("work", step=ctx.step["id"], role=config["role"], capability=config["capability"], provider=p["id"], asset=b.get("asset", ""), usage=out.get("usage") or {})   # where the work was done and what the provider reported of it, kept with the run whatever the plan gives or keeps: the source of measure.py's rows
         return out
     give = config.get("give") or {"text": "text"}
@@ -38,6 +43,16 @@ async def capability(config: dict, inputs: dict, ctx) -> dict:
         if all(isinstance(v, str) or v is None for v in vals): return "\n\n".join(f"""[from {b["asset"]}]\n{v}""" for b, v in zip(used, vals) if v)
         return [x for v in vals for x in v] if all(isinstance(v, list) for v in vals) else vals
     return {name: joined(part) for name, part in give.items()}
+
+async def _warm(config: dict, inputs: dict, ctx, b: dict) -> dict:
+    """A warm run (Aviary.warm): what this step would use is brought up on the machine its role was placed on, and how that went is noted on the run, per role; the step gives nothing (None under each name), so what follows is walked through the same way."""
+    if config["role"] in (ctx.run.meta.get("warm_roles") or [config["role"]]) and config["role"] not in ctx.run.meta.setdefault("warmed", {}):
+        p, t0 = ctx.director.aviary.lib.get("provider", b["provider"]), time.time()
+        try: said = await providers.warm(p, config["capability"], b.get("asset", ""), _body(b, config, inputs))
+        except providers.ProviderError as e: said = {"error": str(e)[:400]}
+        ctx.run.meta["warmed"][config["role"]] = {**said, "provider": p["id"], "asset": b.get("asset", ""), "capability": config["capability"], "seconds": round(time.time() - t0, 2)}
+        ctx.run.note("warmed", step=ctx.step["id"], role=config["role"], **ctx.run.meta["warmed"][config["role"]])
+    return {name: None for name in config.get("give") or {"text": "text"}}
 
 async def describe(config: dict, inputs: dict, ctx) -> dict:
     """What a role's provider says about itself. config: {"role", "verbs": [describe | state | memory | modules | offer | assets | interface], "give": name}."""
@@ -59,10 +74,9 @@ async def shape(config: dict, inputs: dict, ctx) -> dict:
     """Values built from inputs, no work done. config: {"set": {name: template}}."""
     return P.render(config["set"], inputs)
 
-# --- agent: a model that works in rounds and may call pipelines as its tools ---
+# --- Pipelines as tools (for the step "agent", agent_loop.py) ---
 
 _JSON_TYPES = {"integer": "integer", "number": "number", "boolean": "boolean", "list": "array", "items": "array", "object": "object", "options": "object"}
-_CALL = re.compile(r"```(?:json|tool)?\s*(\{.*?\})\s*```", re.DOTALL)
 
 def _tool(eng, spec) -> dict:
     """One tool an agent may call: a pipeline of the library. spec: its id, or {"pipeline": id, "name": what the model calls it, "about": what it is told it does, "fixed": {input: value the plan sets and the model does not see}, "give": [which of its results go back]}. What goes back by default is what the pipeline's last step gives."""
@@ -70,55 +84,6 @@ def _tool(eng, spec) -> dict:
     plan, fixed = eng.lib.get("pipeline", spec["pipeline"]), spec.get("fixed") or {}
     props = {k: {"type": _JSON_TYPES.get(p.get("type"), "string"), "description": " ".join(x for x in (p.get("label", ""), p.get("hint", "")) if x)} for k, p in (plan.get("params") or {}).items() if k not in fixed}
     return {"name": spec.get("name") or spec["pipeline"], "plan": plan, "fixed": fixed, "give": spec.get("give") or plan["steps"][-1].get("gives", []), "schema": {"type": "function", "function": {"name": spec.get("name") or spec["pipeline"], "description": spec.get("about") or plan.get("objective") or plan.get("name", ""), "parameters": {"type": "object", "properties": props, "required": [k for k, p in (plan.get("params") or {}).items() if k not in fixed and "default" not in p]}}}}
-
-def _written_calls(text: str, tools: dict) -> list:
-    """Tool calls a model wrote into its answer instead of making them the program's way: a fenced JSON object {"tool": name, "arguments": {...}} per call. Only names that are tools count; anything else in the text is left alone."""
-    out = []
-    for m in _CALL.finditer(text or ""):
-        try: d = json.loads(m.group(1))
-        except ValueError: continue
-        if isinstance(d, dict) and d.get("tool") in tools: out.append({"name": d["tool"], "arguments": d.get("arguments") or {}})
-    return out
-
-async def agent(config: dict, inputs: dict, ctx) -> dict:
-    """A model working in rounds: it answers, or calls tools; each call is a run of a library pipeline (a real run, named after this step), whose results go back to it; until it answers without calling anything.
-    config: {"role", "messages": template of the conversation so far, "system": template (optional), "tools": [see _tool] or a template giving that list, "rounds": the most rounds (40), "written": true to also tell the model how to write a call into its text and to read such calls (for models and programs without tool calling of their own), "result_chars": how much of one result goes back (20000), "body": more for each request, "give": {name: part}}.
-    Parts given: text (the answer), messages (the whole exchange, tool rounds included), calls ([{round, name, arguments, run, state}]), rounds, open (true when the rounds ran out before an answer).
-    A tool's run belongs to this run: the same owner, limits, profiles and pins. A tool that fails gives the model its error, and the model goes on. Where the exchange stands is kept with the run after every round, so a run picked up later goes on from there instead of starting over."""
-    eng, me, sid = ctx.director.aviary, ctx.run, ctx.step["id"]
-    b, p = _bound(ctx, config["role"])
-    tools = {t["name"]: t for t in (_tool(eng, s) for s in (P.render(config.get("tools") or [], inputs) or []))}
-    kept = me.dir / "agent" / f"{sid}.json"
-    state = json.loads(kept.read_text()) if kept.exists() else {"messages": list(P.render(config["messages"], inputs)), "calls": [], "round": 0}
-    system, written = str(P.render(config.get("system", ""), inputs) or ""), bool(P.render(config.get("written", False), inputs))
-    if written and tools: system = "\n\n".join(x for x in (system, "You can use these tools. To use one, write a fenced block: ```json\n{\"tool\": \"<name>\", \"arguments\": {...}}\n``` and nothing after it; you are then given its result. Tools:\n" + "\n".join(json.dumps(t["schema"]["function"], ensure_ascii=False) for t in tools.values())) if x)
-    most, cap = int(P.render(config.get("rounds", 40), inputs) or 40), int(config.get("result_chars", 20000))
-    async def call(n: int, i: int, c: dict) -> dict:
-        rid, t = f"{me.id}~{sid}~{n}.{i}", tools.get(c["name"])
-        if not t: return {"error": f"""there is no tool named {c["name"]}; the tools are: {", ".join(tools) or "none"}"""}
-        args = c["arguments"] if isinstance(c["arguments"], dict) else json.loads(c["arguments"] or "{}")
-        try: st = await eng.sub(me, rid, t["plan"], {**{k: v for k, v in args.items() if k in (t["plan"].get("params") or {})}, **t["fixed"]}, config.get("roles"))
-        except (ValueError, RuntimeError) as e: return {"error": str(e), "run": rid}
-        child = eng.director.runs[rid]
-        return {"run": rid, "state": st, **({k: child.data.get(k) for k in t["give"]} if st == "done" else {"error": child.meta.get("error", st)})}
-    while state["round"] < most:
-        n, t0 = state["round"], time.time()
-        out = await providers.run(p, "chat", {**b.get("body", {}), **P.render(config.get("body") or {}, inputs), "model": b["asset"], "messages": ([{"role": "system", "content": system}] if system else []) + state["messages"], **({"tools": [t["schema"] for t in tools.values()]} if tools else {})}, f"{me.id}.{sid}.{n}", on_event=lambda ev: ctx.run.emit(ctx.step, ev))
-        me.note("work", step=sid, role=config["role"], capability="chat", provider=p["id"], asset=b.get("asset", ""), usage={**(out.get("usage") or {}), "seconds": round(time.time() - t0, 3)})
-        calls = out.get("tool_calls") or (_written_calls(out["text"], tools) if written else [])
-        state["messages"].append({"role": "assistant", "content": out["text"], **({"tool_calls": [{"type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]} if out.get("tool_calls") else {})})
-        if calls:
-            results = await asyncio.gather(*(call(n, i, c) for i, c in enumerate(calls)))
-            for c, r in zip(calls, results):
-                body = json.dumps({k: v for k, v in r.items() if k not in ("run", "state")}, ensure_ascii=False, default=str)
-                state["messages"].append({"role": "tool", "name": c["name"], "tool_name": c["name"], "content": body if len(body) <= cap else body[:cap] + f"... (cut: {len(body)} characters in all)"})
-                state["calls"].append({"round": n, "name": c["name"], "arguments": c["arguments"], "run": r.get("run", ""), "state": r.get("state", "refused")})
-        state["round"] = n + 1
-        kept.parent.mkdir(exist_ok=True)
-        kept.write_text(json.dumps(state, ensure_ascii=False))
-        if not calls: break
-    done = {"text": state["messages"][-1]["content"] if state["messages"][-1]["role"] == "assistant" else "", "messages": state["messages"], "calls": state["calls"], "rounds": state["round"], "open": state["messages"][-1]["role"] != "assistant" or bool(state["messages"][-1].get("tool_calls"))}
-    return {name: _dig(done, part) for name, part in (config.get("give") or {"text": "text"}).items()}
 
 async def texts(config: dict, inputs: dict, ctx) -> dict:
     """Texts kept in the library (prompts, contexts, skills: any kind whose objects have a text), joined into one. config: {"kind", "ids": an input's template or a list (one id, a list of ids, or nothing), "field": which part ("text"), "join": what goes between them (a blank line), "before"/"after": templates put around the whole, "give": name}.
@@ -129,6 +94,23 @@ async def texts(config: dict, inputs: dict, ctx) -> dict:
     if missing: raise ValueError(f"""the library holds no {config["kind"]} named {", ".join(missing)}""")
     parts = [str(P.render(config.get("before", ""), inputs) or ""), *(str(lib.get(config["kind"], i).get(config.get("field", "text"), "")) for i in ids), str(P.render(config.get("after", ""), inputs) or "")]
     return {config.get("give", "text"): config.get("join", "\n\n").join(p for p in parts if p.strip())}
+
+async def lib_get(config: dict, inputs: dict, ctx) -> dict:
+    """A value from a library object: config {"kind", "id": template, "path": dotted part ("" the whole object), "default": given when the object or the part is not there (without one, that stops the run), "give"}."""
+    oid, lib = str(P.render(config["id"], inputs) or ""), ctx.director.aviary.lib
+    have = lib.has(config["kind"], oid) if oid else False
+    if not have and "default" not in config: raise ValueError(f"""the library holds no {config["kind"]} named {oid or "(none given)"}""")
+    v = _dig(lib.get(config["kind"], oid), config["path"]) if have and config.get("path") else lib.get(config["kind"], oid) if have else None
+    return {config.get("give", "value"): config.get("default") if v is None else v}
+
+async def lib_note(config: dict, inputs: dict, ctx) -> dict:
+    """A record added to a list in a library object (a kept prompt's encodings): config {"kind", "id": template, "field", "record": {name: template}, "same": [names that make two records the same - the newer replaces the older], "when": a key's name (nothing is written unless its value is true), "give"}. The object's earlier version is kept by the library; an object that is not there is left alone."""
+    oid, lib = str(P.render(config["id"], inputs) or ""), ctx.director.aviary.lib
+    if (config.get("when") and not inputs.get(config["when"])) or not oid or not lib.has(config["kind"], oid): return {config.get("give", "noted"): False}
+    o, rec = lib.get(config["kind"], oid), {**P.render(config["record"], inputs), "t": time.time()}
+    same = lambda r: all(r.get(k) == rec.get(k) for k in config.get("same") or [])
+    lib.save(config["kind"], {**o, config["field"]: [r for r in o.get(config["field"]) or [] if not (config.get("same") and same(r))] + [rec]}, by=ctx.run.meta.get("owner", ""))
+    return {config.get("give", "noted"): True}
 
 _SAFE = {"len": len, "str": str, "int": int, "float": float, "bool": bool, "min": min, "max": max, "abs": abs, "sum": sum, "any": any, "all": all, "sorted": sorted, "round": round, "list": list, "dict": dict, "tuple": tuple, "zip": zip, "range": range, "enumerate": enumerate, "reversed": reversed, "isinstance": isinstance, "next": next, "iter": iter, "set": set, "map": map, "filter": filter}
 
@@ -210,6 +192,12 @@ async def file_read(config: dict, inputs: dict, ctx) -> dict:
     fm, path = ctx.director.aviary.space(config["space"])[0], P.render(config["path"], inputs)
     return {config.get("give", "text"): base64.b64encode(fm.resolve(path).read_bytes()).decode() if config.get("base64") else fm.read(path)}
 
+async def file_uri(config: dict, inputs: dict, ctx) -> dict:
+    """The first of the picked files as a data URI (a picture sent to a program), or nothing when none was picked - for optional pictures (a clip's start and end frames). config: {"space", "paths": the picked list (template), "give"}."""
+    fm, picked = ctx.director.aviary.space(P.render(config["space"], inputs))[0], P.render(config["paths"], inputs) or []
+    first = next((fm.resolve(x) for x in (picked if isinstance(picked, list) else [picked]) if x and fm.resolve(x).is_file()), None)
+    return {config.get("give", "uri"): f"""data:{mimetypes.guess_type(first.name)[0] or "application/octet-stream"};base64,{base64.b64encode(first.read_bytes()).decode()}""" if first else None}
+
 async def file_list(config: dict, inputs: dict, ctx) -> dict:
     """Paths of the files in a space, relative to it. config: {"space", "under": one folder, or "paths": picked files and folders (a folder stands for every file in it), "extensions": [".md", ...], "skip": [patterns], "give": name}. Hidden names and __pycache__ are left out."""
     fm = ctx.director.aviary.space(config["space"])[0]
@@ -239,8 +227,9 @@ async def fetch(config: dict, inputs: dict, ctx) -> dict:
     return {config.get("give", "file"): rel}
 
 async def carry(config: dict, inputs: dict, ctx) -> dict:
-    """Files one role's machine made, taken to the machine of another role when the two differ: a prompt encoded on one node and painted on another, a recording heard on one and answered on another. config: {"from": role, "to": role, "location" (the same name on both, "vault"), "path" (template: a file or a folder), "give"}. Through the portal, so no machine is given another's key. A file already there is left as it is (what is carried this way is named by a hash of what made it). Gives the number of files carried; 0 when both roles are on one machine."""
-    (_, src), (_, dst) = _bound(ctx, config["from"]), _bound(ctx, config["to"])
+    """Files one role's machine made, taken to the machine of another role when the two differ: a prompt encoded on one node and painted on another, a recording heard on one and answered on another. config: {"from": role (or "from_at": a template naming the provider, where a kept result already is), "to": role, "location" (the same name on both, "vault"), "path" (template: a file or a folder), "give"}. Through the portal, so no machine is given another's key. A file already there is left as it is (what is carried this way is named by a hash of what made it). Gives the number of files carried; 0 when both roles are on one machine."""
+    src = ctx.director.aviary.lib.get("provider", P.render(config["from_at"], inputs)) if config.get("from_at") else _bound(ctx, config["from"])[1]   # from_at: the machine named by a key (where a kept result is), instead of a role's
+    dst = _bound(ctx, config["to"])[1]
     loc, path, give = config.get("location", "vault"), P.render(config["path"], inputs).strip("/"), config.get("give", "carried")
     if src["id"] == dst["id"]: return {give: 0}
     listing = lambda p: providers.machine(p, "GET", f"/files/{loc}?under={path}&recursive=1")
@@ -255,4 +244,5 @@ async def carry(config: dict, inputs: dict, ctx) -> dict:
     ctx.run.note("carried", step=ctx.step["id"], src=src["id"], to=dst["id"], location=loc, path=path, files=n)
     return {give: n}
 
-TYPES = {"carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "agent": agent}
+TYPES = {"carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "lib_get": lib_get, "lib_note": lib_note, "file_uri": file_uri}   # "agent" is agent_loop.agent, added by Aviary (it imports this file)
+for _f in (capability, describe, fill, digest, shape, expr, regex, chunk, file_read, file_list, texts, lib_get, file_uri): _f.warm = True   # run in a warm run as in any other (director.py): they only read, or warm instead of working (capability)

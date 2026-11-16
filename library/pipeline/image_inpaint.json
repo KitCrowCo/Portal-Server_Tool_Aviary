@@ -1,0 +1,381 @@
+{
+ "name": "Inpaint: repaint part of a picture",
+ "group": "images",
+ "objective": "Part of one picked picture painted again: the area drawn over it (the mask) is painted anew from the prompt, the rest is kept. A kept prompt with a kept encoding is painted from it, with no encoder; otherwise it is encoded first and the encoding noted on the kept prompt.",
+ "about": [
+  "prompt_text",
+  "picked"
+ ],
+ "roles": {
+  "encoder": {
+   "needs": [
+    "text_encode"
+   ],
+   "about": "the encoder model and the machine that encodes - only when no encoding is given (kept_embed empty). A run given an encoding never places or loads it."
+  },
+  "painter": {
+   "needs": [
+    "image_generate"
+   ],
+   "about": "the image model and the machine that paints"
+  }
+ },
+ "params": {
+  "saved": {
+   "label": "Kept prompt",
+   "pick": "image_prompt",
+   "default": "",
+   "hint": "One of Sunbird's kept prompts (Sunbird, Prompts)."
+  },
+  "kept_embed": {
+   "label": "Encoding to paint from",
+   "default": "",
+   "hint": "The id of an encoding made before (Sunbird fills it from the chosen prompt when that prompt is encoded for its current text). With one given, nothing is encoded: the painter starts from it. Empty: the text is encoded first."
+  },
+  "kept_at": {
+   "label": "Where that encoding is kept",
+   "default": "",
+   "hint": "The machine that holds the encoding (it is carried to the painter's machine when that is another one)."
+  },
+  "picked": {
+   "label": "The image to start from",
+   "type": "items",
+   "space_from": "from_space",
+   "default": []
+  },
+  "prompt": {
+   "label": "Words added after the kept prompt",
+   "type": "long",
+   "default": "",
+   "hint": "Optional. With a kept prompt chosen, these are added after it (and it is encoded again, since the text is new). Without one, they are the whole prompt."
+  },
+  "strength": {
+   "label": "How far from the picture, inside the painted area (0 to 1)",
+   "type": "number",
+   "default": 1.0
+  },
+  "steps": {
+   "label": "Steps",
+   "type": "integer",
+   "default": 4
+  },
+  "seed": {
+   "label": "Seed (-1: a new one each time)",
+   "type": "integer",
+   "default": -1
+  },
+  "from_space": {
+   "label": "Picked from",
+   "pick": "space",
+   "default": "media"
+  },
+  "space": {
+   "label": "Kept in",
+   "pick": "space",
+   "default": "media"
+  },
+  "folder": {
+   "label": "Folder there",
+   "default": "images"
+  },
+  "max_len": {
+   "label": "Prompt tokens kept",
+   "type": "integer",
+   "default": 512,
+   "hint": "Longer prompts are cut here at encoding."
+  },
+  "truncate": {
+   "label": "Cut a longer prompt",
+   "type": "boolean",
+   "default": true
+  },
+  "mask": {
+   "label": "What to paint again",
+   "type": "mask",
+   "over": "picked",
+   "default": "",
+   "hint": "Paint over the part to change. White is painted again; the rest is kept."
+  }
+ },
+ "steps": [
+  {
+   "id": "words",
+   "type": "texts",
+   "needs": [
+    "saved",
+    "prompt"
+   ],
+   "gives": [
+    "prompt_text"
+   ],
+   "config": {
+    "kind": "image_prompt",
+    "ids": "{saved}",
+    "after": "{prompt}",
+    "join": "\n",
+    "give": "prompt_text"
+   }
+  },
+  {
+   "id": "choose",
+   "type": "expr",
+   "needs": [
+    "kept_embed"
+   ],
+   "gives": [
+    "go_kept",
+    "go_new"
+   ],
+   "config": {
+    "expr": "'kept' if kept_embed else 'new'",
+    "routes": {
+     "kept": "go_kept",
+     "new": "go_new"
+    }
+   }
+  },
+  {
+   "id": "use",
+   "type": "expr",
+   "needs": [
+    "go_kept",
+    "kept_embed"
+   ],
+   "gives": [
+    "embed"
+   ],
+   "config": {
+    "expr": "kept_embed",
+    "give": "embed"
+   }
+  },
+  {
+   "id": "use_at",
+   "type": "expr",
+   "needs": [
+    "go_kept",
+    "kept_at"
+   ],
+   "gives": [
+    "embed_at"
+   ],
+   "config": {
+    "expr": "kept_at",
+    "give": "embed_at"
+   }
+  },
+  {
+   "id": "encode",
+   "type": "capability",
+   "needs": [
+    "go_new",
+    "prompt_text",
+    "max_len",
+    "truncate"
+   ],
+   "gives": [
+    "embed",
+    "encoded",
+    "embed_at",
+    "encoder"
+   ],
+   "config": {
+    "role": "encoder",
+    "capability": "text_encode",
+    "body": {
+     "prompt": "{prompt_text}",
+     "max_sequence_length": "{max_len}",
+     "hard_truncate": "{truncate}"
+    },
+    "give": {
+     "embed": "result.job_id",
+     "encoded": "result.meta",
+     "embed_at": "provider",
+     "encoder": "asset"
+    }
+   }
+  },
+  {
+   "id": "record",
+   "type": "expr",
+   "needs": [
+    "encoded",
+    "saved",
+    "prompt"
+   ],
+   "gives": [
+    "record"
+   ],
+   "config": {
+    "expr": "bool(saved) and not str(prompt or '').strip()",
+    "give": "record"
+   }
+  },
+  {
+   "id": "note",
+   "type": "lib_note",
+   "needs": [
+    "record",
+    "embed",
+    "embed_at",
+    "encoder",
+    "encoded",
+    "max_len",
+    "prompt_text",
+    "saved"
+   ],
+   "gives": [
+    "noted"
+   ],
+   "config": {
+    "kind": "image_prompt",
+    "id": "{saved}",
+    "field": "encodings",
+    "when": "record",
+    "same": [
+     "at",
+     "encoder",
+     "max_len",
+     "text"
+    ],
+    "record": {
+     "embed": "{embed}",
+     "at": "{embed_at}",
+     "encoder": "{encoder}",
+     "max_len": "{max_len}",
+     "tokens": "{encoded}",
+     "text": "{prompt_text}"
+    },
+    "give": "noted"
+   }
+  },
+  {
+   "id": "carry",
+   "type": "carry",
+   "needs": [
+    "embed",
+    "embed_at"
+   ],
+   "gives": [
+    "carried"
+   ],
+   "config": {
+    "from_at": "{embed_at}",
+    "to": "painter",
+    "location": "vault",
+    "path": "jobs/{embed}",
+    "give": "carried"
+   }
+  },
+  {
+   "id": "list",
+   "type": "file_list",
+   "needs": [
+    "picked",
+    "from_space"
+   ],
+   "gives": [
+    "files"
+   ],
+   "config": {
+    "space": "{from_space}",
+    "paths": "{picked}",
+    "extensions": [
+     ".png",
+     ".jpg",
+     ".jpeg",
+     ".webp"
+    ],
+    "give": "files"
+   }
+  },
+  {
+   "id": "first",
+   "type": "expr",
+   "needs": [
+    "files"
+   ],
+   "gives": [
+    "path"
+   ],
+   "config": {
+    "expr": "files[0]",
+    "give": "path"
+   }
+  },
+  {
+   "id": "read",
+   "type": "file_read",
+   "needs": [
+    "path",
+    "from_space"
+   ],
+   "gives": [
+    "b64"
+   ],
+   "config": {
+    "space": "{from_space}",
+    "path": "{path}",
+    "base64": true,
+    "give": "b64"
+   }
+  },
+  {
+   "id": "paint",
+   "type": "capability",
+   "once": true,
+   "needs": [
+    "embed",
+    "prompt_text",
+    "b64",
+    "strength",
+    "steps",
+    "seed",
+    "carried",
+    "mask"
+   ],
+   "gives": [
+    "file_name"
+   ],
+   "config": {
+    "role": "painter",
+    "capability": "image_generate",
+    "detached": true,
+    "body": {
+     "prompt": "{prompt_text}",
+     "embed_job_id": "{embed}",
+     "image": "data:image/png;base64,{b64}",
+     "strength": "{strength}",
+     "width": 0,
+     "height": 0,
+     "steps": "{steps}",
+     "seed": "{seed}",
+     "mask_image": "{mask}"
+    },
+    "give": {
+     "file_name": "result.file_name"
+    }
+   }
+  },
+  {
+   "id": "bring",
+   "type": "fetch",
+   "needs": [
+    "file_name",
+    "space",
+    "folder"
+   ],
+   "gives": [
+    "made"
+   ],
+   "config": {
+    "role": "painter",
+    "location": "outputs",
+    "path": "{file_name}",
+    "space": "{space}",
+    "into": "{folder}",
+    "give": "made"
+   }
+  }
+ ]
+}

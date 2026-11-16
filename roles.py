@@ -32,14 +32,17 @@ def holds(when: str, case: dict) -> bool:
 SPEED = lambda name, provider: 0.0   # decode speed of a model on a provider, measured or estimated (set by the engine to its resources' speed); among things that fit equally, the faster is taken
 ANY = {"id": "*", "name": "anything that fits", "members": ["*|*"]}   # the pool of everything: a role filled by whatever can do it now, among what the run's owner may use
 
+CAN = ("yes", "wait")   # a machine's plan that needs nothing changed: it starts the work at once, or holds it until its own work in progress ends and then makes room by itself
+def pl_wait(pl: dict) -> bool: return pl.get("fits") == "wait"   # among machines that can, one that starts at once goes before one that waits
+
 async def _from_pool(lib, caps: list, c: dict, pool: dict, found: list) -> dict:
     """A pool's member for the role: of those offered that fit as things stand, one already running first, then the fastest as measured (or estimated) in the resources, then the pool's own order; a pool that says "prefer": "listed" keeps its own order alone."""
     opts = sorted(((p, n) for p, names in found for n in names), key=lambda o: access.rank(pool, o[0]["id"], o[1]))[:24]
     plans = await asyncio.gather(*(providers.ask(p, "plan", body={"capability": caps[0], "model": n}) for p, n in opts), return_exceptions=True) if caps else [{"fits": "yes"}] * len(opts)
-    fit = sorted((i for i, pl in enumerate(plans) if isinstance(pl, dict) and pl.get("fits") == "yes"), key=lambda i: (pool.get("prefer", "running") == "running" and not plans[i].get("running"), pool.get("prefer") != "listed" and -SPEED(opts[i][1], opts[i][0]["id"]), i))
+    fit = sorted((i for i, pl in enumerate(plans) if isinstance(pl, dict) and pl.get("fits") in CAN), key=lambda i: (pl_wait(plans[i]), pool.get("prefer", "running") == "running" and not plans[i].get("running"), pool.get("prefer") != "listed" and -SPEED(opts[i][1], opts[i][0]["id"]), i))
     if not fit: raise ValueError(f"""nothing in the pool {pool.get("name") or pool["id"]} fits as things are: """ + "; ".join(f"""{n} on {p.get("name") or p["id"]}: {pl.get("will", "") if isinstance(pl, dict) else pl}""" for (p, n), pl in zip(opts, plans)))
     (p, n), pl = opts[fit[0]], plans[fit[0]]
-    return {**c, "provider": p["id"], "asset": n, "fits": "yes", "will": pl.get("will", ""), "lane": f"""{p["id"]}/{n}""", "chosen_from": [f"""{q.get("name") or q["id"]}: {m}""" for q, m in opts]}
+    return {**c, "provider": p["id"], "asset": n, "fits": pl["fits"], "will": pl.get("will", ""), "lane": f"""{p["id"]}/{n}""", "running": bool(pl.get("running")), "speed": SPEED(n, p["id"]), "chosen_from": [f"""{q.get("name") or q["id"]}: {m}""" for q, m in opts], "fit_count": len(fit)}
 
 async def _fit(lib, caps: list, c: dict, owner: str = "") -> dict:
     """One candidate completed (provider decided, the provider's plan, its lane), or ValueError with why not. A candidate names an asset, or a pool whose members it may be any of. Assets a pool keeps from the run's owner are passed over as if not offered, and said when one was asked for by name."""
@@ -62,6 +65,7 @@ async def _fit(lib, caps: list, c: dict, owner: str = "") -> dict:
         pl = await providers.ask(p, "plan", body={"capability": caps[0], "model": asset}) if caps else {"fits": "yes"}
         plans.append((p, pl))
         if pl["fits"] == "yes": return {**c, "provider": p["id"], "asset": asset, "fits": "yes", "will": pl.get("will", ""), "lane": f"""{p["id"]}/{asset}"""}
+    if (later := next(((p, pl) for p, pl in plans if pl["fits"] == "wait"), None)): return {**c, "provider": later[0]["id"], "asset": asset, "fits": "wait", "will": later[1].get("will", ""), "lane": f"""{later[0]["id"]}/{asset}"""}   # none can start it at once; this one gets there by itself when its work in progress ends
     p, pl = plans[0]
     ways = "; ".join(w["label"] for w in pl.get("ways", []) if w.get("fits")) or "none"
     raise ValueError(f"""{asset} does not fit on {p.get("name") or p["id"]} as it is set: {pl.get("will", "")} Ways: {ways}""")

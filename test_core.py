@@ -105,5 +105,19 @@ async def more():
     print("9 ok: branch by expression, regex, chunks, Python only where allowed, a pipeline per item / in turn with a carried value; after a stop the finished items were not run again:", sorted({r_ for w, r_, s_, _ in LOG if w == "start"}))
     assert not any(r_.endswith("~0") for w, r_, s_, _ in LOG if w == "start")
 
+async def warm_walk():
+    """A warm run walks the plan without doing it: a step type marked warm runs, one that changes something does not, one that fails on the empty values before it does not stop the walk; nothing of it is left once it rests."""
+    from .aviary import Aviary
+    e, did = Aviary(Path(tempfile.mkdtemp()), [Path(__file__).parent / "library"]), []
+    async def look(config, inputs, ctx): did.append("look"); return {"seen": inputs["x"] + 1}
+    async def change(config, inputs, ctx): did.append("change"); return {"made": 1}
+    look.warm = True
+    e.types.update(look=look, change=change)
+    plan = {"params": {"x": {}}, "steps": [{"id": "l", "type": "look", "needs": ["x"], "gives": ["seen"]}, {"id": "c", "type": "change", "needs": ["seen"], "gives": ["made"]}, {"id": "bad", "type": "expr", "needs": ["made"], "gives": ["y"], "config": {"expr": "made + 1", "give": "y"}}, {"id": "l2", "type": "look", "needs": ["y"], "gives": ["z"]}]}
+    got = await e.warm(plan, {"x": 1})
+    assert did == ["look", "look"] and got == {} and not e.director.runs, (did, got, list(e.director.runs))   # the second look got None and failed: passed over, not a failed run
+    print("10 ok: a warm walk ran the reading steps only, went on past a failing one, and left no run")
+
 asyncio.run(main())
 asyncio.run(more())
+asyncio.run(warm_walk())

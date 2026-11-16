@@ -123,6 +123,41 @@ class Resources:
         with self._db() as db: self._put(db, "groups", {"id": PORTAL, "kind": "portal", "name": "this portal", "provider": ""})
         return await asyncio.gather(*(self._sync_one(p) for p in self.lib.list("provider") if not p.get("speaks")))
 
+    # --- Models as movable resources (D-06): copy, move, remove a copy ---
+
+    def copies(self, mid: str) -> list: return [c for m in self.models() if m["id"] == mid for c in m["copies"]]
+
+    async def files_of(self, p: dict, name: str) -> list:
+        """Where a model's file(s) are on a machine ([{location, path, size}]), as its program says. Empty when it cannot say (a model an outside server keeps)."""
+        try: return (await providers.machine(p, "GET", f"/api/model/facts?model={name}", timeout=20.0)).get("files") or []
+        except providers.ProviderError as e:
+            if " 404" in str(e) or "answered 404" in str(e): return []   # no program there says where this model's files are (a model an outside server keeps)
+            raise
+
+    async def copy(self, mid: str, src: dict, name: str, dst: dict, note=lambda s: None) -> dict:
+        """A copy of the model on dst, sent by src straight to dst (dst makes a ticket for the one folder, so neither holds the other's key). Kept under gguf_local/<name>/ in dst's models place; checked by size and header once there."""
+        files, folder = await self.files_of(src, name), f"""gguf_local/{name.replace(":", "_").replace("/", "_")}"""
+        if not files: raise providers.ProviderError(f"""{src.get("name") or src["id"]} cannot say where {name}'s files are, so it cannot be copied from there (a model an outside server keeps is copied by that server)""")
+        t = await providers.machine(dst, "POST", "/files/ticket", {"location": "models", "under": folder, "seconds": 6 * 3600}, timeout=10.0)
+        for f in files:
+            to = f"""{folder}/{f["path"].rsplit("/", 1)[-1]}""" + ("" if f["path"].endswith(".gguf") else ".gguf")   # an Ollama store blob has no extension; as a file of its own it is a GGUF
+            note(f"""sending {f["path"].rsplit("/", 1)[-1]} ({f["size"] / 1e9:.1f} GB)""")
+            await providers.machine(src, "POST", "/files/send", {"from": {"location": f["location"], "path": f["path"]}, "to": {"url": dst["url"], "ticket": t["ticket"], "location": "models", "path": to}}, timeout=24 * 3600.0)
+        await self._sync_one(dst)
+        here = [c for c in self.copies(mid) if c["grp"] == dst["id"]]
+        note(f"""arrived: {"the same model (size and header agree)" if here else "a file arrived but it does not read as the same model - check it before removing anything"}""")
+        return {"copied": bool(here), "to": dst["id"], "folder": folder}
+
+    async def remove(self, mid: str, p: dict, name: str, last: bool = False) -> dict:
+        """One copy's files removed from a machine. The last copy is never removed unless last is said; a model an outside server keeps is removed through that server."""
+        if len(self.copies(mid)) <= 1 and not last: return {"removed": False, "why": "this is the only copy: removing it is said separately"}
+        files = await self.files_of(p, name)
+        if not files: return {"removed": False, "why": f"""{p.get("name") or p["id"]} cannot say where its files are: a model an outside server keeps is removed by that server"""}
+        if any(f["path"].startswith("blobs/") for f in files): return {"removed": False, "why": "it is in an Ollama store (blobs shared between models): remove it with Ollama"}
+        freed = sum((await providers.machine(p, "POST", "/files/delete", {"location": f["location"], "path": f["path"], "confirm": True}, timeout=60.0)).get("freed_bytes", 0) for f in files)
+        await self._sync_one(p)
+        return {"removed": True, "freed_gb": round(freed / 1e9, 2)}
+
     # --- Tests (the characterizer: Asio's measured side) ---
 
     PROMPT = "Write a short paragraph about how rivers shape valleys over long spans of time, then list three examples of famous river valleys."   # the same text every time, so runs compare

@@ -1,7 +1,7 @@
 {
  "name": "Encode a prompt",
  "group": "images",
- "objective": "A prompt encoded for the image models, kept on the encoder's machine under a name made from the prompt, the encoder and the length, so painting it again, on any machine, does not encode it again. Gives the encoding's name and what the encoder said of it (tokens, cut or not, time).",
+ "objective": "A prompt encoded for the image models and kept on the encoder's machine under a name made from the prompt, the encoder and the length. Encoding a kept prompt (with nothing added) notes the encoding on it: painting it later uses that encoding, on any machine, without the encoder.",
  "about": [
   "prompt_text"
  ],
@@ -73,7 +73,9 @@
    ],
    "gives": [
     "embed",
-    "encoded"
+    "encoded",
+    "embed_at",
+    "encoder"
    ],
    "config": {
     "role": "encoder",
@@ -86,8 +88,64 @@
     },
     "give": {
      "embed": "result.job_id",
-     "encoded": "result.meta"
+     "encoded": "result.meta",
+     "embed_at": "provider",
+     "encoder": "asset"
     }
+   }
+  },
+  {
+   "id": "record",
+   "type": "expr",
+   "needs": [
+    "encoded",
+    "saved",
+    "prompt"
+   ],
+   "gives": [
+    "record"
+   ],
+   "config": {
+    "expr": "bool(saved) and not str(prompt or '').strip()",
+    "give": "record"
+   }
+  },
+  {
+   "id": "note",
+   "type": "lib_note",
+   "needs": [
+    "record",
+    "embed",
+    "embed_at",
+    "encoder",
+    "encoded",
+    "max_len",
+    "prompt_text",
+    "saved"
+   ],
+   "gives": [
+    "noted"
+   ],
+   "config": {
+    "kind": "image_prompt",
+    "id": "{saved}",
+    "field": "encodings",
+    "when": "record",
+    "same": [
+     "at",
+     "encoder",
+     "max_len",
+     "text"
+    ],
+    "record": {
+     "embed": "{embed}",
+     "at": "{embed_at}",
+     "encoder": "{encoder}",
+     "max_len": "{max_len}",
+     "tokens": "{encoded}",
+     "text": "{prompt_text}"
+    },
+    "give": "noted"
    }
   }
  ]

@@ -70,6 +70,12 @@
    "type": "boolean",
    "default": false,
    "hint": "For a model or program without tool calling of its own: it is told how to write a call, and such calls are read from its answer."
+  },
+  "projects": {
+   "label": "Work on projects (Muninn)",
+   "type": "boolean",
+   "default": false,
+   "hint": "The project tools: read the projects its mask shows and propose changes, which wait for each project's owner. Works as agent:local for whoever started it."
   }
  },
  "steps": [
@@ -132,7 +138,8 @@
     "standing",
     "tools",
     "rounds",
-    "written"
+    "written",
+    "projects"
    ],
    "gives": [
     "text",
@@ -153,7 +160,8 @@
      "calls": "calls",
      "rounds_used": "rounds",
      "open": "open"
-    }
+    },
+    "projects": "{projects}"
    }
   }
  ]

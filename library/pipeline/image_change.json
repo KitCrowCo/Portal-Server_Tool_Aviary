@@ -1,7 +1,7 @@
 {
  "name": "Change an image",
  "group": "images",
- "objective": "A new image from one picked image and a description of the change: how far it may move from the picture is the strength. The result is kept beside the others.",
+ "objective": "A new image from one picked image and a prompt describing the change; how far it may move from the picture is the strength. A kept prompt with a kept encoding is painted from it, with no encoder; otherwise it is encoded first and the encoding noted on the kept prompt. The result is kept beside the others.",
  "about": [
   "prompt_text",
   "picked"
@@ -11,7 +11,7 @@
    "needs": [
     "text_encode"
    ],
-   "about": "the encoder model (a Qwen3 8B GGUF) and the machine that encodes. It may be another machine than the painter's: the encoding is carried to the painter."
+   "about": "the encoder model and the machine that encodes - only when no encoding is given (kept_embed empty). A run given an encoding never places or loads it."
   },
   "painter": {
    "needs": [
@@ -27,6 +27,16 @@
    "default": "",
    "hint": "One of Sunbird's kept prompts (Sunbird, Prompts)."
   },
+  "kept_embed": {
+   "label": "Encoding to paint from",
+   "default": "",
+   "hint": "The id of an encoding made before (Sunbird fills it from the chosen prompt when that prompt is encoded for its current text). With one given, nothing is encoded: the painter starts from it. Empty: the text is encoded first."
+  },
+  "kept_at": {
+   "label": "Where that encoding is kept",
+   "default": "",
+   "hint": "The machine that holds the encoding (it is carried to the painter's machine when that is another one)."
+  },
   "picked": {
    "label": "The image to start from",
    "type": "items",
@@ -34,10 +44,10 @@
    "default": []
   },
   "prompt": {
-   "label": "Description",
+   "label": "Words added after the kept prompt",
    "type": "long",
    "default": "",
-   "hint": "Written here; with a kept prompt chosen above, this is added after it."
+   "hint": "Optional. With a kept prompt chosen, these are added after it (and it is encoded again, since the text is new). Without one, they are the whole prompt."
   },
   "strength": {
    "label": "How far from the picture (0 to 1)",
@@ -81,6 +91,175 @@
   }
  },
  "steps": [
+  {
+   "id": "words",
+   "type": "texts",
+   "needs": [
+    "saved",
+    "prompt"
+   ],
+   "gives": [
+    "prompt_text"
+   ],
+   "config": {
+    "kind": "image_prompt",
+    "ids": "{saved}",
+    "after": "{prompt}",
+    "join": "\n",
+    "give": "prompt_text"
+   }
+  },
+  {
+   "id": "choose",
+   "type": "expr",
+   "needs": [
+    "kept_embed"
+   ],
+   "gives": [
+    "go_kept",
+    "go_new"
+   ],
+   "config": {
+    "expr": "'kept' if kept_embed else 'new'",
+    "routes": {
+     "kept": "go_kept",
+     "new": "go_new"
+    }
+   }
+  },
+  {
+   "id": "use",
+   "type": "expr",
+   "needs": [
+    "go_kept",
+    "kept_embed"
+   ],
+   "gives": [
+    "embed"
+   ],
+   "config": {
+    "expr": "kept_embed",
+    "give": "embed"
+   }
+  },
+  {
+   "id": "use_at",
+   "type": "expr",
+   "needs": [
+    "go_kept",
+    "kept_at"
+   ],
+   "gives": [
+    "embed_at"
+   ],
+   "config": {
+    "expr": "kept_at",
+    "give": "embed_at"
+   }
+  },
+  {
+   "id": "encode",
+   "type": "capability",
+   "needs": [
+    "go_new",
+    "prompt_text",
+    "max_len",
+    "truncate"
+   ],
+   "gives": [
+    "embed",
+    "encoded",
+    "embed_at",
+    "encoder"
+   ],
+   "config": {
+    "role": "encoder",
+    "capability": "text_encode",
+    "body": {
+     "prompt": "{prompt_text}",
+     "max_sequence_length": "{max_len}",
+     "hard_truncate": "{truncate}"
+    },
+    "give": {
+     "embed": "result.job_id",
+     "encoded": "result.meta",
+     "embed_at": "provider",
+     "encoder": "asset"
+    }
+   }
+  },
+  {
+   "id": "record",
+   "type": "expr",
+   "needs": [
+    "encoded",
+    "saved",
+    "prompt"
+   ],
+   "gives": [
+    "record"
+   ],
+   "config": {
+    "expr": "bool(saved) and not str(prompt or '').strip()",
+    "give": "record"
+   }
+  },
+  {
+   "id": "note",
+   "type": "lib_note",
+   "needs": [
+    "record",
+    "embed",
+    "embed_at",
+    "encoder",
+    "encoded",
+    "max_len",
+    "prompt_text",
+    "saved"
+   ],
+   "gives": [
+    "noted"
+   ],
+   "config": {
+    "kind": "image_prompt",
+    "id": "{saved}",
+    "field": "encodings",
+    "when": "record",
+    "same": [
+     "at",
+     "encoder",
+     "max_len",
+     "text"
+    ],
+    "record": {
+     "embed": "{embed}",
+     "at": "{embed_at}",
+     "encoder": "{encoder}",
+     "max_len": "{max_len}",
+     "tokens": "{encoded}",
+     "text": "{prompt_text}"
+    },
+    "give": "noted"
+   }
+  },
+  {
+   "id": "carry",
+   "type": "carry",
+   "needs": [
+    "embed",
+    "embed_at"
+   ],
+   "gives": [
+    "carried"
+   ],
+   "config": {
+    "from_at": "{embed_at}",
+    "to": "painter",
+    "location": "vault",
+    "path": "jobs/{embed}",
+    "give": "carried"
+   }
+  },
   {
    "id": "list",
    "type": "file_list",
@@ -132,67 +311,6 @@
     "path": "{path}",
     "base64": true,
     "give": "b64"
-   }
-  },
-  {
-   "id": "words",
-   "type": "texts",
-   "needs": [
-    "saved",
-    "prompt"
-   ],
-   "gives": [
-    "prompt_text"
-   ],
-   "config": {
-    "kind": "image_prompt",
-    "ids": "{saved}",
-    "after": "{prompt}",
-    "join": "\n",
-    "give": "prompt_text"
-   }
-  },
-  {
-   "id": "encode",
-   "type": "capability",
-   "needs": [
-    "prompt_text",
-    "max_len",
-    "truncate"
-   ],
-   "gives": [
-    "embed",
-    "encoded"
-   ],
-   "config": {
-    "role": "encoder",
-    "capability": "text_encode",
-    "body": {
-     "prompt": "{prompt_text}",
-     "max_sequence_length": "{max_len}",
-     "hard_truncate": "{truncate}"
-    },
-    "give": {
-     "embed": "result.job_id",
-     "encoded": "result.meta"
-    }
-   }
-  },
-  {
-   "id": "carry",
-   "type": "carry",
-   "needs": [
-    "embed"
-   ],
-   "gives": [
-    "carried"
-   ],
-   "config": {
-    "from": "encoder",
-    "to": "painter",
-    "location": "vault",
-    "path": "jobs/{embed}",
-    "give": "carried"
    }
   },
   {
