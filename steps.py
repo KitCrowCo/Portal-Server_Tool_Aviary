@@ -95,6 +95,17 @@ async def texts(config: dict, inputs: dict, ctx) -> dict:
     parts = [str(P.render(config.get("before", ""), inputs) or ""), *(str(lib.get(config["kind"], i).get(config.get("field", "text"), "")) for i in ids), str(P.render(config.get("after", ""), inputs) or "")]
     return {config.get("give", "text"): config.get("join", "\n\n").join(p for p in parts if p.strip())}
 
+def kept_encoding(record: dict, text, max_len, default_len: int = 512) -> dict:
+    """The one rule for whether a saved prompt already has an encoding to paint from: its newest noted encoding ("encodings": [{"embed", "at", "text", "max_len", ...}]) made of this text (spaces and line ends aside) at this length; {} when it has none. Everything that asks - the step below, a prompt editor showing "ready" - asks here, so they cannot disagree."""
+    same = lambda a: " ".join(str(a or "").split())
+    return next((e for e in reversed(record.get("encodings") or []) if e.get("embed") and same(e.get("text")) == same(text) and int(e.get("max_len") or default_len) == int(max_len or default_len)), {})
+
+async def kept(config: dict, inputs: dict, ctx) -> dict:
+    """Is the encoding this run needs already there? config: {"kind", "id": the saved prompt, "text", "max_len", "give": {name: "embed" | "at"}}. Gives the kept encoding's id and where it is kept, or "" for each when there is none (kept_encoding) - a run then encodes, and one that found it does not."""
+    lib, c = ctx.director.aviary.lib, P.render(config, inputs)
+    e = kept_encoding(lib.get(c["kind"], c["id"]) if c.get("id") and lib.has(c["kind"], c["id"]) else {}, c.get("text"), c.get("max_len"))
+    return {name: e.get(field, "") for name, field in (config.get("give") or {"kept_embed": "embed", "kept_at": "at"}).items()}
+
 async def lib_get(config: dict, inputs: dict, ctx) -> dict:
     """A value from a library object: config {"kind", "id": template, "path": dotted part ("" the whole object), "default": given when the object or the part is not there (without one, that stops the run), "give"}."""
     oid, lib = str(P.render(config["id"], inputs) or ""), ctx.director.aviary.lib
@@ -244,5 +255,5 @@ async def carry(config: dict, inputs: dict, ctx) -> dict:
     ctx.run.note("carried", step=ctx.step["id"], src=src["id"], to=dst["id"], location=loc, path=path, files=n)
     return {give: n}
 
-TYPES = {"carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "lib_get": lib_get, "lib_note": lib_note, "file_uri": file_uri}   # "agent" is agent_loop.agent, added by Aviary (it imports this file)
-for _f in (capability, describe, fill, digest, shape, expr, regex, chunk, file_read, file_list, texts, lib_get, file_uri): _f.warm = True   # run in a warm run as in any other (director.py): they only read, or warm instead of working (capability)
+TYPES = {"carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "lib_get": lib_get, "kept_encoding": kept, "lib_note": lib_note, "file_uri": file_uri}   # "agent" is agent_loop.agent, added by Aviary (it imports this file)
+for _f in (capability, describe, fill, digest, shape, expr, regex, chunk, file_read, file_list, texts, lib_get, kept, file_uri): _f.warm = True   # run in a warm run as in any other (director.py): they only read, or warm instead of working (capability)

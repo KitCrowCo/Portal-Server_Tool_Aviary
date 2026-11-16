@@ -10,7 +10,7 @@
    "needs": [
     "text_encode"
    ],
-   "about": "the encoder model and the machine that encodes - only when no encoding is given (kept_embed empty). A run given an encoding never places or loads it."
+   "about": "the encoder model and the machine that encodes - only when the prompt has no encoding yet for this text and length (step kept). A run that finds one never places or loads it."
   },
   "painter": {
    "needs": [
@@ -25,16 +25,6 @@
    "pick": "image_prompt",
    "default": "",
    "hint": "One of Sunbird's kept prompts (Sunbird, Prompts)."
-  },
-  "kept_embed": {
-   "label": "Encoding to paint from",
-   "default": "",
-   "hint": "The id of an encoding made before (Sunbird fills it from the chosen prompt when that prompt is encoded for its current text). With one given, nothing is encoded: the painter starts from it. Empty: the text is encoded first."
-  },
-  "kept_at": {
-   "label": "Where that encoding is kept",
-   "default": "",
-   "hint": "The machine that holds the encoding (it is carried to the painter's machine when that is another one)."
   },
   "prompt": {
    "label": "Words added after the kept prompt",
@@ -144,6 +134,29 @@
     "after": "{prompt}",
     "join": "\n",
     "give": "prompt_text"
+   }
+  },
+  {
+   "id": "kept",
+   "type": "kept_encoding",
+   "needs": [
+    "saved",
+    "prompt_text",
+    "max_len"
+   ],
+   "gives": [
+    "kept_embed",
+    "kept_at"
+   ],
+   "config": {
+    "kind": "image_prompt",
+    "id": "{saved}",
+    "text": "{prompt_text}",
+    "max_len": "{max_len}",
+    "give": {
+     "kept_embed": "embed",
+     "kept_at": "at"
+    }
    }
   },
   {
