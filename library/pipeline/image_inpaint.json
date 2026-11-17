@@ -1,7 +1,7 @@
 {
- "name": "Inpaint: repaint part of a picture",
+ "name": "Change a picture (whole, or a painted area)",
  "group": "images",
- "objective": "Part of one picked picture painted again: the area drawn over it (the mask) is painted anew from the prompt, the rest is kept. A kept prompt with a kept encoding is painted from it, with no encoder; otherwise it is encoded first and the encoding noted on the kept prompt.",
+ "objective": "A picture changed by the prompt: all of it, or only an area painted over it (inpaint). Strength says how much of what is there is kept.",
  "about": [
   "prompt_text",
   "picked"
@@ -21,6 +21,21 @@
   }
  },
  "params": {
+  "area": {
+   "label": "What is changed",
+   "pick_from": [
+    [
+     "whole",
+     "the whole picture"
+    ],
+    [
+     "painted",
+     "only the area painted on it"
+    ]
+   ],
+   "default": "whole",
+   "hint": "The whole picture: repainted from the prompt at the strength below (a mask drawn is ignored). Only the painted area: draw over the picture; the rest stays as it is."
+  },
   "saved": {
    "label": "Kept prompt",
    "pick": "image_prompt",
@@ -85,7 +100,7 @@
    "type": "mask",
    "over": "picked",
    "default": "",
-   "hint": "Paint over the part to change. White is painted again; the rest is kept."
+   "hint": "Paint over the part to change. White is painted again; the rest is kept. Used only when \"What is changed\" is the painted area."
   },
   "loras": {
    "label": "LoRAs, each at its own strength",
@@ -390,6 +405,21 @@
    }
   },
   {
+   "id": "area_mask",
+   "type": "expr",
+   "needs": [
+    "area",
+    "mask"
+   ],
+   "gives": [
+    "used_mask"
+   ],
+   "config": {
+    "expr": "mask if area == 'painted' else ''",
+    "give": "used_mask"
+   }
+  },
+  {
    "id": "paint",
    "type": "capability",
    "once": true,
@@ -401,7 +431,7 @@
     "steps",
     "seed",
     "carried",
-    "mask",
+    "used_mask",
     "lora_list",
     "guidance",
     "shift",
@@ -424,7 +454,7 @@
      "height": 0,
      "steps": "{steps}",
      "seed": "{seed}",
-     "mask_image": "{mask}",
+     "mask_image": "{used_mask}",
      "guidance_scale": "{guidance}",
      "loras": "{lora_list}",
      "shift": "{shift}",
