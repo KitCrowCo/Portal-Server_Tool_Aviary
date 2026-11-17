@@ -64,7 +64,13 @@ async def _foreign(p: dict, method: str, path: str, body=None, timeout=60.0):
         DOWN.pop(p["id"], None)
     except httpx.HTTPError as e: _lost(p, e, "cannot be reached")
     if r.status_code != 200: _fail(p, f"{method} {path} answered {r.status_code}: {r.text[:300]}")
-    return r.json()
+    return r.json() if r.content.strip() else {}   # some servers answer an act with 200 and nothing (Ollama's delete)
+
+async def server_do(p: dict, verb: str, model: str, timeout: float = 60.0) -> dict:
+    """One act on a model that a translator describes for its server ("manage": {verb: {"method", "path", "body"}}, {model} filled in): "remove" a model there, "pull" one onto it. What the translator does not describe is done on the server itself, and the error says so."""
+    spec = ((_tr(p) or {}).get("manage") or {}).get(verb)
+    if not spec: _fail(p, f"""it speaks {p.get("speaks") or "the node contract"}, which describes no "{verb}" here: that is done on the server itself""")
+    return await _foreign(p, spec.get("method", "POST"), spec["path"], {k: v.replace("{model}", model) if isinstance(v, str) else v for k, v in (spec.get("body") or {}).items()}, timeout)
 
 async def _tr_assets(p: dict, tr: dict, capability: str) -> list:
     """Its assets in the contract's shape. Which capabilities an asset has is the translator's rule: "capabilities": {"default": [...], "match": {capability: regex over the name - such names have that capability only}}."""

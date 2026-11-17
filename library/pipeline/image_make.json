@@ -58,10 +58,11 @@
    "default": -1
   },
   "loras": {
-   "label": "LoRAs",
-   "pick_assets": "lora",
-   "default": [],
-   "hint": "Ticked LoRAs are added to the painter, each at the strength below. They are the files in the painter machine's lora/flux2 folder (image_models)."
+   "label": "LoRAs, each at its own strength",
+   "pick_assets": "image_lora",
+   "strengths": true,
+   "default": {},
+   "hint": "A strength beside each LoRA the machines offer (the files in a machine's image models, lora/flux2): empty or 0 leaves it out, 1 is its full effect. At most three are used at once."
   },
   "space": {
    "label": "Kept in",
@@ -104,17 +105,13 @@
      "block by block (slowest, least memory)"
     ]
    ],
-   "default": "none"
+   "default": "none",
+   "hint": "What the painter keeps on the graphics side while it works. When a run ends with \"out of memory\", take the next heavier one."
   },
   "vae_tiling": {
    "label": "Decode in tiles",
    "type": "boolean",
    "default": true
-  },
-  "lora_scale": {
-   "label": "LoRA strength",
-   "type": "number",
-   "default": 1.0
   }
  },
  "steps": [
@@ -314,14 +311,13 @@
    "id": "lora_list",
    "type": "expr",
    "needs": [
-    "loras",
-    "lora_scale"
+    "loras"
    ],
    "gives": [
     "lora_list"
    ],
    "config": {
-    "expr": "[{'path': n, 'scale': lora_scale} for n in loras] if isinstance(loras, list) else []",
+    "expr": "[{'path': n, 'scale': float(s)} for n, s in loras.items() if s and float(s)] if isinstance(loras, dict) else [{'path': n, 'scale': 1.0} for n in loras or []]",
     "give": "lora_list"
    }
   },

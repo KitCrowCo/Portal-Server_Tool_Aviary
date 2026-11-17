@@ -42,7 +42,8 @@
   "strength": {
    "label": "How far from the picture, inside the painted area (0 to 1)",
    "type": "number",
-   "default": 1.0
+   "default": 1.0,
+   "hint": "1: the picture (or the painted area) is made anew from the prompt. Lower keeps more of what is there: 0.6 changes it noticeably, 0.3 only a little. Only this share of the steps is run."
   },
   "steps": {
    "label": "Steps",
@@ -85,6 +86,47 @@
    "over": "picked",
    "default": "",
    "hint": "Paint over the part to change. White is painted again; the rest is kept."
+  },
+  "loras": {
+   "label": "LoRAs, each at its own strength",
+   "pick_assets": "image_lora",
+   "strengths": true,
+   "default": {},
+   "hint": "A strength beside each LoRA the machines offer (the files in a machine's image models, lora/flux2): empty or 0 leaves it out, 1 is its full effect. At most three are used at once."
+  },
+  "guidance": {
+   "label": "Guidance",
+   "type": "number",
+   "default": 1.0
+  },
+  "shift": {
+   "label": "Shift (empty: the model's own)",
+   "type": "number",
+   "default": null
+  },
+  "offload": {
+   "label": "Memory saving",
+   "pick_from": [
+    [
+     "none",
+     "none (fastest, most memory)"
+    ],
+    [
+     "vae_cpu",
+     "decoder on the processor (about 1 GB less)"
+    ],
+    [
+     "sequential",
+     "block by block (slowest, least memory)"
+    ]
+   ],
+   "default": "none",
+   "hint": "What the painter keeps on the graphics side while it works. When a run ends with \"out of memory\", take the next heavier one."
+  },
+  "vae_tiling": {
+   "label": "Decode in tiles",
+   "type": "boolean",
+   "default": true
   }
  },
  "steps": [
@@ -334,6 +376,20 @@
    }
   },
   {
+   "id": "lora_list",
+   "type": "expr",
+   "needs": [
+    "loras"
+   ],
+   "gives": [
+    "lora_list"
+   ],
+   "config": {
+    "expr": "[{'path': n, 'scale': float(s)} for n, s in loras.items() if s and float(s)] if isinstance(loras, dict) else [{'path': n, 'scale': 1.0} for n in loras or []]",
+    "give": "lora_list"
+   }
+  },
+  {
    "id": "paint",
    "type": "capability",
    "once": true,
@@ -345,7 +401,12 @@
     "steps",
     "seed",
     "carried",
-    "mask"
+    "mask",
+    "lora_list",
+    "guidance",
+    "shift",
+    "offload",
+    "vae_tiling"
    ],
    "gives": [
     "file_name"
@@ -363,7 +424,12 @@
      "height": 0,
      "steps": "{steps}",
      "seed": "{seed}",
-     "mask_image": "{mask}"
+     "mask_image": "{mask}",
+     "guidance_scale": "{guidance}",
+     "loras": "{lora_list}",
+     "shift": "{shift}",
+     "offload_mode": "{offload}",
+     "vae_tiling": "{vae_tiling}"
     },
     "give": {
      "file_name": "result.file_name"

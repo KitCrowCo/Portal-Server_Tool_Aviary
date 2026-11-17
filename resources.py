@@ -83,7 +83,7 @@ class Resources:
         with self._db() as db:
             ms = [{"id": r[0], "name": r[1], "facts": json.loads(r[2] or "{}")} for r in db.execute("SELECT id, name, facts FROM models ORDER BY name")]
             cs = db.execute("SELECT model, grp, name, location, size FROM copies").fetchall()
-        return [{**m, "size": int(m["id"].rsplit("-", 1)[-1]), "copies": [dict(zip(("grp", "name", "location", "size"), c[1:])) for c in cs if c[0] == m["id"]]} for m in ms]
+        return [m for m in ({**m, "size": int(m["id"].rsplit("-", 1)[-1]), "copies": [dict(zip(("grp", "name", "location", "size"), c[1:])) for c in cs if c[0] == m["id"]]} for m in ms) if m["copies"]]   # a model no machine holds a copy of any more (removed, or once listed only as passed on) is not a model of the set-up; its measured figures stay stored under its id
 
     def _put(self, db, table: str, row: dict): db.execute(f"""INSERT OR REPLACE INTO {table}({", ".join(row)}) VALUES ({", ".join("?" * len(row))})""", [json.dumps(v) if isinstance(v, (dict, list)) else v for v in row.values()])
 
@@ -162,9 +162,19 @@ class Resources:
         note(f"""arrived: {"the same model (size and header agree)" if here else "a file arrived but it does not read as the same model - check it before removing anything"}""")
         return {"copied": bool(here), "to": dst["id"], "folder": folder}
 
+    async def pull(self, p: dict, name: str) -> dict:
+        """A model brought onto a server that fetches its own (its translator's "manage.pull": an Ollama pulls from the registry it is set to use - an outside server unless it was pointed elsewhere). Answers when the server is done, which for a large model is long."""
+        got = await providers.server_do(p, "pull", name, timeout=6 * 3600.0)
+        await self._sync_server(p)
+        return got
+
     async def remove(self, mid: str, p: dict, name: str, last: bool = False) -> dict:
         """One copy's files removed from a machine. The last copy is never removed unless last is said; a model an outside server keeps is removed through that server."""
         if len(self.copies(mid)) <= 1 and not last: return {"removed": False, "why": "this is the only copy: removing it is said separately"}
+        if p.get("speaks"):   # kept by a server that is not a node: removed by that server's own act (its translator's "manage.remove"); what it frees it does not say
+            await providers.server_do(p, "remove", name)
+            await self._sync_server(p)
+            return {"removed": True, "freed_gb": 0.0}
         files = await self.files_of(p, name)
         if not files: return {"removed": False, "why": f"""{p.get("name") or p["id"]} cannot say where its files are: a model an outside server keeps is removed by that server"""}
         if any(f["path"].startswith("blobs/") for f in files): return {"removed": False, "why": "it is in an Ollama store (blobs shared between models): remove it with Ollama"}
