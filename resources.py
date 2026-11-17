@@ -246,13 +246,13 @@ class Resources:
         """The other machines a path test from p goes to: every provider that speaks the node contract, but p."""
         return [q for q in self.lib.list("provider") if not q.get("speaks") and q["id"] != p["id"]]
 
-    async def characterize(self, p: dict, models: list, note=lambda s: None) -> dict:
-        """The tests in order: the machine, the path to it from this portal, the paths to the other machines, then each model named ([(name, id)]). Each result is kept as it comes, so a stop keeps what was done; a path a machine cannot test (an older node, one that is off) is noted and passed."""
+    async def characterize(self, p: dict, models: list, note=lambda s: None, among: list = None) -> dict:
+        """The tests in order: the machine, the path to it from this portal, the paths to the other machines (only those in among, provider ids, when given), then each model named ([(name, id)]). Each result is kept as it comes, so a stop keeps what was done; a path a machine cannot test (an older node, one that is off) is noted and passed."""
         out = {"machine": await self.test_machine(p)}
         note("machine tested")
         out["link"] = await self.test_link(p)
         note("path from this portal tested")
-        for q in self.others(p):
+        for q in [q for q in self.others(p) if among is None or q["id"] in among]:
             try: out[f"""link~{q["id"]}"""] = await self.test_link_between(p, q)
             except providers.ProviderError as e: out[f"""link~{q["id"]}"""] = {"error": str(e)}
             note(f"""path to {q.get("name") or q["id"]}: {"not tested" if "error" in out[f'link~{q["id"]}'] else "tested"}""")

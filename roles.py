@@ -58,17 +58,23 @@ async def _fit(lib, caps: list, c: dict, owner: str = "") -> dict:
         if (c.get("asset") in names) if c.get("asset") else names: found.append((p, names))
     if not found: raise ValueError(f"""no provider offers {c.get("asset") or ("a member of the pool " + c["pool"] if pool else "anything")} for {", ".join(caps)}""" + (f" that {owner or 'work without an owner'} may use" if lib.list("pool") else ""))
     if pool and not c.get("asset"): return await _from_pool(lib, caps, c, pool, found)
-    choices = "; ".join((p.get("name") or p["id"]) + ": " + ", ".join(n) for p, n in found)
-    if not c.get("asset") and (len(found) > 1 or len(found[0][1]) > 1): raise ValueError(f"nothing is chosen and there is more than one choice: {choices}")
+    if not c.get("asset") and (len(found) > 1 or len(found[0][1]) > 1): return await _from_pool(lib, caps, c, ANY, found)   # nothing chosen: as "anything that fits" - every offer is weighed, none has to be set up first
     asset = c.get("asset") or found[0][1][0]
     for p, _ in found:
         pl = await providers.ask(p, "plan", body={"capability": caps[0], "model": asset}) if caps else {"fits": "yes"}
         plans.append((p, pl))
         if pl["fits"] == "yes": return {**c, "provider": p["id"], "asset": asset, "fits": "yes", "will": pl.get("will", ""), "lane": f"""{p["id"]}/{asset}"""}
     if (later := next(((p, pl) for p, pl in plans if pl["fits"] == "wait"), None)): return {**c, "provider": later[0]["id"], "asset": asset, "fits": "wait", "will": later[1].get("will", ""), "lane": f"""{later[0]["id"]}/{asset}"""}   # none can start it at once; this one gets there by itself when its work in progress ends
-    p, pl = plans[0]
-    ways = "; ".join(w["label"] for w in pl.get("ways", []) if w.get("fits")) or "none"
-    raise ValueError(f"""{asset} does not fit on {p.get("name") or p["id"]} as it is set: {pl.get("will", "")} Ways: {ways}""")
+    raise ValueError(f"""{asset} fits on none of the {len(plans)} machine(s) that have it: """ + " | ".join(_verdict(p, pl) for p, pl in plans))
+
+def _verdict(p: dict, pl: dict) -> str:
+    """One machine's answer in full: what it says it would need, what it has, and the ways it offers (each with the setting it changes)."""
+    h, ways = pl.get("have") or {}, [w for w in pl.get("ways", []) if w.get("fits")]
+    room = f""" It would need about {pl["need_gb"]} GB; free now {h.get("free_gb")} GB, {h.get("free_if_alone_gb")} GB if everything else stopped (of {h.get("ram_total_gb")} GB, {h.get("reserve_gb")} GB kept for the system).""" if pl.get("need_gb") is not None else ""
+    plan = pl.get("needs") or {}
+    how = (f""" Its parts ({plan.get("source", "estimated")}): {", ".join(f"{k} {v} GB" for k, v in plan["parts"].items())}.""" if plan.get("parts") else f""" ({plan.get("source")})""" if plan.get("source") else "") + "".join(f" {n}" for n in plan.get("notes") or [])   # the node's own breakdown (weights, KV for the context it planned, buffers), so a figure that looks wrong can be traced
+    said = "; ".join(w["label"] + (" (setting " + ", ".join(f"{k} = {v}" for k, v in w["set"].items()) + ")" if w.get("set") else "") for w in ways) or "none"   # each way with the setting it changes: Settings > Machines > Its settings
+    return f"""{p.get("name") or p["id"]}: {pl.get("will", "")}{room}{how} Ways: {said}"""
 
 async def _fit_all(lib, caps: list, c: dict, owner: str) -> dict:
     """A candidate with those that go with it ("also": further candidates for the same role, where a role takes several assets at once - knowledge groups asked together). Every one has to fit."""
