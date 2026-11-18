@@ -73,10 +73,10 @@ async def server_do(p: dict, verb: str, model: str, timeout: float = 60.0) -> di
     return await _foreign(p, spec.get("method", "POST"), spec["path"], {k: v.replace("{model}", model) if isinstance(v, str) else v for k, v in (spec.get("body") or {}).items()}, timeout)
 
 async def _tr_assets(p: dict, tr: dict, capability: str) -> list:
-    """Its assets in the contract's shape. Which capabilities an asset has is the translator's rule: "capabilities": {"default": [...], "match": {capability: regex over the name - such names have that capability only}}."""
+    """Its assets in the contract's shape. Which capabilities an asset has is the translator's rule: "capabilities": {"default": [...], "match": {capability: regex over the name - such names have that capability only}, "add": {capability: regex - such names have it as well as the others}}."""
     import re
     a, rule = tr["assets"], tr["assets"]["capabilities"]
-    def caps(name): return next(([c] for c, rx in rule.get("match", {}).items() if re.search(rx, name, re.I)), rule["default"])
+    def caps(name): return next(([c] for c, rx in rule.get("match", {}).items() if re.search(rx, name, re.I)), [*rule["default"], *(c for c, rx in rule.get("add", {}).items() if re.search(rx, name, re.I))])
     rows = [{"name": _dig(x, a["name"]), "capabilities": caps(_dig(x, a["name"])), "size": _dig(x, a["size"]) if a.get("size") else 0, "kind": "model", "notes": "through " + p["speaks"]} for x in _dig(await _foreign(p, "GET", a["path"]), a["list"]) or []]
     return [r for r in rows if not capability or capability in r["capabilities"]]
 

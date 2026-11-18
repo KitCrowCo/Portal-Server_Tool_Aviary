@@ -1,7 +1,7 @@
 {
  "name": "Chat turn over a knowledge group",
  "group": "conversation",
- "objective": "One answer to a conversation so far, written from what a knowledge group holds on the latest message.",
+ "objective": "One answer to a conversation so far, written from what a knowledge group holds on the latest message. Pictures attached to the message are read first by the eyes role (a model that can see), and what it read joins the message as text.",
  "roles": {
   "main": {
    "needs": [
@@ -13,11 +13,6 @@
      "is": "len(str(messages))",
      "label": "length of the conversation (characters)",
      "kind": "number"
-    },
-    "images": {
-     "is": "any(m.get('images') for m in messages)",
-     "label": "images come with it",
-     "kind": "yes/no"
     }
    }
   },
@@ -29,6 +24,13 @@
    "about": "the knowledge group whose passages the answer is written from. Several may be used together. Optional: left empty, the answer is written without any.",
    "optional": true,
    "many": true
+  },
+  "eyes": {
+   "needs": [
+    "vision"
+   ],
+   "about": "reads pictures attached to a message (text verbatim, a translation, what is shown) so the model that answers gets them as text. Any model that can see; it may be the same as the one that answers.",
+   "optional": true
   }
  },
  "params": {
@@ -71,20 +73,156 @@
    "default": "",
    "internal": true,
    "hint": "Names the model's kept state for this piece of work, so a machine that keeps such state (the llama program's KV ring) continues from it instead of reading everything again. A conversation gives its own id."
+  },
+  "pictures": {
+   "label": "Pictures with the last message",
+   "type": "list",
+   "default": [],
+   "internal": true,
+   "hint": "Images (base64, as Ollama's messages carry them) attached to the message being answered. Each is read by the eyes role first; the model that answers gets what was read as text, so it needs no vision of its own."
+  },
+  "look": {
+   "label": "How a picture is read",
+   "type": "long",
+   "advanced": true,
+   "default": "Read this picture exactly. First write out all text in it, verbatim and in its original language, keeping its layout as text (lists, tables, arrows, what is grouped together). If any of the text is not in the language named at the end, then give a translation of it into that language. Then say briefly what is drawn or shown that the text does not say. Do not guess at text you cannot read; mark it [unreadable]."
+  },
+  "language": {
+   "label": "Language to translate pictures' text into",
+   "default": "English",
+   "advanced": true
   }
  },
  "steps": [
   {
+   "id": "ask_look",
+   "type": "shape",
+   "needs": [
+    "look",
+    "language"
+   ],
+   "gives": [
+    "look_ask"
+   ],
+   "config": {
+    "set": {
+     "look_ask": "{look}\n\nLanguage to translate into: {language}"
+    }
+   }
+  },
+  {
+   "id": "look",
+   "type": "pipeline",
+   "needs": [
+    "pictures",
+    "look_ask"
+   ],
+   "gives": [
+    "seen"
+   ],
+   "config": {
+    "plan": {
+     "name": "Read one picture",
+     "roles": {
+      "eyes": {
+       "needs": [
+        "vision"
+       ],
+       "about": "reads attached pictures for the model that answers"
+      }
+     },
+     "keep": true,
+     "params": {
+      "picture": {},
+      "ask": {},
+      "think": {
+       "default": false
+      }
+     },
+     "steps": [
+      {
+       "id": "read",
+       "type": "capability",
+       "needs": [
+        "picture",
+        "ask"
+       ],
+       "gives": [
+        "seen"
+       ],
+       "config": {
+        "role": "eyes",
+        "capability": "chat",
+        "body": {
+         "messages": [
+          {
+           "role": "user",
+           "content": "{ask}",
+           "images": [
+            "{picture}"
+           ]
+          }
+         ],
+         "think": "{think}"
+        },
+        "give": {
+         "seen": "text"
+        }
+       }
+      }
+     ]
+    },
+    "each": "pictures",
+    "inputs": {
+     "picture": "{item}",
+     "ask": "{look_ask}"
+    },
+    "give": {
+     "seen": "seen"
+    }
+   }
+  },
+  {
+   "id": "add_seen",
+   "type": "expr",
+   "needs": [
+    "messages",
+    "seen"
+   ],
+   "gives": [
+    "seen_text"
+   ],
+   "config": {
+    "expr": "'\\n\\n'.join('[Picture ' + str(i + 1) + ' attached, as read by the eyes role:]\\n' + str(s) for i, s in enumerate(seen) if s)",
+    "give": "seen_text"
+   }
+  },
+  {
+   "id": "with_seen",
+   "type": "expr",
+   "needs": [
+    "messages",
+    "seen_text"
+   ],
+   "gives": [
+    "talk"
+   ],
+   "config": {
+    "expr": "messages[:-1] + [dict(messages[-1], content=str(messages[-1]['content']) + '\\n\\n' + seen_text)] if seen_text and messages else messages",
+    "give": "talk"
+   }
+  },
+  {
    "id": "last",
    "type": "expr",
    "needs": [
-    "messages"
+    "talk"
    ],
    "gives": [
     "question"
    ],
    "config": {
-    "expr": "messages[-1]['content']",
+    "expr": "talk[-1]['content']",
     "give": "question"
    }
   },
@@ -163,7 +301,7 @@
    "id": "frame",
    "type": "expr",
    "needs": [
-    "messages",
+    "talk",
     "standing",
     "found"
    ],
@@ -171,7 +309,7 @@
     "framed"
    ],
    "config": {
-    "expr": "([{'role': 'system', 'content': (standing + '\\n\\n' if standing else '') + ('What the knowledge group holds on this:\\n' + str(found) if found else '')}] if standing or found else []) + messages",
+    "expr": "([{'role': 'system', 'content': (standing + '\\n\\n' if standing else '') + ('What the knowledge group holds on this:\\n' + str(found) if found else '')}] if standing or found else []) + talk",
     "give": "framed"
    }
   },

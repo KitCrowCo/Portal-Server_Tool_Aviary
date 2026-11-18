@@ -1,6 +1,6 @@
 {
  "name": "Ollama",
- "about": "The Ollama server's own API (port 11434 by default). Chat and embeddings only; it says nothing of memory, so placement takes it as it is. Models there can be removed and pulled from here (manage); they cannot be copied to or from it, since it keeps its files its own way.",
+ "about": "The Ollama server's own API (port 11434 by default). Chat, embeddings and vision (a model whose name says it sees: llava, gemma3, qwen2.5vl ...); it says nothing of memory, so placement takes it as it is. Models there can be removed and pulled from here (manage); they cannot be copied to or from it, since it keeps its files its own way.",
  "describe": {
   "path": "/api/version"
  },
@@ -16,6 +16,9 @@
    ],
    "match": {
     "embed": "embed|bge|nomic|minilm|e5-|gte-|snowflake"
+   },
+   "add": {
+    "vision": "llava|vision|-vl|vl:|qwen2.5vl|qwen3-vl|gemma3|minicpm-v|moondream|granite3.2-vision|mistral-small3|llama4"
    }
   }
  },
