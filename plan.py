@@ -16,9 +16,10 @@ def mark(step: dict) -> str: return f"""@{step["id"]}"""
 def needs(step: dict) -> set: return set(step.get("needs", []))
 def gives(step: dict) -> set: return set(step.get("gives", []))
 def roles_of(plan: dict, step: dict) -> set:
-    """The plan's roles a step works through (its config's "role", or "from" and "to" for one that carries between two)."""
-    c = step.get("config") or {}
-    return {c[k] for k in ("role", "from", "to") if isinstance(c.get(k), str) and c[k] in (plan.get("roles") or {})}
+    """The plan's roles a step works through: its config's "role", "from" and "to" (one that carries between two), and the "role" of any object one level down (each speaker of a turn loop, its judge)."""
+    c, mine = step.get("config") or {}, plan.get("roles") or {}
+    inner = [x.get("role") for v in c.values() for x in (v if isinstance(v, list) else [v]) if isinstance(x, dict)]
+    return {r for r in [*(c.get(k) for k in ("role", "from", "to")), *inner] if isinstance(r, str) and r in mine}
 def keeps(plan: dict, step: dict) -> bool: return bool(step.get("keep", plan.get("keep", False)))
 def given(plan: dict) -> set: return {*(plan.get("params") or {}), *(plan.get("data") or {})}
 

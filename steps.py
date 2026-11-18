@@ -1,6 +1,7 @@
 """steps.py - the step types Aviary ships. Each is one function: async fn(config, inputs, ctx) -> {name: value}; config is the step's own data, inputs are the keys it needs, by the names it uses.
 None of them knows a machine, a model or a program: work on a provider goes through the role the step names (ctx.run.meta["bound"][role], decided by roles.place)."""
-import mimetypes, re, sys, json, time, base64, asyncio, fnmatch, hashlib
+import mimetypes, re, sys, json, math, time, base64, random, asyncio, fnmatch, hashlib, statistics
+from types import SimpleNamespace
 from . import plan as P, providers, text
 
 def _dig(d, path: str):
@@ -264,5 +265,100 @@ async def carry(config: dict, inputs: dict, ctx) -> dict:
     ctx.run.note("carried", step=ctx.step["id"], src=src["id"], to=dst["id"], location=loc, path=path, files=n)
     return {give: n}
 
-TYPES = {"carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "lib_get": lib_get, "kept_encoding": kept, "lib_note": lib_note, "file_uri": file_uri}   # "agent" is agent_loop.agent, added by Aviary (it imports this file)
-for _f in (capability, describe, fill, digest, shape, expr, regex, chunk, file_read, file_list, texts, lib_get, kept, file_uri): _f.warm = True   # run in a warm run as in any other (director.py): they only read, or warm instead of working (capability)
+# --- Simulation: populations drawn to stated shares, and roles taking turns on one transcript ---
+
+def json_in(text):
+    """The first JSON object or list in a text (a model's answer around it, a fenced block), or the value itself when it is one already; ValueError when there is none."""
+    if isinstance(text, (dict, list)): return text
+    s, dec = str(text or ""), json.JSONDecoder()
+    for i in [i for i, ch in enumerate(s) if ch in "{["]:
+        try: return dec.raw_decode(s, i)[0]
+        except ValueError: continue
+    raise ValueError(f"no JSON object in: {s[:300]}")
+
+async def json_read(config: dict, inputs: dict, ctx) -> dict:
+    """A value read from JSON written in a text (json_in). config: {"of": input name, "default": given when there is none (without one, that stops the run), "give"}."""
+    try: v = json_in(inputs[config["of"]])
+    except ValueError:
+        if "default" not in config: raise
+        v = config["default"]
+    return {config.get("give", "value"): v}
+
+def _quantile(a: dict, q: float) -> float:
+    """The value at quantile q (0..1) of one numeric attribute: "range": [lo, hi] with "dist" uniform (the default), "triangular" (its "mode") or "normal" ("mean", "sd"; cut to the range)."""
+    lo, hi = (float(x) for x in a["range"])
+    if a.get("dist") == "normal": return min(hi, max(lo, statistics.NormalDist(float(a.get("mean", (lo + hi) / 2)), float(a.get("sd", (hi - lo) / 6) or 1e-9)).inv_cdf(min(max(q, 1e-9), 1 - 1e-9))))
+    if a.get("dist") == "triangular":
+        m = min(hi, max(lo, float(a.get("mode", (lo + hi) / 2))))
+        f = (m - lo) / (hi - lo) if hi > lo else 0.5
+        return lo + math.sqrt(q * (hi - lo) * (m - lo)) if q < f else hi - math.sqrt((1 - q) * (hi - lo) * (hi - m))
+    return lo + q * (hi - lo)
+
+def _fits(person: dict, when: dict) -> bool:
+    """Whether a drawn person meets an attribute's "when": {attribute: [lo, hi] for a number | [values] for a choice}."""
+    return all((isinstance(c, list) and len(c) == 2 and all(isinstance(x, (int, float)) for x in c) and isinstance(person.get(k), (int, float)) and c[0] <= person[k] <= c[1]) or (isinstance(c, list) and person.get(k) in c) for k, c in (when or {}).items())
+
+async def draw(config: dict, inputs: dict, ctx) -> dict:
+    """People (or anything with attributes) drawn so the whole set holds the stated shares: no model involved, the same set for the same seed. config: {"spec": input name (an object, or a text holding JSON), "count", "seed", "give"}.
+    The spec: {"attributes": {name: one of
+      {"choices": {value: weight}} - dealt out in the weights' proportions (the largest remainders get the odd ones), then shuffled;
+      {"range": [lo, hi], "dist": uniform | triangular | normal, "mode", "mean", "sd", "int": true} - one value per equal slice of the distribution, shuffled, so a small set still spans it;
+      each with "when": {earlier attribute: [lo, hi] or [values]} - only those who meet it get one, the rest get "else" (null)}}.
+    Attributes are drawn in the order given, so a "when" can only refer to one listed before it. Each drawn item has "n" (its place) as well."""
+    spec, n = json_in(inputs[config["spec"]] if config["spec"] in inputs else P.render(config["spec"], inputs)), int(P.render(config["count"], inputs))
+    rng, out = random.Random(str(P.render(config.get("seed", 0), inputs))), [{"n": i} for i in range(int(n))]
+    for name, a in (spec.get("attributes") or spec).items():
+        who = [p for p in out if _fits(p, a.get("when"))]
+        for p in out: p[name] = a.get("else")
+        if "choices" in a:
+            w, total = {str(k): float(v) for k, v in a["choices"].items() if float(v) > 0}, sum(float(v) for v in a["choices"].values() if float(v) > 0) or 1
+            share = {k: v / total * len(who) for k, v in w.items()}
+            got = {k: int(v) for k, v in share.items()}
+            for k in sorted(share, key=lambda k: share[k] - got[k], reverse=True)[:len(who) - sum(got.values())]: got[k] += 1
+            vals = [k for k, c in got.items() for _ in range(c)]
+        else:
+            vals = [_quantile(a, (i + rng.random()) / len(who)) for i in range(len(who))]
+            vals = [int(round(v)) for v in vals] if a.get("int") else [round(v, 3) for v in vals]
+        rng.shuffle(vals)
+        for p, v in zip(who, vals): p[name] = v
+    return {config.get("give", "drawn"): out}
+
+def _said(entries: list, me: str) -> list:
+    """A transcript as one speaker sees it: its own turns as its answers, everyone else's as what it is told ("Name: text"); turns from the same side joined, so the roles alternate as chat models expect."""
+    msgs = []
+    for e in entries:
+        role, text = ("assistant", e["text"]) if e["who"] == me else ("user", f"""{e["who"]}: {e["text"]}""")
+        if msgs and msgs[-1]["role"] == role: msgs[-1]["content"] += "\n\n" + text
+        else: msgs.append({"role": role, "content": text})
+    return msgs
+
+async def turns(config: dict, inputs: dict, ctx) -> dict:
+    """Several roles taking turns on one transcript until a judge says it is over, or the rounds run out: a scene played by a person and a game master, a debate, an interview.
+    config: {"speakers": [{"name", "role", "system"}] (in the order they speak each round), "judge": {"name", "role", "system", "done": a word in the judge's notes that ends it ("DONE")} (optional), "opening": what the scene starts from (said by "Scene"), "rounds", "think", "give": {"transcript", "notes", "ended"}}.
+    Every speaker sees the whole transcript (its own turns as its own answers). After each round the judge reads all of it and writes notes (what happened, what does not fit); they are kept with the round. The transcript and notes are kept as they grow (Run.live), so whoever watches sees each turn and a run that stops goes on from the last whole turn. Gives the transcript [{"who", "text", "round"}], the notes [{"round", "text"}] and why it ended ("judge" | "rounds")."""
+    c, give = P.render({k: v for k, v in config.items() if k != "give"}, inputs), {"transcript": "transcript", "notes": "notes", "ended": "ended", **(config.get("give") or {})}
+    sid = ctx.step["id"]
+    log, notes = ctx.run.live.get(f"{sid}:transcript") or [{"who": "Scene", "text": str(c.get("opening") or ""), "round": 0}], ctx.run.live.get(f"{sid}:notes") or []
+    judge, rounds = c.get("judge") or {}, int(c.get("rounds") or 6)
+    done = str(judge.get("done") or "DONE")
+    async def say(who: dict, msgs: list, n: int) -> str:
+        sub = SimpleNamespace(**{**vars(ctx), "step": {**ctx.step, "id": f"""{sid}.{n}"""}})   # each turn is its own request to the provider
+        got = await capability({"role": who["role"], "capability": "chat", "body": {"messages": [{"role": "system", "content": str(who.get("system") or "")}, *msgs], "think": bool(c.get("think"))}, "give": {"text": "text"}}, {}, sub)
+        return re.sub(rf"""^\s*\**{re.escape(str(who.get("name", "")))}\**\s*:\s*""", "", str(got["text"] or "")).strip()   # a model that writes its own name before its turn: the name is the transcript's to show
+    over = lambda: bool(judge and notes and re.search(rf"\b{re.escape(done)}\b", notes[-1]["text"], re.I))
+    whole = lambda r: r == 0 or (all(any(e["round"] == r and e["who"] == s["name"] for e in log) for s in c["speakers"]) and (not judge or any(x["round"] == r for x in notes)))
+    r = max(e["round"] for e in log)   # a run picked up after a stop goes on in the round it was in
+    while not over():
+        if whole(r): r += 1
+        if r > rounds: break
+        for sp in [s for s in c["speakers"] if not any(e["round"] == r and e["who"] == s["name"] for e in log)]:
+            log.append({"who": sp["name"], "text": await say(sp, [*_said(log, sp["name"]), *([{"role": "user", "content": "(go on)"}] if log[-1]["who"] == sp["name"] else [])], len(log)), "round": r})
+            ctx.run.keep_live(f"{sid}:transcript", log)
+            ctx.run.emit(ctx.step, {"turn": len(log) - 1, "who": sp["name"], "round": r})
+        if judge and not any(x["round"] == r for x in notes):
+            notes.append({"round": r, "text": await say(judge, [{"role": "user", "content": "\n\n".join(f"""{e["who"]}: {e["text"]}""" for e in log)}], 1000 + r)})
+            ctx.run.keep_live(f"{sid}:notes", notes)
+    return {give["transcript"]: log, give["notes"]: notes, give["ended"]: "judge" if over() else "rounds"}
+
+TYPES = {"turns": turns, "draw": draw, "json_read": json_read, "carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "lib_get": lib_get, "kept_encoding": kept, "lib_note": lib_note, "file_uri": file_uri}   # "agent" is agent_loop.agent, added by Aviary (it imports this file)
+for _f in (capability, describe, fill, digest, shape, expr, regex, chunk, file_read, file_list, texts, lib_get, kept, file_uri, json_read, draw): _f.warm = True   # run in a warm run as in any other (director.py): they only read, or warm instead of working (capability)

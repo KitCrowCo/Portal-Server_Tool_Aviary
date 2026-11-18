@@ -7,7 +7,7 @@ One SQLite file (resources.db beside the library):
   figures(subject, key, stated, measured, n, unit, source, t)   one figure of a part, a model, or a model on a group ("<model>@<group>": decode_tps, prefill_tps, ttft_s, first_s, ram_gb_loaded, gpu_gb_loaded): stated is the label or a value computed from labels (a first guess); measured is the running mean of tests, n how many; confidence = n / (n + 2)
 Sync rebuilds groups, parts, models and copies from what the providers report; figures are kept and only added to. Nothing here decides placement: the planner and Asio read it.
 estimate(): a figure not measured on one group, guessed from what was measured elsewhere (decode speed from the group's measured memory rate per byte of the model), marked as an estimate."""
-import json, time, sqlite3, asyncio
+import json, time, sqlite3, asyncio, ipaddress, urllib.parse
 from pathlib import Path
 from . import providers
 
@@ -101,6 +101,8 @@ class Resources:
             self._put(db, "parts", {"id": f"{g}/ram", "grp": g, "kind": "ram", "name": "memory", "attrs": {"swap_gb": hw.get("swap_gb"), "limit_gb": hw.get("cgroup_mem_limit_gb")}})
             for i, gpu in enumerate(hw.get("gpus") or []): self._put(db, "parts", {"id": f"{g}/gpu{i}", "grp": g, "kind": "gpu", "name": str(gpu.get("name") if isinstance(gpu, dict) else gpu), "attrs": gpu if isinstance(gpu, dict) else {}})
             for loc in locs.get("locations", []): self._put(db, "parts", {"id": f"""{g}/storage/{loc["name"]}""", "grp": g, "kind": "storage", "name": loc["name"], "attrs": {"path": loc["path"], **(loc.get("disk") or {})}})
+            for n in node.get("net") or []: self._put(db, "parts", {"id": f"""{g}/net/{n["name"]}""", "grp": g, "kind": "net", "name": n["name"], "attrs": n})   # an older node reports no interfaces
+        for n in node.get("net") or []: self.state(f"""{g}/net/{n["name"]}""", "link_mbit", n.get("speed_mbit"), "Mbit/s", "negotiated link, as the driver reports it")
         self.state(f"{g}/cpu", "threads", hw.get("threads"), "threads")
         self.state(f"{g}/ram", "total_gb", hw.get("ram_gb"), "GB")
         for loc in locs.get("locations", []): self.state(f"""{g}/storage/{loc["name"]}""", "total_gb", (loc.get("disk") or {}).get("total_gb"), "GB", "reported by the machine")
@@ -275,12 +277,40 @@ class Resources:
         if got.get("rtt_ms") is not None: self.measure(lid, "rtt_ms", got["rtt_ms"], "ms (median round trip)")   # an older node does not measure it
         return got
 
+    async def lanes(self, a: dict, b: dict) -> list:
+        """Every way a can reach b: for each address of b, the address of a on the same network (from each machine's interfaces as it reports them now). [{"a_if", "a_addr", "b_if", "b_addr", "url"}]; the address in b's own url is one of them when it is on a shared network. An older node reports no interfaces: no lanes."""
+        na, nb = await asyncio.gather(providers.machine(a, "GET", "/node", timeout=10.0), providers.machine(b, "GET", "/node", timeout=10.0))
+        u, out = urllib.parse.urlsplit(b["url"]), []
+        mine = [(i["name"], ipaddress.ip_interface(x)) for i in na.get("net") or [] if i.get("state") != "down" for x in i.get("addrs") or []]
+        for i in [i for i in nb.get("net") or [] if i.get("state") != "down"]:
+            for x in i.get("addrs") or []:
+                there = ipaddress.ip_interface(x)
+                if (src := next(((n, m) for n, m in mine if there.ip in m.network), None)): out.append({"a_if": src[0], "a_addr": str(src[1].ip), "b_if": i["name"], "b_addr": str(there.ip), "url": f"""{u.scheme}://{there.ip}:{u.port or (443 if u.scheme == "https" else 80)}"""})
+        return out
+
+    async def test_lanes(self, a: dict, b: dict, mb: int = 32) -> list:
+        """Each lane from a to b measured on its own (a sends from its address on that network, to b's address there), kept as the link part "a~b@a_if-b_if". What b's url uses is the main path (test_link_between); this shows whether another network between the same two machines is faster, or which one is slow. A lane that fails is answered with its error."""
+        out = []
+        for ln in await self.lanes(a, b):
+            lid = f"""{a["id"]}~{b["id"]}@{ln["a_if"]}-{ln["b_if"]}"""
+            try:
+                t = await providers.machine(b, "POST", "/node/linktest/ticket", timeout=10.0)
+                got = await providers.machine(a, "POST", "/node/linktest", {"url": ln["url"], "ticket": t["ticket"], "mb": mb, "from": ln["a_addr"]}, timeout=600.0)
+            except providers.ProviderError as e:
+                out.append({**ln, "error": str(e)[:300]})
+                continue
+            with self._db() as db: self._put(db, "parts", {"id": lid, "grp": a["id"], "kind": "lane", "name": f"""{a.get("name") or a["id"]} {ln["a_if"]} ~ {b.get("name") or b["id"]} {ln["b_if"]}""", "attrs": {"a": a["id"], "b": b["id"], **ln}})
+            for k, unit in (("to_mb_s", "MB/s"), ("from_mb_s", "MB/s"), ("rtt_ms", "ms (median round trip)")):
+                if got.get(k) is not None: self.measure(lid, k, got[k], unit)
+            out.append({**ln, **got})
+        return out
+
     def others(self, p: dict) -> list:
         """The other machines a path test from p goes to: every provider that speaks the node contract, but p."""
         return [q for q in self.lib.list("provider") if not q.get("speaks") and q["id"] != p["id"]]
 
     async def characterize(self, p: dict, models: list, note=lambda s: None, among: list = None) -> dict:
-        """The tests in order: the machine, the path to it from this portal, the paths to the other machines (only those in among, provider ids, when given), then each model named ([(name, id)]). Each result is kept as it comes, so a stop keeps what was done; a path a machine cannot test (an older node, one that is off) is noted and passed."""
+        """The tests in order: the machine, the path to it from this portal, the paths to the other machines and each lane to them (each network they share; only those in among, provider ids, when given), then each model named ([(name, id)]). Each result is kept as it comes, so a stop keeps what was done; a path a machine cannot test (an older node, one that is off) is noted and passed."""
         out = {"machine": await self.test_machine(p)}
         note("machine tested")
         out["link"] = await self.test_link(p)
@@ -288,6 +318,8 @@ class Resources:
         for q in [q for q in self.others(p) if among is None or q["id"] in among]:
             try: out[f"""link~{q["id"]}"""] = await self.test_link_between(p, q)
             except providers.ProviderError as e: out[f"""link~{q["id"]}"""] = {"error": str(e)}
+            try: out[f"""lanes~{q["id"]}"""] = await self.test_lanes(p, q)
+            except providers.ProviderError as e: out[f"""lanes~{q["id"]}"""] = {"error": str(e)}   # either machine did not answer for its interfaces
             note(f"""path to {q.get("name") or q["id"]}: {"not tested" if "error" in out[f'link~{q["id"]}'] else "tested"}""")
         for name, mid in models:
             try: out[name] = await self.test_model(p, name, mid)

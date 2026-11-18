@@ -3,7 +3,7 @@ The director keeps no state of its own that a run depends on. A run is a folder:
 Step types are functions given to the director: async fn(config, inputs, ctx) -> {key: value}. The director knows none of them.
 A warm run (run.meta["warm"]) walks a plan without doing it, to bring up ahead what a real run with the same inputs would use: step types marked warm (fn.warm: they only read, or know a warm run of their own) run as usual, every other step gives None under each key it gives, and a step that fails gives None too, so every step the inputs lead to is reached and its roles placed. Nothing of it is kept.
 Lanes are how steps share something scarce: lane(run, step) names what a step would occupy (a model on a machine, a repository) and caps says how many steps a lane takes at once (1 unless given). Steps in different lanes, or in none, run together. This is where a plan's graph becomes a list when the means require it, without the plan changing.
-Files per run, under <root>/<run id>/: plan.json, run.json (state), kept/<key>.json, once/<step id> (a started once-step), journal.jsonl."""
+Files per run, under <root>/<run id>/: plan.json, run.json (state), kept/<key>.json, live/<key>.json (a step's work so far), once/<step id> (a started once-step), journal.jsonl."""
 import shutil, json, time, uuid, asyncio
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +16,7 @@ class Run:
     def __init__(self, folder: Path):
         self.dir, self.id, self.plan, self.meta = folder, folder.name, json.loads((folder / "plan.json").read_text()), json.loads((folder / "run.json").read_text())
         self.data, self.busy = {unquote(f.stem): json.loads(f.read_text()) for f in (folder / "kept").glob("*.json")}, {}   # busy: step id -> its task
+        self.live = {unquote(f.stem): json.loads(f.read_text()) for f in (folder / "live").glob("*.json")}   # what a step has made so far while it works (a transcript as it grows): for whoever watches, and for the step itself to go on from after a stop. Never an input of another step
         self.watchers, self.rest = [], asyncio.Event()
         if self.meta["state"] not in LIVE: self.rest.set()   # watchers: fn(step, event) told what a step reports while it works (nothing of it is kept); rest: set whenever the run is not under way
 
@@ -37,6 +38,14 @@ class Run:
             tmp = self.dir / "kept" / f"""{quote(k, safe="")}.tmp"""
             tmp.write_text(json.dumps(v, ensure_ascii=False))
             tmp.replace(tmp.with_suffix(".json"))
+
+    def keep_live(self, key: str, value):
+        """A step's work so far under one of its keys (Run.live), written whole each time so a stop leaves the last complete value."""
+        (self.dir / "live").mkdir(exist_ok=True)
+        tmp = self.dir / "live" / f"""{quote(key, safe="")}.tmp"""
+        tmp.write_text(json.dumps(value, ensure_ascii=False))
+        tmp.replace(tmp.with_suffix(".json"))
+        self.live[key] = value
 
     def view(self) -> dict:
         have = set(self.data)
