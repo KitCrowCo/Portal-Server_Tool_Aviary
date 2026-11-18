@@ -187,20 +187,45 @@ class Resources:
     PROMPT = "Write a short paragraph about how rivers shape valleys over long spans of time, then list three examples of famous river valleys."   # the same text every time, so runs compare
 
     async def test_model(self, p: dict, name: str, mid: str, rounds: int = 2) -> dict:
-        """A model's prefill and decode speed and time to first token on one machine, from its own figures. The first round may include loading; it is kept apart as load_s."""
-        got = []
+        """A model's prefill and decode speed and time to first token on one machine, from its own figures. Cold against warm: whether it was already loaded is asked first; the first round's whole time is kept as cold_s (not loaded before) or first_s (it was), the later rounds' as warm_s, and their difference as load_s when it started cold."""
+        got, s, wall = [], f"""{mid}@{p["id"]}""", []
+        cold, watts = not any(x.get("model") == name for x in await self._running(p)), []
+        async def sample():   # the machine's draw once a second while a warm round runs
+            while True:
+                if (w := await self._power(p)) is not None: watts.append(w)
+                await asyncio.sleep(1.0)
         for i in range(rounds):
-            out = await providers.run(p, "chat", {"model": name, "messages": [{"role": "user", "content": self.PROMPT}], "options": {"num_predict": 96}, "stream": False}, f"""characterize.{p["id"]}.{int(time.time())}.{i}""")
+            t0 = time.time()
+            watch = asyncio.create_task(sample()) if i == rounds - 1 and rounds > 1 else None
+            try: out = await providers.run(p, "chat", {"model": name, "messages": [{"role": "user", "content": self.PROMPT}], "options": {"num_predict": 96}, "stream": False}, f"""characterize.{p["id"]}.{int(time.time())}.{i}""")
+            finally:
+                if watch: watch.cancel()
+            wall.append(time.time() - t0)
             u = out.get("usage") or {}
-            if i == 0 and rounds > 1: self.measure(f"""{mid}@{p["id"]}""", "first_s", (u.get("total_ms") or 0) / 1000, "s (first run, may include loading)")
+            if i == 0 and rounds > 1: self.measure(s, "cold_s" if cold else "first_s", wall[0], "s (asked to answer, not loaded before: loading included)" if cold else "s (first run, it was loaded already)")
             else: got.append(u)
-        s = f"""{mid}@{p["id"]}"""
+        if rounds > 1:
+            warm = sorted(wall[1:])[len(wall[1:]) // 2]
+            self.measure(s, "warm_s", warm, "s (the same request once loaded)")
+            if cold: self.measure(s, "load_s", max(wall[0] - warm, 0.0), "s (cold minus warm: what starting it costs)")
+            if watts and (u := got[-1] if got else {}).get("gen_n"):
+                self.measure(s, "power_w_busy", sum(watts) / len(watts), "W (its own sensors, while answering)")
+                self.measure(s, "joules_per_token", sum(watts) / len(watts) * wall[-1] / ((u.get("gen_n") or 0) + (u.get("prompt_n") or 0) or 1), "J per token read or written (its own sensors: the chip, not the outlet)")
         await self._loaded(p, name, s)
         for u in got:
             if u.get("gen_ms") and u.get("gen_n"): self.measure(s, "decode_tps", u["gen_n"] / u["gen_ms"] * 1000, "tokens/s")
             if u.get("prompt_ms") and u.get("prompt_n"): self.measure(s, "prefill_tps", u["prompt_n"] / u["prompt_ms"] * 1000, "tokens/s")
             if u.get("ttft_ms"): self.measure(s, "ttft_s", u["ttft_ms"] / 1000, "s")
         return {s: {k: v["measured"] for k, v in self.figures(s).get(s, {}).items()}}
+
+    async def _power(self, p: dict) -> float:
+        """What the machine's own sensors say it draws now (watts, summed over its sensors; GET /node "now"); None when it has none (or is an older node)."""
+        w = ((await providers.machine(p, "GET", "/node", timeout=10.0)).get("now") or {}).get("power_w") or {}
+        return round(sum(w.values()), 1) if w else None
+
+    async def _running(self, p: dict) -> list:
+        """The machine's programs that are up now, each with the model it holds (its own account, GET /node)."""
+        return [x for x in (await providers.machine(p, "GET", "/node", timeout=10.0)).get("services", []) if x.get("status") == "up"]
 
     async def _loaded(self, p: dict, name: str, s: str):
         """What the model holds once loaded, read from the machine's own account of its running programs (measured there after loading; resident memory otherwise). The figure depends on the context size it was loaded with, which is kept in the source."""
@@ -213,6 +238,7 @@ class Resources:
     async def test_machine(self, p: dict) -> dict:
         """The machine's own speed test (processor, memory, the models place's disk), as measurements of its parts."""
         sp, g = await providers.machine(p, "POST", "/node/speed", timeout=300.0), p["id"]
+        if not await self._running(p) and (w := await self._power(p)) is not None: self.measure(f"{g}/cpu", "power_w_idle", w, "W (its own sensors, nothing loaded)")   # at rest only when no program is up
         for k, v in sp.items():
             if k in ("sig", "t") or not v: continue
             self.measure(f"""{g}/{"ram" if k.startswith("mem") else "storage/models" if k.startswith("disk") else "cpu"}""", k, v, "GB/s" if "gb_s" in k else "MB/s", "the machine's speed test")
@@ -231,7 +257,13 @@ class Resources:
         with self._db() as db: self._put(db, "parts", {"id": lid, "grp": PORTAL, "kind": "link", "name": f"""this portal ~ {p.get("name") or g}""", "attrs": {"a": PORTAL, "b": g}})
         self.measure(lid, "to_mb_s", up, "MB/s")
         self.measure(lid, "from_mb_s", down, "MB/s")
-        return {"to_mb_s": round(up, 1), "from_mb_s": round(down, 1)}
+        trips = []
+        for _ in range(10):   # the delay alone: small requests to its open /health
+            t0 = time.time()
+            await providers.machine(p, "GET", "/health", timeout=10.0)
+            trips.append((time.time() - t0) * 1000)
+        self.measure(lid, "rtt_ms", sorted(trips)[len(trips) // 2], "ms (median round trip)")
+        return {"to_mb_s": round(up, 1), "from_mb_s": round(down, 1), "rtt_ms": round(sorted(trips)[len(trips) // 2], 2)}
 
     async def test_link_between(self, a: dict, b: dict, mb: int = 32) -> dict:
         """The path between two machines, both ways, measured by a itself (b makes a short-lived ticket, so neither holds the other's key). Kept as the link part "a~b": to_mb_s is a to b."""
@@ -240,6 +272,7 @@ class Resources:
         with self._db() as db: self._put(db, "parts", {"id": lid, "grp": a["id"], "kind": "link", "name": f"""{a.get("name") or a["id"]} ~ {b.get("name") or b["id"]}""", "attrs": {"a": a["id"], "b": b["id"]}})
         self.measure(lid, "to_mb_s", got["to_mb_s"], "MB/s")
         self.measure(lid, "from_mb_s", got["from_mb_s"], "MB/s")
+        if got.get("rtt_ms") is not None: self.measure(lid, "rtt_ms", got["rtt_ms"], "ms (median round trip)")   # an older node does not measure it
         return got
 
     def others(self, p: dict) -> list:
