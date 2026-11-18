@@ -142,6 +142,17 @@ class Director:
                 run.busy[step["id"]] = asyncio.ensure_future(self._step(run, step, lane))
             if run.meta["state"] == "running" and not run.busy and not ready: run.state("done", ended=time.time(), unreached=P.unreached(run.plan, set(run.data)))
 
+    async def lend(self, run: Run, step: dict, coro):
+        """Awaits coro with the step's lane given back meanwhile, then takes it again once there is room: a step that waits on work it started (an agent's sub-agent on the same model) must not hold the model that work needs."""
+        lane = self.lane(run, step)
+        if not lane or (run.id, step["id"]) not in self.held.get(lane, set()): return await coro
+        self.held[lane].discard((run.id, step["id"]))
+        self._fill()
+        try: return await coro
+        finally:
+            while len(self.held.setdefault(lane, set())) >= self.caps.get(lane, 1): await asyncio.sleep(0.2)
+            self.held[lane].add((run.id, step["id"]))
+
     async def _placed(self, run: Run, step: dict, todo: set):
         """The roles a step is about to use, placed; a role that cannot be filled leaves the run "unplaced" with the reason (go again once a binding or a machine has changed)."""
         try: await self.place(run, todo)

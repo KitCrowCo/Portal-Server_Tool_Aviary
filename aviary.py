@@ -4,7 +4,7 @@ Use: rid = await AVIARY.start("pipeline id" or a plan, inputs, owner=..., profil
 import json
 from pathlib import Path
 from .providers import ProviderError
-from . import plan as P, roles, steps, providers, access, agent_loop, code_index, seen   # providers, seen: also for callers that show what a provider offers, and what machines last said
+from . import plan as P, roles, steps, providers, access, agent_loop, agents, code_index, seen   # providers, seen: also for callers that show what a provider offers, and what machines last said; agents: AI profiles, applied by the agent loop once imported
 from .library import Library
 from .director import Director
 from .measure import Measure

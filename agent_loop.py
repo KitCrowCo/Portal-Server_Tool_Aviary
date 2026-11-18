@@ -262,6 +262,7 @@ class PipelineTools:
     async def close(self, status) -> dict: return {}
 
 TOOLSETS: list = []   # {"label", "cls", "active": fn(cfg) -> bool}: anything can add a toolset (register_toolset); the step's config switches it on
+PREPARE: list = []   # fn(cfg, ctx) -> cfg: applied to every agent step's config before its toolsets open (agents.py: a profile's grants)
 
 def register_toolset(label: str, cls, active): TOOLSETS[:] = [t for t in TOOLSETS if t["label"] != label] + [{"label": label, "cls": cls, "active": active}]
 
@@ -411,11 +412,12 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
       "role": the model's role; "messages": the conversation so far (an answer), or "task": the task (finish ends it); "mode": "answer" | "task" (default: task when "task" is given);
       "system"; "tools": pipelines as tools ([id or {"pipeline", "name", "about", "fixed", "give"}]); "space": an own space's name; "files": a library space read and changed by proposal; "files_skip"; any registered toolset's own key;
       "allow" / "deny": tool names; "read_only"; "rounds" (40); "result_chars" (12000); "num_ctx" (32768: the window the conversation is kept inside); "write_reminder" (8 turns without saving, 0 = never); "written": the model is also told the written call form;
-      "check": see _check; "author": whose proposals these are in the review store (runs sharing one build on each other's); "body": more for each request; "give": {name: part}.
+      "profile": an AI's profile (agents.py: its grants, identity and standing instructions; what the config asks beyond them is refused); "check": see _check; "author": whose proposals these are in the review store (runs sharing one build on each other's); "body": more for each request; "give": {name: part}.
     Parts given: text (the answer, or finish's summary), status (answered, done, blocked, stalled, stuck, rounds, check_failed, stopped), messages, calls, rounds, open (no answer yet), notes, proposed, space."""
     me, sid = ctx.run, ctx.step["id"]
     cfg = {**{k: P.render(v, inputs) for k, v in config.items() if k not in ("give", "body")}, "body": config.get("body") or {}}
     cfg["mode"] = cfg.get("mode") or ("task" if cfg.get("task") else "answer")
+    for f in PREPARE: cfg = f(cfg, ctx)
     b, p = steps._bound(ctx, cfg["role"])
     if me.meta.get("warm"): return await steps._warm({"role": cfg["role"], "capability": "chat", "body": config.get("body") or {}, "give": config.get("give") or {"text": "text"}}, inputs, ctx, b)   # a warm run loads the model with this step's options; its tools are not opened (opening may change things), so its standing prompt is read with the first round
     core = CoreTools(cfg, ctx)
