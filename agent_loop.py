@@ -344,6 +344,8 @@ def _fenced_calls(text: str) -> list:
 
 def parsed_calls(text: str) -> list: return _xml_calls(text) or _text_calls(text) or _fenced_calls(text)   # XML first: a Qwen <function=...> block inside <tool_call> tags is not JSON
 
+def _flat(c: dict) -> dict: return {"id": c.get("id"), "name": (c.get("function") or {}).get("name", ""), "arguments": (c.get("function") or {}).get("arguments") or {}} if "function" in c and "name" not in c else c   # providers send {"name", "arguments"} or the OpenAI/Ollama {"id", "function": {"name", "arguments"}}
+
 def _unique(calls: list) -> list: return [c for i, c in enumerate(calls) if all((c["name"], c["arguments"]) != (d["name"], d["arguments"]) for d in calls[:i])]   # the same call twice in one reply runs once
 
 # --- Keeping the model working, and the conversation in its window ---
@@ -449,7 +451,7 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
             text, thinking = got.get("text") or "", got.get("thinking") or ""
             if "<tool_call>" in text and _repeats(text): text = text[:text.rindex("<tool_call>")]   # a block that repeats one already written in this reply: cut there
             structured = bool(got.get("tool_calls"))
-            calls = _unique([{"id": c.get("id") or f"c{n}_{i}", "name": c["name"], "arguments": (c["arguments"] if isinstance(c["arguments"], dict) else (_loads_call(c["arguments"])[0] or {"_raw": c["arguments"]})), **({"_error": _CUT_CALL} if not isinstance(c["arguments"], dict) and not _loads_call(c["arguments"])[0] else {})} for i, c in enumerate(got.get("tool_calls") or [])] or parsed_calls(text) or parsed_calls(thinking))   # thinking: a call some servers leave in the reasoning stream
+            calls = _unique([{"id": c.get("id") or f"c{n}_{i}", "name": c["name"], "arguments": (c["arguments"] if isinstance(c["arguments"], dict) else (_loads_call(c["arguments"])[0] or {"_raw": c["arguments"]})), **({"_error": _CUT_CALL} if not isinstance(c["arguments"], dict) and not _loads_call(c["arguments"])[0] else {})} for i, c in enumerate(map(_flat, got.get("tool_calls") or []))] or parsed_calls(text) or parsed_calls(thinking))   # thinking: a call some servers leave in the reasoning stream
             messages.append({"role": "assistant", "content": text, **({"tool_calls": [{"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]} if structured else {}), **({} if calls else {"_idle": True})})
             state["round"] = n + 1
             if not calls or any(c.get("_error") == _CUT_CALL for c in calls): tight = max(0.4, tight * 0.7)   # an empty or cut-off reply usually means no room was left: compact harder next turn
