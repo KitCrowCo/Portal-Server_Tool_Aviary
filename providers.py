@@ -1,6 +1,6 @@
 """providers.py - a provider is a place that offers capabilities and speaks the node contract: describe, offer, plan, run, state. A provider record is data: {"id", "name", "url", "key", "speaks": a translator, for one that does not speak the contract}.
 The contract's source is the provider itself (its /interface): Aviary keeps no copy of any capability's shape. Anything that does not speak the contract is brought to it by a translator in front of it; no other way of talking to a machine exists in the engine."""
-import json, time, asyncio, contextvars, httpx
+import json, time, fnmatch, asyncio, contextvars, httpx
 
 VERBS = {"describe": "/node", "interface": "/interface", "offer": "/node/capabilities", "assets": "/models", "state": "/services", "memory": "/budget", "modules": "/modules", "knobs": "/knobs"}   # the contract's read-only verbs
 CONNECT_S = 3.0   # a machine on the network takes milliseconds to accept a connection; one that has not within this is off, asleep or away (a sleeping machine never refuses, it just does not answer)
@@ -98,6 +98,11 @@ async def put(p: dict, location: str, path: str, data: bytes, overwrite: bool = 
 
 def _head(p: dict) -> dict: return {"Authorization": f"""Bearer {p["key"]}"""} if p.get("key") else {}
 
+def _defaults(p: dict, body: dict) -> dict:
+    """The request with the provider's request defaults for its model under it (provider field "model_body": {model name or pattern (* ?): request fields}, the first matching pattern in order). What the request sets itself wins; "options" are merged key by key, so {"options": {"num_gpu": 0}} keeps a model off one machine's GPU wherever it is used."""
+    d = next((v for pat, v in (p.get("model_body") or {}).items() if fnmatch.fnmatchcase(str(body.get("model") or ""), pat)), None)
+    return {**d, **body, **({"options": {**d["options"], **body["options"]}} if isinstance(d.get("options"), dict) and isinstance(body.get("options"), dict) else {})} if d else body
+
 async def ask(p: dict, verb: str, query: str = "", body: dict = None, timeout: float = 60.0):
     """One of the contract's verbs (VERBS) or "plan"; ProviderError says which provider and what it answered."""
     if tr := _tr(p):
@@ -150,7 +155,7 @@ def _fail(p: dict, text: str): raise ProviderError(f"""{p.get("name") or p["id"]
 
 async def run(p: dict, capability: str, body: dict, rid: str = "", on_event=None) -> dict:
     """Does the work while the caller waits and gathers its events: {"text", "thinking", "tool_calls", "result", "usage", "reason", "job"}. on_event sees each event as it comes. If the caller goes away, the provider drops the work."""
-    out = {"text": "", "thinking": "", "tool_calls": [], "result": None, "usage": {}, "reason": "", "job": ""}
+    out, body = {"text": "", "thinking": "", "tool_calls": [], "result": None, "usage": {}, "reason": "", "job": ""}, _defaults(p, body)
     if tr := _tr(p): return await _tr_run(p, tr, capability, body, out, on_event)
     try:
         async with _client(p, HEARD_S, 60.0) as c:
@@ -201,7 +206,7 @@ async def _tr_run(p: dict, tr: dict, capability: str, body: dict, out: dict, on_
 
 async def warm(p: dict, capability: str, model: str, body: dict) -> dict:
     """What a request would use, up ahead of it: {"seconds", "read_ahead"?, "why"?, "how"}. A node loads it through its scheduler (POST /warm). Where that is not offered (a provider behind a translator, an older node), a chat with messages is asked for one token instead - that loads the model and reads the standing start the same way - and anything else says it cannot be warmed from here."""
-    t0 = time.monotonic()
+    t0, body = time.monotonic(), _defaults(p, {**body, "model": model})
     if not p.get("speaks"):
         try: return {**await _foreign(p, "POST", "/warm", {"capability": capability, "model": model, "body": body}, timeout=900.0), "how": "the node's own warm"}
         except ProviderError as e:
@@ -215,6 +220,7 @@ async def run_detached(p: dict, capability: str, body: dict, rid: str) -> dict:
     The answer is taken from the provider once read. A caller that is stopped on purpose (cancelled) stops the work too; one that simply dies does not.
     A provider behind a translator cannot keep work for a caller that is gone: there it is asked attached, and a cut means asking again."""
     if p.get("speaks"): return await run(p, capability, body, rid)
+    body = _defaults(p, body)
     try:
         async with _client(p, 90.0, 60.0) as c:
             r = await c.post(f"""{p["url"]}/run/{capability}?background=1""", headers={**_head(p), "X-Request-Id": rid}, json=body)

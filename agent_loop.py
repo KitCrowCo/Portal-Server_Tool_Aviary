@@ -362,6 +362,14 @@ def _nudge(text: str, thinking: str, offered: list) -> str:
 Tools that save work: {", ".join(writes) or "(none)"}. Tools that look: {", ".join(n for n in names if n not in writes)}. When the task is complete, call finish.
 If your tool calls are not arriving, write each one as a block: <tool_call>{{"name": "tool_name", "arguments": {{"arg": "value"}}}}</tool_call>"""
 
+_ANSWER_NUDGE = "Your reply had no text for the person - only reasoning, or nothing. Write your answer to them now: what you did, what you found, and anything they need to decide. Call a tool instead only if the work is not done yet."
+_NO_ANSWER = "[No answer was written, after being asked twice. The model's last reasoning, unedited:]\n\n"
+
+def _trace(me, sid: str, n: int, t0: float, got: dict, thinking: str, text: str, calls: list = (), said: dict = None):
+    """One round in the run's journal, whole: what the model reasoned and wrote, each call with its arguments and the head of its result (said: call id -> result), the round's time and token counts. Read by Corvid's trace view; nothing in the loop reads it back."""
+    cut = lambda v: v if len(str(v)) <= 4000 else f"{str(v)[:4000]} [... {len(str(v)) - 4000} more chars]"
+    me.note("round", step=sid, n=n, seconds=round(time.time() - t0, 3), usage=got.get("usage") or {}, thinking=thinking, text=text, calls=[{"name": c["name"], "arguments": {k: cut(v) for k, v in c["arguments"].items()} if isinstance(c["arguments"], dict) else cut(c["arguments"]), "result": cut((said or {}).get(c["id"], ""))} for c in calls])
+
 def _size(m: dict) -> int: return len(str(m.get("content", ""))) + len(json.dumps(m.get("tool_calls") or "", default=str))
 _CUT_ARG = "[removed to fit the context window]"
 
@@ -456,10 +464,11 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
             state["round"] = n + 1
             if not calls or any(c.get("_error") == _CUT_CALL for c in calls): tight = max(0.4, tight * 0.7)   # an empty or cut-off reply usually means no room was left: compact harder next turn
             if not calls:
-                if cfg["mode"] == "answer": out.update(status="answered", text=text); break
+                _trace(me, sid, n, t0, got, thinking, text)
+                if cfg["mode"] == "answer" and (text.strip() or idle >= 2): out.update(status="answered", text=text if text.strip() else _NO_ANSWER + (thinking.strip() or "(none)")); break   # an answer with only reasoning is asked for twice before the reasoning is given as the answer
                 idle += 1
                 if idle > 2: out.update(status="stalled", text=text); break
-                messages.append({"role": "user", "content": _nudge(text, thinking, offered), "_nudge": True})
+                messages.append({"role": "user", "content": _nudge(text, thinking, offered) if cfg["mode"] == "task" else _ANSWER_NUDGE, "_nudge": True})
                 continue
             idle, results, finished = 0, [], None
             for c in calls:
@@ -474,8 +483,10 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
                     ok, res = False, f"tool fault {type(e).__name__}: {e} - a problem in the tool, not in your request; try another way, and say so at the end"
                 results.append((c, ("" if ok else "error: ") + (res if len(res) <= cap else f"{res[:cap]}\n[... {len(res) - cap} more chars cut - narrow the request]")))
                 state["calls"].append({"round": n, "name": c["name"], "arguments": c["arguments"], "ok": ok})
+            _trace(me, sid, n, t0, got, thinking, text, calls, {c["id"]: t for c, t in results})
             if finished:
                 passed, feedback = await _check(cfg, ctx, owner, str(finished["arguments"].get("summary", "")), inputs)
+                me.note("check", step=sid, n=n, passed=passed, feedback=feedback)
                 if passed: out.update(status="blocked" if finished["arguments"].get("status") == "blocked" else "done", text=str(finished["arguments"].get("summary", ""))); break
                 checks += 1
                 if checks >= int((cfg.get("check") or {}).get("attempts", 3)): out.update(status="check_failed", text=f"""{finished["arguments"].get("summary", "")}\n\nGoal check still failing:\n{feedback}"""); break
