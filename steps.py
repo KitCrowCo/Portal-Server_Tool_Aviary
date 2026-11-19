@@ -115,6 +115,28 @@ async def lib_get(config: dict, inputs: dict, ctx) -> dict:
     v = _dig(lib.get(config["kind"], oid), config["path"]) if have and config.get("path") else lib.get(config["kind"], oid) if have else None
     return {config.get("give", "value"): config.get("default") if v is None else v}
 
+TEXT_KINDS = ("skill", "context", "prompt")   # library kinds a pipeline may write: text for models and people, never code, grants or machines
+
+async def lib_put(config: dict, inputs: dict, ctx) -> dict:
+    """Library objects saved from a run (skills, contexts, prompts brought in from elsewhere). config: {"kind": one of TEXT_KINDS, "of": input name holding an object or a list ({"id"?, "name", "text", ...}), "replace": false, "give"}.
+    An object whose id is free is saved under it; one the library already holds the same is left ("same"); a different one is saved under a free name (id-2 ...) unless "replace" - and a replaced one is kept as an earlier version either way. Gives [{"id", "done": "saved" | "same" | "renamed" | "replaced"}]."""
+    kind, lib, out = config["kind"], ctx.director.aviary.lib, []
+    if kind not in TEXT_KINDS: raise ValueError(f"""a pipeline writes only {", ".join(TEXT_KINDS)} to the library, not {kind}""")
+    items = inputs[config["of"]]
+    for o in items if isinstance(items, list) else [items]:
+        oid = re.sub(r"[^a-z0-9_-]+", "_", str(o.get("id") or o.get("name") or "").lower()).strip("_")[:60] or "item"
+        o = {k: v for k, v in o.items() if k not in ("id", "modified", "by")}
+        old = {k: v for k, v in lib.get(kind, oid).items() if k not in ("id", "modified", "by")} if lib.has(kind, oid) else None
+        if old == o: out.append({"id": oid, "done": "same"})
+        elif old is None or config.get("replace"):
+            lib.save(kind, {"id": oid, **o}, by=f"""run {ctx.run.id}""")
+            out.append({"id": oid, "done": "replaced" if old else "saved"})
+        else:
+            free = next(f"{oid}-{n}" for n in range(2, 1000) if not lib.has(kind, f"{oid}-{n}"))
+            lib.save(kind, {"id": free, **o}, by=f"""run {ctx.run.id}""")
+            out.append({"id": free, "done": "renamed"})
+    return {config.get("give", "saved"): out}
+
 async def lib_note(config: dict, inputs: dict, ctx) -> dict:
     """A record added to a list in a library object (a kept prompt's encodings): config {"kind", "id": template, "field", "record": {name: template}, "same": [names that make two records the same - the newer replaces the older], "when": a key's name (nothing is written unless its value is true), "give"}. The object's earlier version is kept by the library; an object that is not there is left alone."""
     oid, lib = str(P.render(config["id"], inputs) or ""), ctx.director.aviary.lib
@@ -360,5 +382,5 @@ async def turns(config: dict, inputs: dict, ctx) -> dict:
             ctx.run.keep_live(f"{sid}:notes", notes)
     return {give["transcript"]: log, give["notes"]: notes, give["ended"]: "judge" if over() else "rounds"}
 
-TYPES = {"turns": turns, "draw": draw, "json_read": json_read, "carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "lib_get": lib_get, "kept_encoding": kept, "lib_note": lib_note, "file_uri": file_uri}   # "agent" is agent_loop.agent, added by Aviary (it imports this file)
+TYPES = {"turns": turns, "draw": draw, "json_read": json_read, "carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "lib_get": lib_get, "lib_put": lib_put, "kept_encoding": kept, "lib_note": lib_note, "file_uri": file_uri}   # "agent" is agent_loop.agent, added by Aviary (it imports this file)
 for _f in (capability, describe, fill, digest, shape, expr, regex, chunk, file_read, file_list, texts, lib_get, kept, file_uri, json_read, draw): _f.warm = True   # run in a warm run as in any other (director.py): they only read, or warm instead of working (capability)
