@@ -112,11 +112,24 @@ def config() -> dict:
     own = DIR / "config.json"
     return {**json.loads(_SHIPPED.read_text()), **(json.loads(own.read_text()) if own.exists() else {})}
 
+_QTOKEN = re.compile(r"^(?:I?Q\d(?:_[A-Z0-9]+)*|BF16|FP16|F16|F32|MXFP4(?:_MOE)?|NVFP4)$")
+_NOISE = {"gguf", "ud", "latest", "hf.co", "huggingface.co"}
+
+def words_of(text: str) -> tuple:
+    """(name words, quant words) from what was typed: split on spaces, commas, - / and :, so a name typed whole (Qwen3.5-4B-Q8_0) and its parts in any order (4b qwen3.5 q8) read the same. Quant words (q8, Q4_K_M, bf16) choose quants, not models."""
+    parts = [x for x in re.split(r"[\s,/:\-]+", text.strip()) if x and x.lower() not in _NOISE]
+    return [x.lower() for x in parts if not _QTOKEN.match(x.upper())], [x.upper().replace("FP16", "F16") for x in parts if _QTOKEN.match(x.upper())]
+
+def _alnum(s: str) -> str: return re.sub(r"[^a-z0-9]", "", s.lower())
+
+def quant_wanted(q: str, wanted: list) -> bool: return not wanted or any(q.replace("FP16", "F16") == w or q.startswith(w + "_") or (w[-1].isdigit() and q.startswith(w) and not q[len(w)].isdigit()) for w in wanted if q)
+
 def finder_urls(preset: dict, words: str = "", extra: str = "", base: str = HF) -> list:
-    """The Hub lists to read for one search: up to 3 queries (the words, the extra query, then the preset's own) by likes and by downloads, the most liked and downloaded GGUF text models, and the preset's first 3 tags - as the old finder did, with each model's file names (full=true) so quants are known before any model page is read."""
-    gg, out = "filter=text-generation&filter=gguf&full=true&direction=-1", []
-    for q in (([words] if words else []) + ([extra] if extra else []) + list(preset.get("queries", [])))[:3]: out += [f"{base}/api/models?search={quote(q)}&{gg}&sort={s}&limit=100" for s in ("likes", "downloads")]
-    out += [f"{base}/api/models?{gg}&sort={s}&limit=200" for s in ("likes", "downloads")]
+    """The Hub lists to read for one search, each by likes and by downloads, with each model's file names (full=true) so quants are known before any model page is read: the words typed searched whole, then shorter (qwen3.5-4b-instruct, qwen3.5-4b, qwen3.5 - the Hub matches a name's continuous part), the extra query, the task's own queries (3 at most in all); the most liked and downloaded GGUF models when a task is chosen or nothing was typed; the task's first 3 tags. Only filter=gguf: many chat models are listed under other tasks (image-text-to-text for Qwen3.5)."""
+    gg, names = "filter=gguf&full=true&direction=-1", words_of(words)[0]
+    qs = list(dict.fromkeys(["-".join(names[:n]) for n in range(len(names), 0, -1)][:3] + ([extra] if extra else []) + list(preset.get("queries", []))))[:3 if not names else 4]
+    out = [f"{base}/api/models?search={quote(q)}&{gg}&sort={s}&limit=100" for q in qs for s in ("likes", "downloads")]
+    if preset.get("queries") or not (names or extra): out += [f"{base}/api/models?{gg}&sort={s}&limit=200" for s in ("likes", "downloads")]
     return out + [f"{base}/api/models?{gg}&filter={quote(t)}&sort=likes&limit=60" for t in preset.get("any_tags", [])[:3]]
 
 def params_from_name(name: str):
@@ -141,20 +154,25 @@ def kv_gb(pb: float, ctx: int, kv_frac: float, cfg: dict, kv_type: str = "q8_0")
     return 2 * lo_hi[2] * lo_hi[5] * (lo_hi[3] // lo_hi[4]) * cfg["KV_TYPES"][kv_type] * kv_frac * ctx / 1e9
 
 def prefilter(raw: list, f: dict, cfg: dict) -> tuple:
-    """(kept models, counts of why the others went): exclude, must contain all, any of (over id and tags), parameter range, quants at or above the lowest quality allowed. Each kept model gains params_b and quants (cheapest first)."""
+    """(kept models, counts of why the others went): the name words typed (all in the repository's name, letters and digits compared, in any order - or, when no model has them all, the models with the most of them), exclude, must contain all, any of (over id and tags), parameter range, quants at or above the lowest quality allowed and of the quant words typed. Each kept model gains params_b and quants (cheapest first). counts["named"]: (words matched, words typed)."""
     words = lambda k: [w.strip().lower() for w in str(f.get(k) or "").split(",") if w.strip()]
     ex, must, any_ = words("exclude"), words("must"), words("any")
+    names, qwant = words_of(str(f.get("words") or ""))
     floor = cfg["QUANTS"].get(f.get("min_quant") or "Q2_K", {"quality": 0})["quality"]
-    seen, kept, counts = set(), [], {"exclude": 0, "words": 0, "params": 0, "quant": 0}
+    seen, kept, counts = set(), [], {"name": 0, "exclude": 0, "words": 0, "params": 0, "quant": 0}
+    hits = lambda m: sum(_alnum(w) in _alnum(m.get("id", "")) for w in names)
+    best = max([hits(m) for m in raw] or [0])
+    counts["named"] = (best, len(names))
     for m in raw:
         if m.get("id") in seen: continue
         seen.add(m.get("id"))
+        if names and (not best or hits(m) < best): counts["name"] += 1; continue
         blob = f"""{m.get("id", "")} {" ".join(m.get("tags") or [])}""".lower()
         if ex and any(w in blob for w in ex): counts["exclude"] += 1; continue
         if (must and not all(w in blob for w in must)) or (any_ and not any(w in blob for w in any_)): counts["words"] += 1; continue
         pb = params_b(m)
         if pb is None or not (float(f.get("min_params") or 0) <= pb <= float(f.get("max_params") or 1e9)): counts["params"] += 1; continue
-        qs = sorted({q for s in m.get("siblings") or [] if s.get("rfilename", "").endswith(".gguf") and "mmproj" not in s["rfilename"].lower() for q in [quant_of(s["rfilename"]).replace("UD-", "")] if q in cfg["QUANTS"] and cfg["QUANTS"][q]["quality"] >= floor}, key=lambda q: cfg["QUANTS"][q]["bpp"])
+        qs = sorted({q for s in m.get("siblings") or [] if s.get("rfilename", "").endswith(".gguf") and "mmproj" not in s["rfilename"].lower() for q in [quant_of(s["rfilename"]).replace("UD-", "")] if q in cfg["QUANTS"] and cfg["QUANTS"][q]["quality"] >= floor and quant_wanted(q, qwant)}, key=lambda q: cfg["QUANTS"][q]["bpp"])
         if not qs: counts["quant"] += 1; continue
         kept.append({**m, "params_b": pb, "quants": qs})
     return kept, counts

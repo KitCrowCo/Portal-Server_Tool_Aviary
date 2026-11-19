@@ -1,14 +1,44 @@
 {
- "_doc": "The model finder's tables (ported from the old AI Calc's ai_calc_config.json; catalog.py reads them). An instance changes any key by putting it in <Aviary data>/catalog/config.json (a key there replaces the shipped one whole). QUANTS: bytes per parameter and a quality factor per quant. TASK_PRESETS: Hub queries, tags and score weights per task. KNOWN_BENCHMARKS: curated scores by repository id. ARCH_TABLE: [min params B, max params B, layers, hidden, attention heads, KV heads] for estimating the context cache. KV_LAYER_FRACTION: hybrid architectures' share of layers with a KV cache. PROPRIETARY_REFS: frontier services for comparison [name, maker, score, score2, price per Mtok, note].",
+ "_doc": "The model finder's tables (ported from the old AI Calc's ai_calc_config.json; catalog.py reads them). An instance changes any key by putting it in <Aviary data>/catalog/config.json (a key there replaces the shipped one whole). QUANTS: bytes per parameter and a quality factor per quant (the _XL, IQ and MXFP4 rows are estimates added for the new file names; F16 and FP16 are the same). TASK_PRESETS: general first (only the words typed, else the Hub's most liked and downloaded GGUF models), then the others with their Hub queries, tags and score weights per task. KNOWN_BENCHMARKS: curated scores by repository id. ARCH_TABLE: [min params B, max params B, layers, hidden, attention heads, KV heads] for estimating the context cache. KV_LAYER_FRACTION: hybrid architectures' share of layers with a KV cache. PROPRIETARY_REFS: frontier services for comparison [name, maker, score, score2, price per Mtok, note].",
  "QUANTS": {
+  "IQ2_XXS": {
+   "bpp": 0.258,
+   "quality": 0.45,
+   "creative_ok": false
+  },
+  "IQ2_M": {
+   "bpp": 0.3,
+   "quality": 0.52,
+   "creative_ok": false
+  },
   "Q2_K": {
    "bpp": 0.313,
    "quality": 0.55,
    "creative_ok": false
   },
+  "Q2_K_XL": {
+   "bpp": 0.33,
+   "quality": 0.58,
+   "creative_ok": false
+  },
   "Q3_K_S": {
    "bpp": 0.375,
    "quality": 0.65,
+   "creative_ok": false
+  },
+  "IQ3_XXS": {
+   "bpp": 0.384,
+   "quality": 0.62,
+   "creative_ok": false
+  },
+  "IQ3_XS": {
+   "bpp": 0.413,
+   "quality": 0.66,
+   "creative_ok": false
+  },
+  "IQ3_M": {
+   "bpp": 0.432,
+   "quality": 0.69,
    "creative_ok": false
   },
   "Q3_K_M": {
@@ -21,6 +51,11 @@
    "quality": 0.73,
    "creative_ok": false
   },
+  "Q3_K_XL": {
+   "bpp": 0.48,
+   "quality": 0.75,
+   "creative_ok": false
+  },
   "Q4_0": {
    "bpp": 0.5,
    "quality": 0.78,
@@ -31,6 +66,31 @@
    "quality": 0.8,
    "creative_ok": true
   },
+  "IQ4_XS": {
+   "bpp": 0.531,
+   "quality": 0.81,
+   "creative_ok": true
+  },
+  "MXFP4": {
+   "bpp": 0.531,
+   "quality": 0.83,
+   "creative_ok": true
+  },
+  "MXFP4_MOE": {
+   "bpp": 0.531,
+   "quality": 0.83,
+   "creative_ok": true
+  },
+  "IQ4_NL": {
+   "bpp": 0.563,
+   "quality": 0.82,
+   "creative_ok": true
+  },
+  "Q4_1": {
+   "bpp": 0.563,
+   "quality": 0.81,
+   "creative_ok": true
+  },
   "Q4_K_M": {
    "bpp": 0.567,
    "quality": 0.83,
@@ -39,6 +99,11 @@
   "Q4_K_L": {
    "bpp": 0.594,
    "quality": 0.85,
+   "creative_ok": true
+  },
+  "Q4_K_XL": {
+   "bpp": 0.6,
+   "quality": 0.86,
    "creative_ok": true
   },
   "Q5_0": {
@@ -56,9 +121,24 @@
    "quality": 0.91,
    "creative_ok": true
   },
+  "Q5_1": {
+   "bpp": 0.688,
+   "quality": 0.89,
+   "creative_ok": true
+  },
+  "Q5_K_XL": {
+   "bpp": 0.7,
+   "quality": 0.92,
+   "creative_ok": true
+  },
   "Q6_K": {
    "bpp": 0.75,
    "quality": 0.95,
+   "creative_ok": true
+  },
+  "Q6_K_XL": {
+   "bpp": 0.8,
+   "quality": 0.96,
    "creative_ok": true
   },
   "Q8_0": {
@@ -66,18 +146,39 @@
    "quality": 0.99,
    "creative_ok": true
   },
-  "FP16": {
-   "bpp": 2.0,
-   "quality": 1.0,
+  "Q8_K_XL": {
+   "bpp": 1.06,
+   "quality": 0.995,
    "creative_ok": true
   },
   "BF16": {
    "bpp": 2.0,
    "quality": 1.0,
    "creative_ok": true
+  },
+  "F16": {
+   "bpp": 2.0,
+   "quality": 1.0,
+   "creative_ok": true
+  },
+  "FP16": {
+   "bpp": 2.0,
+   "quality": 1.0,
+   "creative_ok": true
+  },
+  "F32": {
+   "bpp": 4.0,
+   "quality": 1.0,
+   "creative_ok": true
   }
  },
  "TASK_PRESETS": {
+  "general": {
+   "label": "General (my words; without words, the most liked and downloaded)",
+   "queries": [],
+   "any_tags": [],
+   "weights": {}
+  },
   "instruct": {
    "label": "General Instruction",
    "queries": [
