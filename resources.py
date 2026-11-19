@@ -51,14 +51,22 @@ class Resources:
         for s, k, st, me, n, u, src, t in rows: out.setdefault(s, {})[k] = {"stated": st, "measured": me, "n": n or 0, "conf": conf(n or 0), "unit": u, "source": src, "t": t, "best": me if me is not None else st}
         return out
 
-    def estimate(self, model: str, grp: str) -> dict:
-        """Decode speed of a model on a group where it was not measured: the group's effective memory rate (measured decode speed x bytes read per token, over the models measured there; else its memory test) over this model's bytes per token. Marked as an estimate; None when nothing is known."""
-        f, m = self.figures(prefix=True), self.model(model)
-        if not m: return {}
-        per_tok = lambda mid: (self.model(mid) or {}).get("size", 0) * min(1.0, ((self.model(mid) or {}).get("facts", {}).get("experts_used") or 1) / ((self.model(mid) or {}).get("facts", {}).get("experts") or 1))   # bytes read per token: the whole file, or the used share of experts (rough: shared weights not counted apart)
-        rates = [d["decode_tps"]["measured"] * per_tok(s.split("@")[0]) for s, d in f.items() if s.endswith("@" + grp) and d.get("decode_tps", {}).get("measured")]
+    def per_token(self, mid: str) -> float:
+        """Bytes a model reads per generated token: the whole file, or the used share of experts (rough: shared weights not counted apart)."""
+        m = self.model(mid) or {}
+        return m.get("size", 0) * min(1.0, (m.get("facts", {}).get("experts_used") or 1) / (m.get("facts", {}).get("experts") or 1))
+
+    def rate(self, grp: str) -> dict:
+        """A group's effective memory rate while decoding, in bytes/s: measured decode speed x bytes read per token, over the models measured there; else its memory test x 0.6. {} when nothing is known. Shared by estimate() and by anything sizing a model that is not there yet (the catalog)."""
+        f = self.figures(prefix=True)
+        rates = [d["decode_tps"]["measured"] * self.per_token(s.split("@")[0]) for s, d in f.items() if s.endswith("@" + grp) and d.get("decode_tps", {}).get("measured")]
         rate = sum(rates) / len(rates) if rates else (f.get(f"{grp}/ram", {}).get("mem_gb_s", {}).get("best") or 0) * 1e9 * 0.6   # a memory test reads faster than inference does; 0.6 is a first guess, replaced as soon as one model is measured there
-        return {"decode_tps": round(rate / per_tok(model), 1), "from": f"{len(rates)} model(s) measured here" if rates else "the memory test only", "estimate": True} if rate and per_tok(model) else {}
+        return {"bytes_s": rate, "from": f"{len(rates)} model(s) measured here" if rates else "the memory test only"} if rate else {}
+
+    def estimate(self, model: str, grp: str) -> dict:
+        """Decode speed of a model on a group where it was not measured: the group's effective rate (rate()) over this model's bytes per token. Marked as an estimate; {} when nothing is known."""
+        r, per = self.rate(grp), self.per_token(model)
+        return {"decode_tps": round(r["bytes_s"] / per, 1), "from": r["from"], "estimate": True} if r and per else {}
 
     def speed(self, name: str, grp: str) -> float:
         """Decode speed of the copy called name on group grp: measured there, else estimated, else 0 (nothing known). What placement sorts by among things that fit."""

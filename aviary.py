@@ -4,7 +4,7 @@ Use: rid = await AVIARY.start("pipeline id" or a plan, inputs, owner=..., profil
 import json
 from pathlib import Path
 from .providers import ProviderError
-from . import plan as P, roles, steps, providers, access, agent_loop, agents, code_index, seen   # providers, seen: also for callers that show what a provider offers, and what machines last said; agents: AI profiles, applied by the agent loop once imported
+from . import plan as P, roles, steps, providers, access, agent_loop, agents, code_index, seen, catalog   # providers, seen: also for callers that show what a provider offers, and what machines last said; catalog: models outside, read through a machine; agents: AI profiles, applied by the agent loop once imported
 from .library import Library
 from .director import Director
 from .measure import Measure
@@ -24,6 +24,7 @@ class Aviary:
         self.access = access   # pools: named sets of what providers hold, and who may use what (access.py); roles.place asks it for every run
         self.schedule = Schedule(self, Path(data))   # saved set-ups started by the clock (schedule.py)
         self.seen = seen.Seen(Path(data) / "seen.json")   # what each machine last said, for showing without waiting on it (seen.py)
+        self.catalog, catalog.DIR = catalog, self.data / "catalog"   # what exists outside, as dated snapshots of what was read (catalog.py)
         self.resources = Resources(Path(data) / "resources.db", self.lib)   # what is available as it really is: parts, links, models and copies, stated beside measured (resources.py)
         roles.SPEED = self.resources.speed   # placement prefers, among what fits, what was measured faster
         self.measure = Measure(Path(data) / "measure.db", self.director)   # the runs and what their steps measured, as rows: filled from the run folders, asked by whoever shows or plans (measure.py)
