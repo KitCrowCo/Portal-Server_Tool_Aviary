@@ -9,6 +9,11 @@
   "list": "models",
   "name": "name",
   "size": "size",
+  "facts": {
+   "quant": "details.quantization_level",
+   "params": "details.parameter_size",
+   "family": "details.family"
+  },
   "capabilities": {
    "default": [
     "chat",

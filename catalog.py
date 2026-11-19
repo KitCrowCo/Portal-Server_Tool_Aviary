@@ -98,3 +98,108 @@ def scale_of(names: list, scale: dict) -> tuple:
     """(score, the scale's own name for it) for the first of names (a base model, the repository id) that the scale holds under the same name, letters and digits compared; (None, "") when none does. No fuzzy matching: a near name is a different model."""
     by = {_norm(k): k for k in scale}
     return next(((scale[by[_norm(n)]], by[_norm(n)]) for n in names if n and _norm(n) in by), (None, ""))
+
+# --- Finder: the old AI Calc's search, filters and ranking, its tables as data (catalog_config.json beside this file; an instance replaces any key in <DIR>/config.json) ---
+
+_SHIPPED = Path(__file__).parent / "catalog_config.json"
+_BENCH_ALIASES = {"mmlu": "mmlu", "massive multitask": "mmlu", "mmlu_pro": "mmlu_pro", "arc": "arc", "arc_challenge": "arc", "ai2_arc": "arc", "hellaswag": "hellaswag", "truthfulqa": "truthfulqa", "truthful_qa": "truthfulqa", "winogrande": "winogrande", "gsm8k": "gsm8k", "ifeval": "ifeval", "humaneval": "humaneval", "pass@1": "humaneval", "bbh": "bbh", "big bench hard": "bbh", "gpqa": "gpqa", "gpqa_diamond": "gpqa", "hle": "hle"}
+_AVG_W = {"mmlu": 3, "mmlu_pro": 3.5, "arc": 2, "hellaswag": 1.5, "truthfulqa": 1.5, "winogrande": 1, "gsm8k": 1.5, "ifeval": 2, "bbh": 2, "gpqa": 2.5, "hle": 4}
+_INTEL_W = {"hle": 4.0, "gpqa": 3.0, "mmlu_pro": 2.5, "ifeval": 2.5, "bbh": 2.0, "gsm8k": 1.5, "mmlu": 1.0, "arc": 1.0, "hellaswag": 0.5}
+CURVES = {"cap": "credit rises to 2x the target, then flat", "open": "keeps rising past the target (0.5 at the target)", "peak": "best at the target: prefers the biggest model that just meets it"}
+
+def config() -> dict:
+    """The finder's tables: the shipped file, each key replaced whole by the instance's <DIR>/config.json when that has it."""
+    own = DIR / "config.json"
+    return {**json.loads(_SHIPPED.read_text()), **(json.loads(own.read_text()) if own.exists() else {})}
+
+def finder_urls(preset: dict, words: str = "", extra: str = "", base: str = HF) -> list:
+    """The Hub lists to read for one search: up to 3 queries (the words, the extra query, then the preset's own) by likes and by downloads, the most liked and downloaded GGUF text models, and the preset's first 3 tags - as the old finder did, with each model's file names (full=true) so quants are known before any model page is read."""
+    gg, out = "filter=text-generation&filter=gguf&full=true&direction=-1", []
+    for q in (([words] if words else []) + ([extra] if extra else []) + list(preset.get("queries", [])))[:3]: out += [f"{base}/api/models?search={quote(q)}&{gg}&sort={s}&limit=100" for s in ("likes", "downloads")]
+    out += [f"{base}/api/models?{gg}&sort={s}&limit=200" for s in ("likes", "downloads")]
+    return out + [f"{base}/api/models?{gg}&filter={quote(t)}&sort=likes&limit=60" for t in preset.get("any_tags", [])[:3]]
+
+def params_from_name(name: str):
+    nl = name.lower().replace("_", "-")
+    for pat in (r"(\d+\.?\d*)-?b(?:illion)?(?:\b|[_\-])", r"(?:^|[_\-])(\d+\.?\d*)b(?:[_\-]|$)", r"\b(\d+\.?\d*)b\b"):
+        if (m := re.search(pat, nl)) and 0.1 <= float(m.group(1)) <= 500: return float(m.group(1))
+    return None
+
+def params_b(m: dict):
+    """Billions of parameters: from the file header (gguf.total) or safetensors total when the Hub gives them, else from the name ("4B")."""
+    t = (m.get("gguf") or {}).get("total") or (m.get("safetensors") or {}).get("total")
+    return round(t / 1e9, 2) if t and t > 1e6 else params_from_name(m.get("id", ""))
+
+def traits(m: dict, cfg: dict) -> dict:
+    """kv_frac (share of layers with a context cache) and mtp (has MTP / nextn heads), from architecture, id and tags."""
+    blob = f"""{m.get("id", "")} {" ".join(m.get("tags") or [])} {(m.get("gguf") or {}).get("architecture", "") or m.get("arch", "")}""".lower()
+    return {"kv_frac": next((f for k, f in cfg["KV_LAYER_FRACTION"].items() if not k.startswith("_") and k in blob), 1.0), "mtp": any(p in blob for p in cfg["MTP_PATTERNS"])}
+
+def kv_gb(pb: float, ctx: int, kv_frac: float, cfg: dict, kv_type: str = "q8_0") -> float:
+    """Context cache for ctx tokens, from the size class's layer layout (ARCH_TABLE): 2 x layers x KV heads x head size x bytes per element, times the share of layers that keep one."""
+    lo_hi = next((r for r in cfg["ARCH_TABLE"] if r[0] <= pb < r[1]), cfg["ARCH_TABLE"][-1])
+    return 2 * lo_hi[2] * lo_hi[5] * (lo_hi[3] // lo_hi[4]) * cfg["KV_TYPES"][kv_type] * kv_frac * ctx / 1e9
+
+def prefilter(raw: list, f: dict, cfg: dict) -> tuple:
+    """(kept models, counts of why the others went): exclude, must contain all, any of (over id and tags), parameter range, quants at or above the lowest quality allowed. Each kept model gains params_b and quants (cheapest first)."""
+    words = lambda k: [w.strip().lower() for w in str(f.get(k) or "").split(",") if w.strip()]
+    ex, must, any_ = words("exclude"), words("must"), words("any")
+    floor = cfg["QUANTS"].get(f.get("min_quant") or "Q2_K", {"quality": 0})["quality"]
+    seen, kept, counts = set(), [], {"exclude": 0, "words": 0, "params": 0, "quant": 0}
+    for m in raw:
+        if m.get("id") in seen: continue
+        seen.add(m.get("id"))
+        blob = f"""{m.get("id", "")} {" ".join(m.get("tags") or [])}""".lower()
+        if ex and any(w in blob for w in ex): counts["exclude"] += 1; continue
+        if (must and not all(w in blob for w in must)) or (any_ and not any(w in blob for w in any_)): counts["words"] += 1; continue
+        pb = params_b(m)
+        if pb is None or not (float(f.get("min_params") or 0) <= pb <= float(f.get("max_params") or 1e9)): counts["params"] += 1; continue
+        qs = sorted({q for s in m.get("siblings") or [] if s.get("rfilename", "").endswith(".gguf") and "mmproj" not in s["rfilename"].lower() for q in [quant_of(s["rfilename"]).replace("UD-", "")] if q in cfg["QUANTS"] and cfg["QUANTS"][q]["quality"] >= floor}, key=lambda q: cfg["QUANTS"][q]["bpp"])
+        if not qs: counts["quant"] += 1; continue
+        kept.append({**m, "params_b": pb, "quants": qs})
+    return kept, counts
+
+def _norm_bench(raw: str):
+    r = raw.lower().strip().replace("-", "_").replace(" ", "_")
+    return _BENCH_ALIASES.get(r) or next((v for k, v in _BENCH_ALIASES.items() if k.replace(" ", "_") in r), None)
+
+def card_scores(detail: dict) -> dict:
+    """Benchmark scores a model's card states (its model-index), 0-100, by benchmark."""
+    out = {}
+    for e in (detail.get("cardData") or {}).get("model-index") or []:
+        for r in e.get("results") or []:
+            for mt in r.get("metrics") or []:
+                try: v = float(str(mt.get("value")).replace("%", "").strip())
+                except ValueError: continue
+                v = v * 100 if 0 < v <= 1 else v
+                if (b := _norm_bench(str(mt.get("name") or mt.get("type") or ""))) and 0 < v <= 100: out[b] = max(out.get(b, 0), v)
+    return out
+
+def known_scores(mid: str, base: str, cfg: dict) -> dict:
+    """Curated scores (KNOWN_BENCHMARKS) for the repository or its base model, by id or short name."""
+    kb = cfg["KNOWN_BENCHMARKS"]
+    short = {k.split("/")[-1].lower(): k for k in kb}
+    return dict(next((kb[k] for k in (mid, base) if k in kb), None) or next((kb[short[n]] for n in (mid.split("/")[-1].lower(), (base or "").split("/")[-1].lower()) if n in short), {}))
+
+def _wavg(scores: dict, w: dict) -> float: return round(sum(float(scores[b]) * x for b, x in w.items() if scores.get(b)) / max(sum(x for b, x in w.items() if scores.get(b)), 0.001), 2) if any(scores.get(b) for b in w) else 0.0
+
+def speed_score(tps: float, target: float, curve: str = "cap") -> float:
+    if not tps or tps <= 0: return 0.0
+    return tps / (tps + target) if curve == "open" else min(tps / target, target / tps) if curve == "peak" else min(tps / max(target * 2.0, 1.0), 1.0)
+
+def rank(models: list, f: dict, machine: dict, cfg: dict, general: dict = None) -> list:
+    """One row per model and quant that fits the machine with the context asked for, scored 0-1 on each of SCORE_DIMS and weighted (the old finder's method). A file's size is the real one once the model's page was read (model["files"]), else parameters x bytes per parameter. machine: {"ram_gb", "rate"} (rate: effective bytes/s while decoding, 0 when unknown: then speed is not scored and min_tps not applied)."""
+    ctx, target, wts, rows = int(f.get("ctx") or 8192), float(f.get("target_tps") or 5), f.get("weights") or cfg["DEFAULT_WEIGHTS"], []
+    for m in models:
+        t, sizes = traits(m, cfg), {(fl["quant"] or "").replace("UD-", ""): fl["bytes"] for fl in m.get("files") or [] if not fl.get("projector")}
+        scores = {**known_scores(m["id"], m.get("base", ""), cfg), **(m.get("card") or {})}
+        g = scale_of([m.get("base"), m["id"]], general or {})[0]
+        for q in m["quants"]:
+            size = sizes.get(q) or m["params_b"] * 1e9 * cfg["QUANTS"][q]["bpp"]
+            x = fit(int(size), machine.get("ram_gb") or 0, machine.get("rate") or 0, kv_gb=kv_gb(m["params_b"], ctx, t["kv_frac"], cfg))
+            if not x["fits"] or (machine.get("rate") and x["tps"] is not None and x["tps"] < float(f.get("min_tps") or 0)): continue
+            sub = {"lb_avg": min(_wavg(scores, _AVG_W) / 100, 1.0), "quant_qual": cfg["QUANTS"][q]["quality"], "speed": speed_score(x["tps"] or 0, target, f.get("curve") or "cap"), "mem_head": max(0.0, (machine["ram_gb"] - x["need_gb"]) / machine["ram_gb"]), "ctx_fit": 1.0,
+                   "popularity": min(max(m.get("likes", 0) / 50.0, (m.get("downloads") or 0) / 5000.0) / 16.0, 1.0), "intel": _wavg(scores, _INTEL_W) / 100, "general": 1 / (1 + math.exp(-g)) if g is not None else 0.0}
+            total = sum(sub[d] * float(wts.get(d, cfg["DEFAULT_WEIGHTS"].get(d, 1))) for d in cfg["SCORE_DIMS"]) / max(sum(float(wts.get(d, cfg["DEFAULT_WEIGHTS"].get(d, 1))) for d in cfg["SCORE_DIMS"]), 0.001)
+            rows.append({"id": m["id"], "quant": q, "gb": round(size / 1e9, 1), "exact": q in sizes, "tps": x["tps"], "need_gb": x["need_gb"], "sub": {k: round(v, 3) for k, v in sub.items()}, "total": round(total, 4), "general": g, "benches": scores, "params_b": m["params_b"], "mtp": t["mtp"]})
+    return sorted(rows, key=lambda r: -r["total"])

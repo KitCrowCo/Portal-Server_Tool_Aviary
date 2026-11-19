@@ -7,7 +7,7 @@ One SQLite file (resources.db beside the library):
   figures(subject, key, stated, measured, n, unit, source, t)   one figure of a part, a model, or a model on a group ("<model>@<group>": decode_tps, prefill_tps, ttft_s, first_s, ram_gb_loaded, gpu_gb_loaded): stated is the label or a value computed from labels (a first guess); measured is the running mean of tests, n how many; confidence = n / (n + 2)
 Sync rebuilds groups, parts, models and copies from what the providers report; figures are kept and only added to. Nothing here decides placement: the planner and Asio read it.
 estimate(): a figure not measured on one group, guessed from what was measured elsewhere (decode speed from the group's measured memory rate per byte of the model), marked as an estimate."""
-import json, time, sqlite3, asyncio, ipaddress, urllib.parse
+import re, json, time, sqlite3, asyncio, ipaddress, urllib.parse
 from pathlib import Path
 from . import providers
 
@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS copies(model TEXT, grp TEXT, name TEXT, location TEXT
 CREATE TABLE IF NOT EXISTS figures(subject TEXT, key TEXT, stated REAL, measured REAL, n INTEGER DEFAULT 0, unit TEXT, source TEXT, t REAL, PRIMARY KEY(subject, key));
 """
 PORTAL = "portal"   # the group every carried file passes through
+NAMING = {"_doc": "How Settings, Models names a model: its base name (rows of the same base are together) and each file's variant (quantization). An instance replaces any key in naming.json beside resources.db (edited from that page, Advanced).", "prefixes": ["hf.co/", "huggingface.co/", "registry.ollama.ai/library/"], "owner": True, "drop": [":latest", ".gguf", "-gguf", "_gguf"], "lower": True, "names": {}}   # owner: the part before the last "/" (a repository's owner) is not part of the name; names: {"a name exactly": {"base": ..., "variant": ...}}
+_QUANT = re.compile(r"(?i)(?:^|[-_.:])((?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|F32|MXFP4(?:_MOE)?|NVFP4))(?=[-_.:]|$)")   # a quant written in a name (Q4_K_M, IQ3_XS, Q8_0, F16, ...), the same tokens as catalog.py
 
 def conf(n: int) -> float: return round(n / (n + 2), 2)
 
@@ -138,7 +140,7 @@ class Resources:
             self._put(db, "groups", {"id": g, "kind": "server", "name": p.get("name") or g, "provider": g})
             for m in ms:
                 mid = f"""{m["name"].replace("-", "_")}-{int(m.get("size") or 0)}"""
-                if not db.execute("SELECT 1 FROM models WHERE id=?", (mid,)).fetchone(): self._put(db, "models", {"id": mid, "name": m["name"], "facts": {"capabilities": m.get("capabilities", [])}})
+                self._put(db, "models", {"id": mid, "name": m["name"], "facts": {**(m.get("facts") or {}), "capabilities": m.get("capabilities", [])}})   # what the server says of it (quant, parameters: its translator's "facts") is all there is, so it is read again each time
                 self._put(db, "copies", {"model": mid, "grp": g, "name": m["name"], "location": f"""kept by the {p["speaks"]} server itself""", "size": int(m.get("size") or 0), "t": time.time()})
         return {"group": g, "models": len(ms), "parts": 0}
 
@@ -146,6 +148,27 @@ class Resources:
         """Every provider read again: Magpie nodes as machines with their parts, servers that are not Magpie (speaks: ollama) as groups with the models they list."""
         with self._db() as db: self._put(db, "groups", {"id": PORTAL, "kind": "portal", "name": "this portal", "provider": ""})
         return await asyncio.gather(*((self._sync_server if p.get("speaks") else self._sync_one)(p) for p in self.lib.list("provider")))
+
+    # --- Names: one base name per model and the variant of each file (Settings, Models groups its rows by them) ---
+
+    def naming(self) -> dict:
+        """The naming rules: NAMING, each key replaced by the instance's naming.json beside the store when it has it."""
+        own = self.path.parent / "naming.json"
+        return {**NAMING, **(json.loads(own.read_text()) if own.exists() else {})}
+
+    def set_naming(self, rules: dict): (self.path.parent / "naming.json").write_text(json.dumps({k: v for k, v in rules.items() if k in NAMING and k != "_doc"}, indent=1))
+
+    def name_of(self, name: str, facts: dict, rules: dict = None) -> tuple:
+        """(base, variant) of a model under one of its names. variant: what the file header says (file_type), else what its server says (quant), else the quant written in the name (a tag after ":" that is not a quant, a size or a version, stays in the base); base: the name without prefixes, owner, the dropped words and the variant, separators made one. "names" in the rules sets either for one name exactly."""
+        r = rules or self.naming()
+        n = next((name[len(x):] for x in r["prefixes"] if name.lower().startswith(x.lower())), name)
+        n = n.rsplit("/", 1)[-1] if r["owner"] else n
+        for d in r["drop"]: n = re.sub(re.escape(d), "", n, flags=re.I)
+        q = _QUANT.search(n)
+        variant = str(facts.get("file_type") or facts.get("quant") or (q.group(1) if q else "")).upper().replace("UD-", "")
+        base = re.sub(r"[-_.:]+$", "", (n[:q.start()] + n[q.end():]) if q else n)
+        base = re.sub(r"[_:\s]+", "-", base.lower() if r["lower"] else base)
+        return tuple({"base": base, "variant": variant, **r["names"].get(name, {})}[k] for k in ("base", "variant"))
 
     # --- Models as movable resources (D-06): copy, move, remove a copy ---
 

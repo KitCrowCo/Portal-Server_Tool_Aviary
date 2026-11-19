@@ -73,11 +73,11 @@ async def server_do(p: dict, verb: str, model: str, timeout: float = 60.0) -> di
     return await _foreign(p, spec.get("method", "POST"), spec["path"], {k: v.replace("{model}", model) if isinstance(v, str) else v for k, v in (spec.get("body") or {}).items()}, timeout)
 
 async def _tr_assets(p: dict, tr: dict, capability: str) -> list:
-    """Its assets in the contract's shape. Which capabilities an asset has is the translator's rule: "capabilities": {"default": [...], "match": {capability: regex over the name - such names have that capability only}, "add": {capability: regex - such names have it as well as the others}}."""
+    """Its assets in the contract's shape. Which capabilities an asset has is the translator's rule: "capabilities": {"default": [...], "match": {capability: regex over the name - such names have that capability only}, "add": {capability: regex - such names have it as well as the others}}; "facts": {fact: dotted path in the server's entry} for what it says of each (quantization, parameters, family)."""
     import re
     a, rule = tr["assets"], tr["assets"]["capabilities"]
     def caps(name): return next(([c] for c, rx in rule.get("match", {}).items() if re.search(rx, name, re.I)), [*rule["default"], *(c for c, rx in rule.get("add", {}).items() if re.search(rx, name, re.I))])
-    rows = [{"name": _dig(x, a["name"]), "capabilities": caps(_dig(x, a["name"])), "size": _dig(x, a["size"]) if a.get("size") else 0, "kind": "model", "notes": "through " + p["speaks"]} for x in _dig(await _foreign(p, "GET", a["path"]), a["list"]) or []]
+    rows = [{"name": _dig(x, a["name"]), "capabilities": caps(_dig(x, a["name"])), "size": _dig(x, a["size"]) if a.get("size") else 0, "kind": "model", "notes": "through " + p["speaks"], "facts": {k: v for k, path in a.get("facts", {}).items() if (v := _dig(x, path))}} for x in _dig(await _foreign(p, "GET", a["path"]), a["list"]) or []]
     return [r for r in rows if not capability or capability in r["capabilities"]]
 
 async def fetch(p: dict, location: str, path: str) -> bytes:
@@ -98,9 +98,11 @@ async def put(p: dict, location: str, path: str, data: bytes, overwrite: bool = 
 
 def _head(p: dict) -> dict: return {"Authorization": f"""Bearer {p["key"]}"""} if p.get("key") else {}
 
+def _named(name: str, pat: str) -> bool: return fnmatch.fnmatchcase(name.lower(), pat.lower()) if any(c in pat for c in "*?[") else pat.lower() in name.lower()
+
 def _defaults(p: dict, body: dict) -> dict:
-    """The request with the provider's request defaults for its model under it (provider field "model_body": {model name or pattern (* ?): request fields}, the first matching pattern in order). What the request sets itself wins; "options" are merged key by key, so {"options": {"num_gpu": 0}} keeps a model off one machine's GPU wherever it is used."""
-    d = next((v for pat, v in (p.get("model_body") or {}).items() if fnmatch.fnmatchcase(str(body.get("model") or ""), pat)), None)
+    """The request with the provider's request defaults for its model under it (provider field "model_body": {pattern: request fields}, the first matching pattern in order). A pattern matches regardless of case; without * or ? it matches anywhere in the name ("qwen3.5" matches "hf.co/unsloth/Qwen3.5-4B-GGUF:Q8_0"), with them the whole name. What the request sets itself wins; "options" are merged key by key, so {"options": {"num_gpu": 0}} keeps a model off one machine's GPU wherever it is used."""
+    d = next((v for pat, v in (p.get("model_body") or {}).items() if _named(str(body.get("model") or ""), pat)), None)
     return {**d, **body, **({"options": {**d["options"], **body["options"]}} if isinstance(d.get("options"), dict) and isinstance(body.get("options"), dict) else {})} if d else body
 
 async def ask(p: dict, verb: str, query: str = "", body: dict = None, timeout: float = 60.0):
