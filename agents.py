@@ -15,7 +15,7 @@ A profile: {"name", "about", "owner": the portal user who grants it (its work ru
     "delegate": {"most": sub-tasks per run, "rounds": per sub-task}: it may hand a task to a sub-agent; absent: it may not}}
 A run names the profile (agent step config "profile"); what the run asks for beyond the grant is refused, what it asks for within it narrows it. A sub-agent works as the same AI (the same masks) with a subset of its grants and never more.
 The agent loop reads profiles through PREPARE and serves the toolset "agent" (what it has, delegate)."""
-import json
+import json, asyncio
 from . import agent_loop as AL
 
 GRANTS = ("space", "projects", "files", "tools", "skills", "delegate")
@@ -62,7 +62,7 @@ def prepare(cfg: dict, ctx) -> dict:
 
 class AgentTools:
     """What the AI has, said at the start and on asking (my_grants); delegate when it may hand work on. Served when the step names a profile."""
-    def __init__(self, cfg, ctx): self.cfg, self.ctx, self.pr, self.given = cfg, ctx, {**cfg["_profile"], "grants": grants(cfg["_profile"])}, 0
+    def __init__(self, cfg, ctx): self.cfg, self.ctx, self.pr, self.given, self.binding = cfg, ctx, {**cfg["_profile"], "grants": grants(cfg["_profile"])}, 0, asyncio.Lock()   # binding: sub-agents asked together place the helper role once
     def _have(self) -> dict: return {"you": self.cfg["as"], "name": self.pr.get("name") or self.pr["id"], "working for": self.ctx.run.meta.get("owner") or "nobody", **{k: self.cfg.get(k) for k in GRANTS if self.cfg.get(k)}}
     async def open(self) -> str:
         first = "\n\n".join(self._read_first())
@@ -88,7 +88,8 @@ How changes work here: your own space is yours (write freely: notes, plans, what
         if sub["files"]: sub["check"] = {"tool": "check_files"}
         me, sid = self.ctx.run, self.ctx.step["id"]
         role = "helper" if a.get("helper") and "helper" in (me.plan.get("roles") or {}) else "main"
-        if role not in (me.meta.get("bound") or {}): await self.ctx.director.aviary.bind(me, {role})
+        async with self.binding:
+            if role not in (me.meta.get("bound") or {}): await self.ctx.director.aviary.bind(me, {role})
         if not me.meta["bound"].get(role): role = "main"   # no helper model is set or free: the main model does it
         plan = {"name": "Delegated task", "roles": {"main": {"needs": ["chat"], "about": "the sub-agent's model"}}, "params": {}, "steps": [{"id": "work", "type": "agent", "needs": [], "gives": ["summary", "status", "proposed"], "config": sub}]}
         rid = f"{me.id}~{sid}~d{n}"

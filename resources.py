@@ -8,6 +8,7 @@ One SQLite file (resources.db beside the library):
 Sync rebuilds groups, parts, models and copies from what the providers report; figures are kept and only added to. Nothing here decides placement: the planner and Asio read it.
 estimate(): a figure not measured on one group, guessed from what was measured elsewhere (decode speed from the group's measured memory rate per byte of the model), marked as an estimate."""
 import re, json, time, sqlite3, asyncio, ipaddress, urllib.parse
+from urllib.parse import quote
 from pathlib import Path
 from . import providers
 
@@ -36,7 +37,7 @@ class Resources:
     def state(self, subject: str, key: str, value, unit: str = "", source: str = "label"):
         """What a part or model says it is (or what follows from that by calculation). Measurements are never touched."""
         if value is None: return
-        with self._db() as db: db.execute("INSERT INTO figures(subject, key, stated, unit, source, t) VALUES (?,?,?,?,?,?) ON CONFLICT(subject, key) DO UPDATE SET stated=excluded.stated, unit=excluded.unit, t=excluded.t", (subject, key, float(value), unit, source, time.time()))
+        with self._db() as db: db.execute("INSERT INTO figures(subject, key, stated, unit, source, t) VALUES (?,?,?,?,?,?) ON CONFLICT(subject, key) DO UPDATE SET stated=excluded.stated, unit=excluded.unit, source=excluded.source, t=excluded.t", (subject, key, float(value), unit, source, time.time()))
 
     def measure(self, subject: str, key: str, value: float, unit: str = "", source: str = "test"):
         """One measurement folded into the running mean."""
@@ -174,26 +175,26 @@ class Resources:
 
     def copies(self, mid: str) -> list: return [c for m in self.models() if m["id"] == mid for c in m["copies"]]
 
-    async def files_of(self, p: dict, name: str) -> list:
-        """Where a model's file(s) are on a machine ([{location, path, size}]), as its program says. Empty when it cannot say (a model an outside server keeps)."""
-        try: return (await providers.machine(p, "GET", f"/api/model/facts?model={name}", timeout=20.0)).get("files") or []
+    async def where(self, p: dict, name: str) -> dict:
+        """Where a model's files are on a machine, as the program that reads it says (Magpie /api/model/where): {"files": [{"location", "path", "size", "to"}], "remove", "rename", "program"}. {} when nothing there says (a model an outside server keeps); a Magpie older than the route is named as such."""
+        try: return await providers.machine(p, "GET", f"/api/model/where?model={quote(name)}", timeout=20.0)
         except providers.ProviderError as e:
-            if " 404" in str(e) or "answered 404" in str(e): return []   # no program there says where this model's files are (a model an outside server keeps)
+            if "no program here lists" in str(e): return {}
+            if "Not Found" in str(e): raise providers.ProviderError(f"""{p.get("name") or p["id"]} runs a Magpie older than /api/model/where: update it (Settings, Machines, Update) to move, remove or rename its models""")
             raise
 
     async def copy(self, mid: str, src: dict, name: str, dst: dict, note=lambda s: None) -> dict:
-        """A copy of the model on dst, sent by src straight to dst (dst makes a ticket for the one folder, so neither holds the other's key). Kept under gguf_local/<name>/ in dst's models place; checked by size and header once there."""
-        files, folder = await self.files_of(src, name), f"""gguf_local/{name.replace(":", "_").replace("/", "_")}"""
-        if not files: raise providers.ProviderError(f"""{src.get("name") or src["id"]} cannot say where {name}'s files are, so it cannot be copied from there (a model an outside server keeps is copied by that server)""")
-        t = await providers.machine(dst, "POST", "/files/ticket", {"location": "models", "under": folder, "seconds": 6 * 3600}, timeout=10.0)
-        for f in files:
-            to = f"""{folder}/{f["path"].rsplit("/", 1)[-1]}""" + ("" if f["path"].endswith(".gguf") else ".gguf")   # an Ollama store blob has no extension; as a file of its own it is a GGUF
-            note(f"""sending {f["path"].rsplit("/", 1)[-1]} ({f["size"] / 1e9:.1f} GB)""")
-            await providers.machine(src, "POST", "/files/send", {"from": {"location": f["location"], "path": f["path"]}, "to": {"url": dst["url"], "ticket": t["ticket"], "location": "models", "path": to}}, timeout=24 * 3600.0)
+        """A copy of the model on dst, sent by src straight to dst (dst makes a ticket for each folder, so neither holds the other's key). Each file lands where the program reading it on dst looks: the same place and path as on src (places are named alike on every machine: text_models/gguf_local/...), unless src's program keeps it otherwise (an Ollama store's blob becomes text_models/gguf_local/<name>.gguf). Checked by size and header once there."""
+        if not (w := await self.where(src, name)): raise providers.ProviderError(f"""{src.get("name") or src["id"]} cannot say where {name}'s files are, so it cannot be copied from there (a model an outside server keeps is copied by that server)""")
+        for f in w["files"]:
+            to = f["to"]
+            t = await providers.machine(dst, "POST", "/files/ticket", {"location": to["location"], "under": to["path"].rsplit("/", 1)[0] if "/" in to["path"] else to["path"], "seconds": 6 * 3600}, timeout=10.0)
+            note(f"""sending {f["path"].rsplit("/", 1)[-1]} ({f["size"] / 1e9:.1f} GB) to {to["location"]}/{to["path"]}""")
+            await providers.machine(src, "POST", "/files/send", {"from": {"location": f["location"], "path": f["path"]}, "to": {"url": dst["url"], "ticket": t["ticket"], "location": to["location"], "path": to["path"]}}, timeout=24 * 3600.0)
         await self._sync_one(dst)
         here = [c for c in self.copies(mid) if c["grp"] == dst["id"]]
         note(f"""arrived: {"the same model (size and header agree)" if here else "a file arrived but it does not read as the same model - check it before removing anything"}""")
-        return {"copied": bool(here), "to": dst["id"], "folder": folder}
+        return {"copied": bool(here), "to": dst["id"], "files": [f["to"] for f in w["files"]]}
 
     async def pull(self, p: dict, name: str) -> dict:
         """A model brought onto a server that fetches its own (its translator's "manage.pull": an Ollama pulls from the registry it is set to use - an outside server unless it was pointed elsewhere). Answers when the server is done, which for a large model is long."""
@@ -208,12 +209,30 @@ class Resources:
             await providers.server_do(p, "remove", name)
             await self._sync_server(p)
             return {"removed": True, "freed_gb": 0.0}
-        files = await self.files_of(p, name)
-        if not files: return {"removed": False, "why": f"""{p.get("name") or p["id"]} cannot say where its files are: a model an outside server keeps is removed by that server"""}
-        if any(f["path"].startswith("blobs/") for f in files): return {"removed": False, "why": "it is in an Ollama store (blobs shared between models): remove it with Ollama"}
-        freed = sum((await providers.machine(p, "POST", "/files/delete", {"location": f["location"], "path": f["path"], "confirm": True}, timeout=60.0)).get("freed_bytes", 0) for f in files)
+        if not await self.where(p, name): return {"removed": False, "why": f"""{p.get("name") or p["id"]} cannot say where its files are: a model an outside server keeps is removed by that server"""}
+        got = await providers.machine(p, "POST", "/api/model/remove", {"model": name, "confirm": True}, timeout=120.0)   # the machine removes it as its program keeps it (an Ollama store: the manifest, and blobs no other model uses)
         await self._sync_one(p)
-        return {"removed": True, "freed_gb": round(freed / 1e9, 2)}
+        return {"removed": bool(got.get("removed")), "freed_gb": round(got.get("freed_bytes", 0) / 1e9, 2)}
+
+    async def rename(self, p: dict, name: str, to: str) -> dict:
+        """The model on one machine named "to" from now on (its file, folder or Ollama tag renamed there, Magpie /api/model/rename). A server that keeps its own (an outside Ollama) is refused: it is renamed by that server."""
+        if p.get("speaks"): raise providers.ProviderError(f"""{p.get("name") or p["id"]} keeps its own models: rename it there (Ollama: copy to the new name, then remove the old)""")
+        got = await providers.machine(p, "POST", "/api/model/rename", {"model": name, "to": to}, timeout=30.0)
+        await self._sync_one(p)
+        return got
+
+    async def unstore(self, p: dict, name: str) -> dict:
+        """A model kept in a store on one machine (an Ollama store) made plain files there, where its program reads them directly (Magpie /api/model/unstore): Ollama is not needed for it from then on."""
+        got = await providers.machine(p, "POST", "/api/model/unstore", {"model": name, "confirm": True}, timeout=1800.0)   # a move on one disk is instant; a blob another model shares is copied, which takes as long as the disk does
+        await self._sync_one(p)
+        return got
+
+    async def info(self, p: dict, name: str) -> dict:
+        """What a machine knows of one model: where its files are and, for a model whose header its program reads, what the header says (architecture, layers, context, parameters)."""
+        out = {"where": await self.where(p, name) if not p.get("speaks") else {}}
+        try: out["facts"] = await providers.machine(p, "GET", f"/api/model/facts?model={quote(name)}", timeout=20.0)
+        except providers.ProviderError as e: out["facts_error"] = str(e)
+        return out
 
     # --- Tests (the characterizer: Asio's measured side) ---
 
@@ -272,10 +291,21 @@ class Resources:
         """The machine's own speed test (processor, memory, the models place's disk), as measurements of its parts."""
         sp, g = await providers.machine(p, "POST", "/node/speed", timeout=300.0), p["id"]
         if not await self._running(p) and (w := await self._power(p)) is not None: self.measure(f"{g}/cpu", "power_w_idle", w, "W (its own sensors, nothing loaded)")   # at rest only when no program is up
+        busy = (sp.get("during") or {}).get("jobs")   # work running there while it measured shares the processor and the memory bus: such a test reads low
         for k, v in sp.items():
-            if k in ("sig", "t") or not v: continue
-            self.measure(f"""{g}/{"ram" if k.startswith("mem") else "storage/models" if k.startswith("disk") else "cpu"}""", k, v, "GB/s" if "gb_s" in k else "MB/s", "the machine's speed test")
+            if k in ("sig", "t", "during") or not v: continue
+            subj, unit = f"""{g}/{"ram" if k.startswith("mem") else "storage/models" if k.startswith("disk") else "cpu"}""", "GB/s" if "gb_s" in k else "MB/s"
+            if busy: self.state(subj, k + "_busy", v, unit, f"""the machine's speed test while {busy} request(s) ran there (load {sp["during"].get("load1")} on {sp["during"].get("threads")} threads): not folded into the measured figure""")
+            else: self.measure(subj, k, v, unit, "the machine's speed test")
         return sp
+
+    def forget(self, grp: str = "") -> int:
+        """Test results cleared - measured figures and speed tests taken while busy; what parts state of themselves stays: of one machine (its parts, its models there, its paths) or of every one. For figures taken before a change that made them wrong; the next test starts the mean again. Answers how many were cleared."""
+        where, args = (" AND (subject LIKE ? OR subject LIKE ? OR subject LIKE ? OR subject LIKE ?)", (f"{grp}/%", f"%@{grp}", f"%~{grp}", f"{grp}~%")) if grp else ("", ())
+        with self._db() as db:
+            n = db.execute("DELETE FROM figures WHERE key LIKE '%\\_busy' ESCAPE '\\'" + where, args).rowcount + db.execute("UPDATE figures SET measured=NULL, n=0 WHERE measured IS NOT NULL" + where, args).rowcount
+            db.execute("DELETE FROM figures WHERE measured IS NULL AND stated IS NULL")
+        return n
 
     async def test_link(self, p: dict, mb: int = 32) -> dict:
         """The path between this portal and one machine, both ways, by writing and reading back a file of mb megabytes in its vault (one file, written over by the next test)."""

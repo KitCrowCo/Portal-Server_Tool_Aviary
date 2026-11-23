@@ -1,6 +1,6 @@
 """providers.py - a provider is a place that offers capabilities and speaks the node contract: describe, offer, plan, run, state. A provider record is data: {"id", "name", "url", "key", "speaks": a translator, for one that does not speak the contract}.
 The contract's source is the provider itself (its /interface): Aviary keeps no copy of any capability's shape. Anything that does not speak the contract is brought to it by a translator in front of it; no other way of talking to a machine exists in the engine."""
-import json, time, fnmatch, asyncio, contextvars, httpx
+import re, json, time, fnmatch, asyncio, contextvars, httpx, urllib.parse
 
 VERBS = {"describe": "/node", "interface": "/interface", "offer": "/node/capabilities", "assets": "/models", "state": "/services", "memory": "/budget", "modules": "/modules", "knobs": "/knobs"}   # the contract's read-only verbs
 CONNECT_S = 3.0   # a machine on the network takes milliseconds to accept a connection; one that has not within this is off, asleep or away (a sleeping machine never refuses, it just does not answer)
@@ -42,7 +42,8 @@ translator = None   # fn(id) -> the translator object; set by Aviary when it sta
 def _tr(p: dict) -> dict: return translator(p["speaks"]) if p.get("speaks") else None
 
 def _dig(d, path: str):
-    for k in path.split("."): d = d.get(k) if isinstance(d, dict) else None
+    """A dotted path into a foreign answer; "" is the item itself (a list of names)."""
+    for k in path.split(".") if path else []: d = d.get(k) if isinstance(d, dict) else None
     return d
 
 def _take(d, spec):
@@ -111,6 +112,7 @@ async def ask(p: dict, verb: str, query: str = "", body: dict = None, timeout: f
         if verb == "plan": return {"fits": "yes", "will": f"""It speaks {p["speaks"]}, not the node contract: whether it fits there is not known here; the work is sent as it is."""}
         if verb == "describe": return {"node": p.get("name") or p["id"], "speaks": p["speaks"], **({k: v for k, v in (await _foreign(p, "GET", tr["describe"]["path"], timeout=timeout)).items() if isinstance(v, (str, int, float))} if tr.get("describe") else {})}
         if verb == "assets": return {"models": await _tr_assets(p, tr, query.partition("capability=")[2])}
+        if verb == "state" and tr.get("state"): return {"loaded": [{k: _dig(x, path) for k, path in tr["state"]["fields"].items()} for x in _dig(await _foreign(p, "GET", tr["state"]["path"], timeout=timeout), tr["state"]["list"]) or []]}   # what the server holds loaded, in its own words mapped by the translator ("state": {"path", "list", "fields": {name: dotted path}})
         _fail(p, f"""it speaks {p["speaks"]}, which has no {verb}: that is not known for this provider""")
     try:
         t0 = time.monotonic()
@@ -180,7 +182,7 @@ async def run(p: dict, capability: str, body: dict, rid: str = "", on_event=None
     return out
 
 async def _tr_run(p: dict, tr: dict, capability: str, body: dict, out: dict, on_event) -> dict:
-    """The work through a translator: {"path", "body", "stream": "ndjson" (a line per piece) | absent (one answer), "text", "thinking", "tool_calls", "usage": {contract name: part}, "result": part, "done": the part that is true on the last line}."""
+    """The work through a translator: {"method" (POST; GET sends no body), "path" ({name} parts filled from the request, quoted), "body", "stream": "ndjson" (a line per piece) | absent (one answer), "text", "thinking", "tool_calls", "usage": {contract name: part}, "result": part ("" the whole answer), "done": the part that is true on the last line}."""
     if capability not in tr["run"]: _fail(p, f"""it speaks {p["speaks"]}, which does not do {capability} here""")
     w, req = tr["run"][capability], body
     def piece(d):
@@ -190,11 +192,12 @@ async def _tr_run(p: dict, tr: dict, capability: str, body: dict, out: dict, on_
                 if on_event: on_event({"type": k, "text": t})
         if w.get("tool_calls") and (calls := _take(d, w["tool_calls"])): out["tool_calls"] += calls
         if w.get("usage") and (not w.get("done") or _take(d, w["done"])): out["usage"].update({k: _take(d, x) for k, x in w["usage"].items() if _take(d, x) is not None})
-        if w.get("result"): out["result"] = _take(d, w["result"])
+        if "result" in w: out["result"] = _take(d, w["result"])
     try:
         async with _client(p, None, 60.0) as c:
             if not w.get("stream"):
-                r = await c.post(p["url"] + w["path"], headers=_head(p), json=_fill(w["body"], req))
+                path, method = re.sub(r"\{(\w+)\}", lambda m: urllib.parse.quote(str(req.get(m.group(1), "")), safe=""), w["path"]), w.get("method", "POST").upper()
+                r = await c.request(method, p["url"] + path, headers=_head(p), **({} if method == "GET" else {"json": _fill(w.get("body") or {}, req)}))
                 if r.status_code != 200: _fail(p, f"""{capability}: {w["path"]} answered {r.status_code}: {r.text[:300]}""")
                 piece(r.json())
             else:

@@ -1,6 +1,6 @@
 """steps.py - the step types Aviary ships. Each is one function: async fn(config, inputs, ctx) -> {name: value}; config is the step's own data, inputs are the keys it needs, by the names it uses.
 None of them knows a machine, a model or a program: work on a provider goes through the role the step names (ctx.run.meta["bound"][role], decided by roles.place)."""
-import mimetypes, re, sys, json, math, time, base64, random, asyncio, fnmatch, hashlib, statistics
+import io, mimetypes, re, sys, json, math, time, base64, random, asyncio, fnmatch, hashlib, statistics
 from types import SimpleNamespace
 from . import plan as P, providers, text
 
@@ -379,31 +379,131 @@ def _said(entries: list, me: str) -> list:
 
 async def turns(config: dict, inputs: dict, ctx) -> dict:
     """Several roles taking turns on one transcript until a judge says it is over, or the rounds run out: a scene played by a person and a game master, a debate, an interview.
-    config: {"speakers": [{"name", "role", "system"}] (in the order they speak each round), "judge": {"name", "role", "system", "done": a word in the judge's notes that ends it ("DONE")} (optional), "opening": what the scene starts from (said by "Scene"), "rounds", "think", "give": {"transcript", "notes", "ended"}}.
-    Every speaker sees the whole transcript (its own turns as its own answers). After each round the judge reads all of it and writes notes (what happened, what does not fit); they are kept with the round. The transcript and notes are kept as they grow (Run.live), so whoever watches sees each turn and a run that stops goes on from the last whole turn. Gives the transcript [{"who", "text", "round"}], the notes [{"round", "text"}] and why it ended ("judge" | "rounds")."""
+    config: {"speakers": [{"name", "role", "system"}] (in the order they speak each round), "judge": {"name", "role", "system", "done": a word in the judge's notes that ends it ("DONE"), "directs": true} (optional), "opening": what the scene starts from (said by "Scene"), "rounds", "think", "give": {"transcript", "notes", "ended"}}.
+    Every speaker sees the whole transcript (its own turns as its own answers). A judge that only judges reads all of it after each round and writes notes (what happened, what does not fit), kept with the round. A judge that directs (a game master, a DM) speaks before each round instead: what it says is part of the transcript everyone sees, a line "NEXT: <name>, <name>" sets who speaks in that round and in what order, and a line "TO <name>: <text>" is a direction only that speaker is given (left out of what the others see and of the transcript, kept in the notes).
+    The transcript and notes are kept as they grow (Run.live), so whoever watches sees each turn and a run that stops goes on from the last whole turn. Gives the transcript [{"who", "text", "round"}], the notes [{"round", "text"}] and why it ended ("judge" | "rounds")."""
     c, give = P.render({k: v for k, v in config.items() if k != "give"}, inputs), {"transcript": "transcript", "notes": "notes", "ended": "ended", **(config.get("give") or {})}
     sid = ctx.step["id"]
     log, notes = ctx.run.live.get(f"{sid}:transcript") or [{"who": "Scene", "text": str(c.get("opening") or ""), "round": 0}], ctx.run.live.get(f"{sid}:notes") or []
     judge, rounds = c.get("judge") or {}, int(c.get("rounds") or 6)
-    done = str(judge.get("done") or "DONE")
+    done, directs, names = str(judge.get("done") or "DONE"), bool(judge.get("directs")), [s["name"] for s in c["speakers"]]
     async def say(who: dict, msgs: list, n: int) -> str:
         sub = SimpleNamespace(**{**vars(ctx), "step": {**ctx.step, "id": f"""{sid}.{n}"""}})   # each turn is its own request to the provider
         got = await capability({"role": who["role"], "capability": "chat", "body": {"messages": [{"role": "system", "content": str(who.get("system") or "")}, *msgs], "think": bool(c.get("think"))}, "give": {"text": "text"}}, {}, sub)
         return re.sub(rf"""^\s*\**{re.escape(str(who.get("name", "")))}\**\s*:\s*""", "", str(got["text"] or "")).strip()   # a model that writes its own name before its turn: the name is the transcript's to show
+    def order(r: int) -> list:   # who speaks in round r: the directing judge's NEXT line for it (names it does not know left out), else everyone in turn
+        said = next((x["text"] for x in notes if x["round"] == r), "") if directs else ""
+        got = [n for n in (x.strip() for x in (re.search(r"^\s*NEXT\s*:\s*(.+)$", said, re.M | re.I) or [None, ""])[1].split(",")) if n in names]
+        return [s for n in got for s in c["speakers"] if s["name"] == n] or c["speakers"]
+    def told(name: str) -> list: return [{"role": "user", "content": f"""(Direction for you only from {judge.get("name", "the judge")}: {m.group(1).strip()})"""} for x in notes for m in re.finditer(rf"^\s*TO\s+{re.escape(name)}\s*:\s*(.+)$", x["text"], re.M | re.I)][-2:]   # the latest private directions to this speaker
+    public = lambda text: re.sub(r"^\s*(NEXT\s*:|TO\s+[^:\n]+:).*$\n?", "", text, flags=re.M | re.I).strip()
     over = lambda: bool(judge and notes and re.search(rf"\b{re.escape(done)}\b", notes[-1]["text"], re.I))
-    whole = lambda r: r == 0 or (all(any(e["round"] == r and e["who"] == s["name"] for e in log) for s in c["speakers"]) and (not judge or any(x["round"] == r for x in notes)))
+    def whole(r: int) -> bool:
+        if r == 0: return True
+        if directs: return any(x["round"] == r for x in notes) and all(any(e["round"] == r and e["who"] == s["name"] for e in log) for s in order(r))
+        return all(any(e["round"] == r and e["who"] == s["name"] for e in log) for s in c["speakers"]) and (not judge or any(x["round"] == r for x in notes))
+    async def direct(r: int):
+        if not directs or any(x["round"] == r for x in notes): return
+        text = await say(judge, [{"role": "user", "content": "\n\n".join(f"""{e["who"]}: {e["text"]}""" for e in log) + f"""\n\n(Round {r} of {rounds}. Speakers: {", ".join(names)}. Say what happens next for everyone; a line NEXT: names who speak this round, in order; TO <name>: a direction only they see; {done} alone when the scene is over.)"""}], 1000 + r)
+        notes.append({"round": r, "text": text})
+        ctx.run.keep_live(f"{sid}:notes", notes)
+        if public(text) and not over(): log.append({"who": judge.get("name", "Narrator"), "text": public(text), "round": r})
+        ctx.run.keep_live(f"{sid}:transcript", log)
     r = max(e["round"] for e in log)   # a run picked up after a stop goes on in the round it was in
     while not over():
         if whole(r): r += 1
         if r > rounds: break
-        for sp in [s for s in c["speakers"] if not any(e["round"] == r and e["who"] == s["name"] for e in log)]:
-            log.append({"who": sp["name"], "text": await say(sp, [*_said(log, sp["name"]), *([{"role": "user", "content": "(go on)"}] if log[-1]["who"] == sp["name"] else [])], len(log)), "round": r})
+        await direct(r)
+        if over(): break
+        for sp in [s for s in order(r) if not any(e["round"] == r and e["who"] == s["name"] for e in log)]:
+            log.append({"who": sp["name"], "text": await say(sp, [*_said(log, sp["name"]), *told(sp["name"]), *([{"role": "user", "content": "(go on)"}] if log[-1]["who"] == sp["name"] else [])], len(log)), "round": r})
             ctx.run.keep_live(f"{sid}:transcript", log)
             ctx.run.emit(ctx.step, {"turn": len(log) - 1, "who": sp["name"], "round": r})
-        if judge and not any(x["round"] == r for x in notes):
+        if judge and not directs and not any(x["round"] == r for x in notes):
             notes.append({"round": r, "text": await say(judge, [{"role": "user", "content": "\n\n".join(f"""{e["who"]}: {e["text"]}""" for e in log)}], 1000 + r)})
             ctx.run.keep_live(f"{sid}:notes", notes)
     return {give["transcript"]: log, give["notes"]: notes, give["ended"]: "judge" if over() else "rounds"}
 
-TYPES = {"turns": turns, "draw": draw, "json_read": json_read, "carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "lib_get": lib_get, "lib_put": lib_put, "kept_encoding": kept, "lib_note": lib_note, "file_uri": file_uri}   # "agent" is agent_loop.agent, added by Aviary (it imports this file)
-for _f in (capability, describe, fill, digest, shape, expr, regex, chunk, file_read, file_list, texts, lib_get, kept, file_uri, json_read, draw): _f.warm = True   # run in a warm run as in any other (director.py): they only read, or warm instead of working (capability)
+# --- Poses: keypoints drawn as an OpenPose picture ---
+
+COCO18 = ["Nose", "Neck", "RShoulder", "RElbow", "RWrist", "LShoulder", "LElbow", "LWrist", "RHip", "RKnee", "RAnkle", "LHip", "LKnee", "LAnkle", "REye", "LEye", "REar", "LEar"]   # the points pose-conditioned painting is trained on (OpenPose COCO order)
+BODY25 = ["Nose", "Neck", "RShoulder", "RElbow", "RWrist", "LShoulder", "LElbow", "LWrist", "MidHip", "RHip", "RKnee", "RAnkle", "LHip", "LKnee", "LAnkle", "REye", "LEye", "REar", "LEar", "LBigToe", "LSmallToe", "LHeel", "RBigToe", "RSmallToe", "RHeel"]
+LIMBS = [(1, 2), (1, 5), (2, 3), (3, 4), (5, 6), (6, 7), (1, 8), (8, 9), (9, 10), (1, 11), (11, 12), (12, 13), (1, 0), (0, 14), (14, 16), (0, 15), (15, 17)]   # pairs of COCO18 indices, in OpenPose's drawing order
+COLORS = [(255, 0, 0), (255, 85, 0), (255, 170, 0), (255, 255, 0), (170, 255, 0), (85, 255, 0), (0, 255, 0), (0, 255, 85), (0, 255, 170), (0, 255, 255), (0, 170, 255), (0, 85, 255), (0, 0, 255), (85, 0, 255), (170, 0, 255), (255, 0, 255), (255, 0, 170), (255, 0, 85)]
+
+SCENE_TREE = {"five": "torso", "neck": "five", "nose": "neck", "right_eye": "nose", "right_ear": "right_eye", "left_eye": "nose", "left_ear": "left_eye", **{f"{s}_{p}": q if q == "five" else f"{s}_{q}" for s in ("right", "left") for p, q in (("shoulder_inner", "five"), ("shoulder", "shoulder_inner"), ("elbow", "shoulder"), ("wrist", "elbow"), ("hip_inner", "five"), ("hip", "hip_inner"), ("knee", "hip"), ("ankle", "knee"))}}   # each joint's parent in the 3D OpenPose editor's body (open-pose-editor src/body.ts, CreateTemplateBody)
+SCENE_JOINTS = {"Nose": "nose", "Neck": "neck", "RShoulder": "right_shoulder", "RElbow": "right_elbow", "RWrist": "right_wrist", "LShoulder": "left_shoulder", "LElbow": "left_elbow", "LWrist": "left_wrist", "RHip": "right_hip", "RKnee": "right_knee", "RAnkle": "right_ankle", "LHip": "left_hip", "LKnee": "left_knee", "LAnkle": "left_ankle", "REye": "right_eye", "LEye": "left_eye", "REar": "right_ear", "LEar": "left_ear"}
+
+def _m(a, b): return [[sum(a[i][k] * b[k][j] for k in range(4)) for j in range(4)] for i in range(4)]
+
+def _local(d: dict) -> list:
+    """A three.js object's local matrix from its saved position, rotation (Euler, any order) and scale: T * R * S."""
+    (x, y, z), r, (sx, sy, sz) = d.get("position") or (0, 0, 0), d.get("rotation") or (0, 0, 0, "XYZ"), d.get("scale") or (1, 1, 1)
+    c, s = [math.cos(v) for v in r[:3]], [math.sin(v) for v in r[:3]]
+    axis = {"X": [[1, 0, 0, 0], [0, c[0], -s[0], 0], [0, s[0], c[0], 0], [0, 0, 0, 1]], "Y": [[c[1], 0, s[1], 0], [0, 1, 0, 0], [-s[1], 0, c[1], 0], [0, 0, 0, 1]], "Z": [[c[2], -s[2], 0, 0], [s[2], c[2], 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]}
+    rot = _m(_m(axis[(r[3] if len(r) > 3 else "XYZ")[0]], axis[(r[3] if len(r) > 3 else "XYZ")[1]]), axis[(r[3] if len(r) > 3 else "XYZ")[2]])   # three.js: order "XYZ" is the matrix X * Y * Z
+    return _m([[1, 0, 0, x], [0, 1, 0, y], [0, 0, 1, z], [0, 0, 0, 1]], _m(rot, [[sx, 0, 0, 0], [0, sy, 0, 0], [0, 0, sz, 0], [0, 0, 0, 1]]))
+
+def _inverse_rigid(m: list) -> list:
+    """The inverse of a rotation + translation matrix (a camera's)."""
+    r = [[m[j][i] for j in range(3)] for i in range(3)]
+    return [[*r[i], -sum(r[i][k] * m[k][3] for k in range(3))] for i in range(3)] + [[0, 0, 0, 1]]
+
+def _scene_people(scene: dict, width: int, height: int) -> list:
+    """Every body of a 3D OpenPose editor scene ("Openpose Editor by Yu Zhu", saved with Save Scene) seen through its saved camera (perspective, 60 degrees high, as the editor's), as COCO18 points in fractions of the picture."""
+    o, cam = scene["object"], scene["object"]["camera"]
+    view = _inverse_rigid(_local({"position": cam["position"], "rotation": cam["rotation"]}))
+    half = math.tan(math.radians(60) / 2) / (cam.get("zoom") or 1)
+    out = []
+    for b in o["bodies"]:
+        world = {"torso": _local(b)}
+        def at(name):
+            if name not in world: world[name] = _m(at(SCENE_TREE[name]), _local(b["child"].get(name) or {}))
+            return world[name]
+        fig = {"_unit": "fraction"}
+        for k, n in SCENE_JOINTS.items():
+            p = _m(view, at(n))
+            x, y, z = p[0][3], p[1][3], p[2][3]
+            if z < 0: fig[k] = (0.5 + x / (-z * half * width / height) / 2, 0.5 - y / (-z * half) / 2, 1.0)   # in front of the camera: it looks down its own -z
+        out.append(fig)
+    return out
+
+def _people(pose, width: int = 768, height: int = 1024) -> list:
+    """Every figure in a pose record as {COCO18 name: (x, y, confidence)}. Takes a bridge record ({"pose": ...}), a 3D OpenPose editor scene (Save Scene), named joints ({"joints": {"Nose": [x, y, c]}}), OpenPose JSON ({"people": [{"pose_keypoints_2d": [...]}]}, 18 or 25 points), or a flat list of triples. A figure with "_unit": "fraction" has every coordinate as a fraction of the picture."""
+    pose = pose.get("pose", pose) if isinstance(pose, dict) and isinstance(pose.get("pose"), dict) else pose
+    if isinstance(pose, dict) and str(pose.get("header", "")).startswith("Openpose Editor"): return _scene_people(pose, width, height)
+    if isinstance(pose, dict) and "people" in pose: return [x for p in pose["people"] for x in _people(p.get("pose_keypoints_2d") or [])]
+    if isinstance(pose, dict) and isinstance(pose.get("joints"), dict): return [{k: tuple((list(v) + [1.0])[:3]) for k, v in pose["joints"].items() if k in COCO18 and isinstance(v, (list, tuple)) and len(v) >= 2}]
+    flat = pose.get("keypoints") if isinstance(pose, dict) else pose
+    if isinstance(flat, list) and flat and not isinstance(flat[0], (list, tuple)): flat = [flat[i:i + 3] for i in range(0, len(flat) - 2, 3)]
+    if not isinstance(flat, list) or len(flat) not in (18, 25): raise ValueError(f"pose_draw: not a pose it knows (an editor scene, named joints, OpenPose people, or 18 / 25 keypoints): {str(pose)[:200]}")
+    names = COCO18 if len(flat) == 18 else BODY25
+    return [{n: tuple((list(v) + [1.0])[:3]) for n, v in zip(names, flat) if n in COCO18}]
+
+def pose_png(pose, width: int = 0, height: int = 0) -> bytes:
+    """A pose as the picture pose-conditioned painting reads: coloured limbs and points on black, OpenPose's colours and order. Points with confidence 0 are left out; coordinates of at most 1 are fractions of the size. The size: width x height, else what the record says ("canvas" {width, height}), else 768 x 1024."""
+    from PIL import Image, ImageDraw   # here: only this step needs it (the portal's image already has it)
+    inner = pose.get("pose", pose) if isinstance(pose, dict) else {}
+    canvas = (inner.get("canvas") if isinstance(inner, dict) else None) or {}
+    w, h = int(width or canvas.get("width") or 768), int(height or canvas.get("height") or 1024)
+    img = Image.new("RGB", (w, h), (0, 0, 0))
+    d, stick = ImageDraw.Draw(img), max(2, round(min(w, h) / 128))
+    for fig in _people(pose, w, h):
+        frac = fig.pop("_unit", "") == "fraction"
+        xy = {n: (x * w if frac or x <= 1 else x, y * h if frac or y <= 1 else y) for n, (x, y, c) in fig.items() if c and c > 0}
+        for i, (a, b) in enumerate(LIMBS):
+            if COCO18[a] in xy and COCO18[b] in xy: d.line([xy[COCO18[a]], xy[COCO18[b]]], fill=tuple(int(c * 0.6) for c in COLORS[i]), width=stick * 2)
+        for i, n in enumerate(COCO18):
+            if n in xy: d.ellipse([xy[n][0] - stick, xy[n][1] - stick, xy[n][0] + stick, xy[n][1] + stick], fill=COLORS[i])
+    out = io.BytesIO()
+    img.save(out, "PNG")
+    return out.getvalue()
+
+async def pose_draw(config: dict, inputs: dict, ctx) -> dict:
+    """A pose record drawn as an OpenPose picture. config: {"pose": the record (a bridge's pose_read answer, an editor scene, OpenPose JSON, named joints, or {"png": base64} given as it is), "width", "height", "give": {"b64": name}}. Gives the PNG as base64."""
+    c = P.render({k: v for k, v in config.items() if k != "give"}, inputs)
+    if isinstance(c["pose"], dict) and c["pose"].get("png"): return {(config.get("give") or {}).get("b64", "b64"): c["pose"]["png"]}   # a pose picture the editor made (the bridge gives a .png as {"png": base64}): used as it is
+    return {(config.get("give") or {}).get("b64", "b64"): base64.b64encode(pose_png(c["pose"], int(c.get("width") or 0), int(c.get("height") or 0))).decode()}
+
+TYPES = {"pose_draw": pose_draw, "turns": turns, "draw": draw, "json_read": json_read, "carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "lib_get": lib_get, "lib_put": lib_put, "kept_encoding": kept, "lib_note": lib_note, "file_uri": file_uri}   # "agent" is agent_loop.agent, added by Aviary (it imports this file)
+for _f in (pose_draw, capability, describe, fill, digest, shape, expr, regex, chunk, file_read, file_list, texts, lib_get, kept, file_uri, json_read, draw): _f.warm = True   # run in a warm run as in any other (director.py): they only read, or warm instead of working (capability)

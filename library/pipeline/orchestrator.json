@@ -30,15 +30,16 @@
   "rounds": {
    "label": "Most rounds per answer",
    "type": "integer",
-   "default": 40,
+   "default": "",
    "advanced": true,
-   "hint": "A round is one reply of the model with the tool uses it asks for; delegated tasks count their own rounds."
+   "hint": "Empty: the AI's own (its profile), else 40. A round is one reply of the model with the tool uses it asks for; delegated tasks count their own rounds."
   },
   "num_ctx": {
    "label": "Context window (tokens) to keep the conversation inside",
    "type": "integer",
-   "default": 32768,
-   "advanced": true
+   "default": "",
+   "advanced": true,
+   "hint": "Empty: the AI's own (its profile), else 32768. How much of the conversation the model holds at once; the machine plans the model's memory for it."
   },
   "written": {
    "label": "Tell it the written call form too",

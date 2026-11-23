@@ -1,6 +1,6 @@
 {
  "name": "Ollama",
- "about": "The Ollama server's own API (port 11434 by default). Chat, embeddings and vision (a model whose name says it sees: llava, gemma3, qwen2.5vl ...); it says nothing of memory, so placement takes it as it is. Models there can be removed and pulled from here (manage); they cannot be copied to or from it, since it keeps its files its own way.",
+ "about": "The Ollama server's own API (port 11434 by default). Chat, embeddings and vision (a model whose name says it sees: llava, gemma3, qwen2.5vl ...); it says nothing of memory, so placement takes it as it is. Models there can be removed and pulled from here (manage); they cannot be copied to or from it, since it keeps its files its own way. What it holds loaded (its /api/ps: size, the part on the GPU, context, until when) is shown in Asio, Now.",
  "describe": {
   "path": "/api/version"
  },
@@ -80,6 +80,19 @@
     "model": "{model}",
     "stream": false
    }
+  }
+ },
+ "state": {
+  "path": "/api/ps",
+  "list": "models",
+  "fields": {
+   "name": "name",
+   "size": "size",
+   "vram": "size_vram",
+   "context": "context_length",
+   "until": "expires_at",
+   "params": "details.parameter_size",
+   "quant": "details.quantization_level"
   }
  }
 }

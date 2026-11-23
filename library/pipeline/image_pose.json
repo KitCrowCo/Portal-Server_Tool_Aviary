@@ -1,7 +1,7 @@
 {
  "name": "Pose a character (pose picture + who)",
  "group": "images",
- "objective": "A picture of a character in a pose given as a picture: the pose picture (a 3D mannequin render, a depth map or a sketch, framed as the final picture should be) is what the painting starts from, so its layout and limbs are kept; the picture of the character is the reference the painted figure is made to match. Sitting, crouching and foreshortened poses come from the pose picture instead of from words. The pose picture can also be given as a second reference instead of (or as well as) the start: the model then takes the pose from it the way it takes the character from the first.",
+ "objective": "A picture of a character in a pose given as a picture: the pose picture (a 3D mannequin render, a depth map or a sketch, framed as the final picture should be) is what the painting starts from, so its layout and limbs are kept; the picture of the character is the reference the painted figure is made to match. Sitting, crouching and foreshortened poses come from the pose picture instead of from words. The pose picture can also be given as a second reference instead of (or as well as) the start: the model then takes the pose from it the way it takes the character from the first. The pose can come from the pose editor instead (the pose bridge beside a 3D OpenPose editor): its keypoints are drawn as an OpenPose picture and used the same way.",
  "about": [
   "prompt_text",
   "pose",
@@ -19,6 +19,12 @@
     "image_generate"
    ],
    "about": "the image model and the machine that paints"
+  },
+  "poser": {
+   "needs": [
+    "pose_read"
+   ],
+   "about": "the pose bridge the pose is read from - only when the pose comes from the editor"
   }
  },
  "params": {
@@ -27,6 +33,39 @@
    "pick": "image_prompt",
    "default": "",
    "hint": "One of Sunbird's kept prompts (Sunbird, Prompts)."
+  },
+  "pose_from": {
+   "label": "The pose comes from",
+   "pick_from": [
+    [
+     "picture",
+     "a picture (below)"
+    ],
+    [
+     "bridge",
+     "the pose editor (pose bridge)"
+    ]
+   ],
+   "default": "picture",
+   "hint": "The pose editor: a pose kept there (or the one last written) is drawn as an OpenPose picture - coloured limbs on black - and used as the pose picture. Such a picture suits \"a second reference\" below, or a pose LoRA, better than the start."
+  },
+  "bridge_pose": {
+   "label": "Pose in the editor",
+   "pick_assets": "pose",
+   "one": true,
+   "default": "",
+   "hint": "(none): the pose last written there (the editor's active pose)."
+  },
+  "pose_width": {
+   "label": "Pose picture width (0: the pose's own)",
+   "type": "integer",
+   "default": 0,
+   "hint": "For a pose from the editor: the size it is drawn at, which is the result's size. 0 takes the canvas the pose record names, else 768 x 1024."
+  },
+  "pose_height": {
+   "label": "Pose picture height (0: the pose's own)",
+   "type": "integer",
+   "default": 0
   },
   "pose": {
    "label": "The pose (a picture)",
@@ -366,9 +405,84 @@
    }
   },
   {
+   "id": "source",
+   "type": "expr",
+   "needs": [
+    "pose_from"
+   ],
+   "gives": [
+    "go_file",
+    "go_bridge"
+   ],
+   "config": {
+    "expr": "pose_from",
+    "routes": {
+     "picture": "go_file",
+     "bridge": "go_bridge"
+    }
+   }
+  },
+  {
+   "id": "which",
+   "type": "expr",
+   "needs": [
+    "go_bridge",
+    "bridge_pose"
+   ],
+   "gives": [
+    "pose_name"
+   ],
+   "config": {
+    "expr": "bridge_pose or 'active'",
+    "give": "pose_name"
+   }
+  },
+  {
+   "id": "bridge_read",
+   "type": "capability",
+   "needs": [
+    "pose_name"
+   ],
+   "gives": [
+    "pose_record"
+   ],
+   "config": {
+    "role": "poser",
+    "capability": "pose_read",
+    "model": false,
+    "body": {
+     "pose": "{pose_name}"
+    },
+    "give": {
+     "pose_record": "result"
+    }
+   }
+  },
+  {
+   "id": "draw_pose",
+   "type": "pose_draw",
+   "needs": [
+    "pose_record",
+    "pose_width",
+    "pose_height"
+   ],
+   "gives": [
+    "b64"
+   ],
+   "config": {
+    "pose": "{pose_record}",
+    "width": "{pose_width}",
+    "height": "{pose_height}",
+    "give": {
+     "b64": "b64"
+    }
+   }
+  },
+  {
    "id": "list",
    "type": "file_list",
    "needs": [
+    "go_file",
     "pose",
     "from_space"
    ],
