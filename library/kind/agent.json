@@ -103,6 +103,13 @@
    "default": 30,
    "section": "What it may reach"
   },
+  "background_most": {
+   "label": "Tasks it may leave running",
+   "type": "integer",
+   "default": 0,
+   "section": "What it may reach",
+   "hint": "0: every tool it calls is waited for. More: it may also start its tools as tasks of their own (start_task) that go on after its answer, check on them later (task_status), take results from one into the next, and stop them - at most this many going at once. Each is a run of yours, in the runs list."
+  },
   "num_ctx": {
    "label": "Context window (tokens)",
    "type": "integer",

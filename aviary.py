@@ -77,14 +77,23 @@ class Aviary:
     async def sub(self, parent, rid: str, plan: dict, inputs: dict, roles: dict = None) -> str:
         """A run made by a step of another run, under a name that step can find again: started, or - when it exists from before a stop - gone on with from what it kept. Answers its state once it rests.
         It belongs to the parent's owner, uses the parent's profiles and pins, and reports to whoever watches the parent. roles: {its role: the parent's role that fills it}, where the names differ."""
-        if rid not in self.director.runs:
-            self.director.create(plan, inputs, parent.meta.get("owner", ""), parent.meta.get("priority", 0), rid=rid)
-            same = {r: {k: parent.meta["bound"][mine][k] for k in ("provider", "asset", "also") if k in parent.meta["bound"][mine]} for r, mine in (roles or {}).items()}
-            self.director.runs[rid].meta.update(profiles=parent.meta.get("profiles", []), pins={**parent.meta.get("pins", {}), **same}, parent=parent.id, may=parent.meta.get("may", []), case=parent.meta.get("case", {}))
+        if rid not in self.director.runs: self._made(parent, rid, plan, inputs, roles, parent=parent.id)
         child = self.director.runs[rid]
         if parent.emit not in child.watchers: child.watchers.append(parent.emit)
         if child.meta["state"] != "done": await self.go(rid)
         return await self.director.wait(rid)
+
+    def _made(self, parent, rid: str, plan: dict, inputs: dict, roles: dict = None, **meta):
+        """A run made for another run: its owner and priority, profiles, pins (and the bindings of the roles it fills, roles: {its role: the parent's role}), what it may, its case."""
+        self.director.create(plan, inputs, parent.meta.get("owner", ""), parent.meta.get("priority", 0), rid=rid)
+        same = {r: {k: parent.meta["bound"][mine][k] for k in ("provider", "asset", "also") if k in parent.meta["bound"][mine]} for r, mine in (roles or {}).items() if mine in (parent.meta.get("bound") or {})}
+        self.director.runs[rid].meta.update(profiles=parent.meta.get("profiles", []), pins={**parent.meta.get("pins", {}), **same}, may=parent.meta.get("may", []), case=parent.meta.get("case", {}), **meta)
+
+    async def beside(self, parent, rid: str, plan: dict, inputs: dict, roles: dict = None, label: str = "") -> str:
+        """A run started for another run that does not wait for it: a run of its own (listed with the owner's runs, going on after the run that started it has ended, stopped on its own), marked started_by. Answers its state once it has started (or why it could not)."""
+        self._made(parent, rid, plan, inputs, roles, started_by=parent.id, label=label)
+        await self.go(rid)
+        return self.director.runs[rid].meta["state"]
 
     def policy(self) -> dict:
         """The owner's policy as it holds: the shipped decisions, with the owner's own (mine) over them key by key, so a decision added in a later version has its shipped value until the owner sets it."""

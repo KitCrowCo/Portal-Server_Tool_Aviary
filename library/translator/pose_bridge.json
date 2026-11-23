@@ -1,6 +1,6 @@
 {
  "name": "Pose bridge (3D OpenPose editor)",
- "about": "The collaborative pose bridge beside a 3D OpenPose editor (its own small API, port 8080 by default): pose records a person shapes in the editor and an AI drafts, kept as JSON files. Each pose file is listed as an asset that does \"pose\"; pose_read gives one record (\"pose\": its file name, or \"active\" for the latest written), pose_write writes one and makes it the active one. It has no key of its own: keep it on the home network.",
+ "about": "The collaborative pose bridge beside a 3D OpenPose editor (its own small API, port 8080 by default): poses a person shapes in the editor and an AI drafts, kept as files. Each file is an asset that does \"pose\", and \"latest\" names whichever changed last. pose_read gives one (\"pose\": its file name, \"latest\", or \"active\" for the last record written); pose_add keeps an editor scene as a new file (\"pose\": the name wanted, \"scene\": the scene; a taken name gets -2, -3); pose_write writes a record and makes it the active one. It has no key of its own: keep it on the home network.",
  "describe": {
   "path": "/health"
  },
@@ -12,6 +12,7 @@
    "default": [
     "pose",
     "pose_read",
+    "pose_add",
     "pose_write"
    ]
   }
@@ -32,6 +33,12 @@
     "notes": "{notes}",
     "pose": "{record}"
    },
+   "result": ""
+  },
+  "pose_add": {
+   "method": "PUT",
+   "path": "/files/{pose}",
+   "body": "{scene}",
    "result": ""
   }
  }

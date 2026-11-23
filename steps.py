@@ -1,8 +1,8 @@
 """steps.py - the step types Aviary ships. Each is one function: async fn(config, inputs, ctx) -> {name: value}; config is the step's own data, inputs are the keys it needs, by the names it uses.
 None of them knows a machine, a model or a program: work on a provider goes through the role the step names (ctx.run.meta["bound"][role], decided by roles.place)."""
-import io, mimetypes, re, sys, json, math, time, base64, random, asyncio, fnmatch, hashlib, statistics
+import mimetypes, re, sys, json, math, time, base64, random, asyncio, fnmatch, hashlib, statistics
 from types import SimpleNamespace
-from . import plan as P, providers, text
+from . import plan as P, providers, text, poses
 
 def _dig(d, path: str):
     for k in path.split("."): d = d.get(k) if isinstance(d, dict) else None
@@ -424,86 +424,5 @@ async def turns(config: dict, inputs: dict, ctx) -> dict:
             ctx.run.keep_live(f"{sid}:notes", notes)
     return {give["transcript"]: log, give["notes"]: notes, give["ended"]: "judge" if over() else "rounds"}
 
-# --- Poses: keypoints drawn as an OpenPose picture ---
-
-COCO18 = ["Nose", "Neck", "RShoulder", "RElbow", "RWrist", "LShoulder", "LElbow", "LWrist", "RHip", "RKnee", "RAnkle", "LHip", "LKnee", "LAnkle", "REye", "LEye", "REar", "LEar"]   # the points pose-conditioned painting is trained on (OpenPose COCO order)
-BODY25 = ["Nose", "Neck", "RShoulder", "RElbow", "RWrist", "LShoulder", "LElbow", "LWrist", "MidHip", "RHip", "RKnee", "RAnkle", "LHip", "LKnee", "LAnkle", "REye", "LEye", "REar", "LEar", "LBigToe", "LSmallToe", "LHeel", "RBigToe", "RSmallToe", "RHeel"]
-LIMBS = [(1, 2), (1, 5), (2, 3), (3, 4), (5, 6), (6, 7), (1, 8), (8, 9), (9, 10), (1, 11), (11, 12), (12, 13), (1, 0), (0, 14), (14, 16), (0, 15), (15, 17)]   # pairs of COCO18 indices, in OpenPose's drawing order
-COLORS = [(255, 0, 0), (255, 85, 0), (255, 170, 0), (255, 255, 0), (170, 255, 0), (85, 255, 0), (0, 255, 0), (0, 255, 85), (0, 255, 170), (0, 255, 255), (0, 170, 255), (0, 85, 255), (0, 0, 255), (85, 0, 255), (170, 0, 255), (255, 0, 255), (255, 0, 170), (255, 0, 85)]
-
-SCENE_TREE = {"five": "torso", "neck": "five", "nose": "neck", "right_eye": "nose", "right_ear": "right_eye", "left_eye": "nose", "left_ear": "left_eye", **{f"{s}_{p}": q if q == "five" else f"{s}_{q}" for s in ("right", "left") for p, q in (("shoulder_inner", "five"), ("shoulder", "shoulder_inner"), ("elbow", "shoulder"), ("wrist", "elbow"), ("hip_inner", "five"), ("hip", "hip_inner"), ("knee", "hip"), ("ankle", "knee"))}}   # each joint's parent in the 3D OpenPose editor's body (open-pose-editor src/body.ts, CreateTemplateBody)
-SCENE_JOINTS = {"Nose": "nose", "Neck": "neck", "RShoulder": "right_shoulder", "RElbow": "right_elbow", "RWrist": "right_wrist", "LShoulder": "left_shoulder", "LElbow": "left_elbow", "LWrist": "left_wrist", "RHip": "right_hip", "RKnee": "right_knee", "RAnkle": "right_ankle", "LHip": "left_hip", "LKnee": "left_knee", "LAnkle": "left_ankle", "REye": "right_eye", "LEye": "left_eye", "REar": "right_ear", "LEar": "left_ear"}
-
-def _m(a, b): return [[sum(a[i][k] * b[k][j] for k in range(4)) for j in range(4)] for i in range(4)]
-
-def _local(d: dict) -> list:
-    """A three.js object's local matrix from its saved position, rotation (Euler, any order) and scale: T * R * S."""
-    (x, y, z), r, (sx, sy, sz) = d.get("position") or (0, 0, 0), d.get("rotation") or (0, 0, 0, "XYZ"), d.get("scale") or (1, 1, 1)
-    c, s = [math.cos(v) for v in r[:3]], [math.sin(v) for v in r[:3]]
-    axis = {"X": [[1, 0, 0, 0], [0, c[0], -s[0], 0], [0, s[0], c[0], 0], [0, 0, 0, 1]], "Y": [[c[1], 0, s[1], 0], [0, 1, 0, 0], [-s[1], 0, c[1], 0], [0, 0, 0, 1]], "Z": [[c[2], -s[2], 0, 0], [s[2], c[2], 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]}
-    rot = _m(_m(axis[(r[3] if len(r) > 3 else "XYZ")[0]], axis[(r[3] if len(r) > 3 else "XYZ")[1]]), axis[(r[3] if len(r) > 3 else "XYZ")[2]])   # three.js: order "XYZ" is the matrix X * Y * Z
-    return _m([[1, 0, 0, x], [0, 1, 0, y], [0, 0, 1, z], [0, 0, 0, 1]], _m(rot, [[sx, 0, 0, 0], [0, sy, 0, 0], [0, 0, sz, 0], [0, 0, 0, 1]]))
-
-def _inverse_rigid(m: list) -> list:
-    """The inverse of a rotation + translation matrix (a camera's)."""
-    r = [[m[j][i] for j in range(3)] for i in range(3)]
-    return [[*r[i], -sum(r[i][k] * m[k][3] for k in range(3))] for i in range(3)] + [[0, 0, 0, 1]]
-
-def _scene_people(scene: dict, width: int, height: int) -> list:
-    """Every body of a 3D OpenPose editor scene ("Openpose Editor by Yu Zhu", saved with Save Scene) seen through its saved camera (perspective, 60 degrees high, as the editor's), as COCO18 points in fractions of the picture."""
-    o, cam = scene["object"], scene["object"]["camera"]
-    view = _inverse_rigid(_local({"position": cam["position"], "rotation": cam["rotation"]}))
-    half = math.tan(math.radians(60) / 2) / (cam.get("zoom") or 1)
-    out = []
-    for b in o["bodies"]:
-        world = {"torso": _local(b)}
-        def at(name):
-            if name not in world: world[name] = _m(at(SCENE_TREE[name]), _local(b["child"].get(name) or {}))
-            return world[name]
-        fig = {"_unit": "fraction"}
-        for k, n in SCENE_JOINTS.items():
-            p = _m(view, at(n))
-            x, y, z = p[0][3], p[1][3], p[2][3]
-            if z < 0: fig[k] = (0.5 + x / (-z * half * width / height) / 2, 0.5 - y / (-z * half) / 2, 1.0)   # in front of the camera: it looks down its own -z
-        out.append(fig)
-    return out
-
-def _people(pose, width: int = 768, height: int = 1024) -> list:
-    """Every figure in a pose record as {COCO18 name: (x, y, confidence)}. Takes a bridge record ({"pose": ...}), a 3D OpenPose editor scene (Save Scene), named joints ({"joints": {"Nose": [x, y, c]}}), OpenPose JSON ({"people": [{"pose_keypoints_2d": [...]}]}, 18 or 25 points), or a flat list of triples. A figure with "_unit": "fraction" has every coordinate as a fraction of the picture."""
-    pose = pose.get("pose", pose) if isinstance(pose, dict) and isinstance(pose.get("pose"), dict) else pose
-    if isinstance(pose, dict) and str(pose.get("header", "")).startswith("Openpose Editor"): return _scene_people(pose, width, height)
-    if isinstance(pose, dict) and "people" in pose: return [x for p in pose["people"] for x in _people(p.get("pose_keypoints_2d") or [])]
-    if isinstance(pose, dict) and isinstance(pose.get("joints"), dict): return [{k: tuple((list(v) + [1.0])[:3]) for k, v in pose["joints"].items() if k in COCO18 and isinstance(v, (list, tuple)) and len(v) >= 2}]
-    flat = pose.get("keypoints") if isinstance(pose, dict) else pose
-    if isinstance(flat, list) and flat and not isinstance(flat[0], (list, tuple)): flat = [flat[i:i + 3] for i in range(0, len(flat) - 2, 3)]
-    if not isinstance(flat, list) or len(flat) not in (18, 25): raise ValueError(f"pose_draw: not a pose it knows (an editor scene, named joints, OpenPose people, or 18 / 25 keypoints): {str(pose)[:200]}")
-    names = COCO18 if len(flat) == 18 else BODY25
-    return [{n: tuple((list(v) + [1.0])[:3]) for n, v in zip(names, flat) if n in COCO18}]
-
-def pose_png(pose, width: int = 0, height: int = 0) -> bytes:
-    """A pose as the picture pose-conditioned painting reads: coloured limbs and points on black, OpenPose's colours and order. Points with confidence 0 are left out; coordinates of at most 1 are fractions of the size. The size: width x height, else what the record says ("canvas" {width, height}), else 768 x 1024."""
-    from PIL import Image, ImageDraw   # here: only this step needs it (the portal's image already has it)
-    inner = pose.get("pose", pose) if isinstance(pose, dict) else {}
-    canvas = (inner.get("canvas") if isinstance(inner, dict) else None) or {}
-    w, h = int(width or canvas.get("width") or 768), int(height or canvas.get("height") or 1024)
-    img = Image.new("RGB", (w, h), (0, 0, 0))
-    d, stick = ImageDraw.Draw(img), max(2, round(min(w, h) / 128))
-    for fig in _people(pose, w, h):
-        frac = fig.pop("_unit", "") == "fraction"
-        xy = {n: (x * w if frac or x <= 1 else x, y * h if frac or y <= 1 else y) for n, (x, y, c) in fig.items() if c and c > 0}
-        for i, (a, b) in enumerate(LIMBS):
-            if COCO18[a] in xy and COCO18[b] in xy: d.line([xy[COCO18[a]], xy[COCO18[b]]], fill=tuple(int(c * 0.6) for c in COLORS[i]), width=stick * 2)
-        for i, n in enumerate(COCO18):
-            if n in xy: d.ellipse([xy[n][0] - stick, xy[n][1] - stick, xy[n][0] + stick, xy[n][1] + stick], fill=COLORS[i])
-    out = io.BytesIO()
-    img.save(out, "PNG")
-    return out.getvalue()
-
-async def pose_draw(config: dict, inputs: dict, ctx) -> dict:
-    """A pose record drawn as an OpenPose picture. config: {"pose": the record (a bridge's pose_read answer, an editor scene, OpenPose JSON, named joints, or {"png": base64} given as it is), "width", "height", "give": {"b64": name}}. Gives the PNG as base64."""
-    c = P.render({k: v for k, v in config.items() if k != "give"}, inputs)
-    if isinstance(c["pose"], dict) and c["pose"].get("png"): return {(config.get("give") or {}).get("b64", "b64"): c["pose"]["png"]}   # a pose picture the editor made (the bridge gives a .png as {"png": base64}): used as it is
-    return {(config.get("give") or {}).get("b64", "b64"): base64.b64encode(pose_png(c["pose"], int(c.get("width") or 0), int(c.get("height") or 0))).decode()}
-
-TYPES = {"pose_draw": pose_draw, "turns": turns, "draw": draw, "json_read": json_read, "carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "lib_get": lib_get, "lib_put": lib_put, "kept_encoding": kept, "lib_note": lib_note, "file_uri": file_uri}   # "agent" is agent_loop.agent, added by Aviary (it imports this file)
-for _f in (pose_draw, capability, describe, fill, digest, shape, expr, regex, chunk, file_read, file_list, texts, lib_get, kept, file_uri, json_read, draw): _f.warm = True   # run in a warm run as in any other (director.py): they only read, or warm instead of working (capability)
+TYPES = {**{f.__name__: f for f in poses.STEPS}, "turns": turns, "draw": draw, "json_read": json_read, "carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "lib_get": lib_get, "lib_put": lib_put, "kept_encoding": kept, "lib_note": lib_note, "file_uri": file_uri}   # "agent" is agent_loop.agent, added by Aviary (it imports this file)
+for _f in (*poses.STEPS, capability, describe, fill, digest, shape, expr, regex, chunk, file_read, file_list, texts, lib_get, kept, file_uri, json_read, draw): _f.warm = True   # run in a warm run as in any other (director.py): they only read, or warm instead of working (capability)
