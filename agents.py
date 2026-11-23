@@ -75,11 +75,13 @@ How changes work here: your own space is yours (write freely: notes, plans, what
         from tools.muninn import projects as PJ   # Muninn's projects: present when the projects grant is (it serves that toolset)
         who = (self.cfg["as"], str(self.ctx.run.meta.get("owner") or ""))
         return [f"""--- {x["project"]}/{x["file"]} ---\n{PJ.read(x["project"], x["file"], who)[:12000]}""" for x in rf]
-    async def tools(self) -> list: return [AL._tool("my_grants", "What you have been granted: your own space, projects, the code files, tools, skills, whether you may delegate.", {}, read_only=True), *([AL._tool("delegate", "Hand one task to a sub-agent and wait for its result. It works as you with only what you give it here, and finishes with a summary; its changes are proposals like yours. Give it a task that stands on its own: what to change, where, how to check it.", {"task": AL._p("string", "the whole task, standing on its own"), "tools": {"type": "array", "items": {"type": "string"}, "description": "pipelines it may use: a subset of yours (empty: none)"}, "files": AL._p("boolean", "whether it reads and proposes to the code files"), "projects": {"type": "array", "items": {"type": "string"}, "description": "projects it may work on: a subset of yours (empty: none)"}, "helper": AL._p("boolean", "true: the smaller helper model does it (simple, well-bounded work)")}, ["task"])] if self.cfg.get("delegate") else [])]
+    async def tools(self) -> list: return [AL._tool("my_grants", "What you have been granted: your own space, projects, the code files, tools, skills, whether you may delegate.", {}, read_only=True), *([AL._tool("delegate", "Hand one task to a sub-agent and wait for its result; several delegate calls in one reply run at the same time (give each a separate part: different files or questions). It works as you with only what you give it here, and finishes with a summary; its changes are proposals like yours. Give it a task that stands on its own: what to change, where, how to check it.", {"task": AL._p("string", "the whole task, standing on its own"), "tools": {"type": "array", "items": {"type": "string"}, "description": "pipelines it may use: a subset of yours (empty: none)"}, "files": AL._p("boolean", "whether it reads and proposes to the code files"), "projects": {"type": "array", "items": {"type": "string"}, "description": "projects it may work on: a subset of yours (empty: none)"}, "helper": AL._p("boolean", "true: the smaller helper model does it (simple, well-bounded work)")}, ["task"], together=True)] if self.cfg.get("delegate") else [])]
     async def call(self, name, a):
         if name == "my_grants": return True, json.dumps(self._have(), ensure_ascii=False)
         d = self.cfg["delegate"]
         if self.given >= int(d.get("most", 3)): return False, f"""this run has handed on {self.given} tasks, its most ({d.get("most", 3)}): do the rest yourself or finish"""
+        self.given += 1
+        n = self.given   # taken before anything waits: sub-agents asked together each get their own number and count against the most
         sub = {"role": "main", "task": str(a["task"]), "mode": "task", "as": self.cfg["as"], "author": self.cfg.get("author"), "rounds": int(d.get("rounds", 30)), "space": f"""{self.cfg["space"]}-work""" if self.cfg.get("space") else "",
                "tools": _within("tools", list(a.get("tools") or []), self.cfg.get("tools") or []) if a.get("tools") else [], "projects": _within("projects", list(a.get("projects") or []), self.cfg.get("projects")) if a.get("projects") else False,
                "files": self.cfg.get("files") if a.get("files") else "", "system": self.cfg.get("system", ""), "give": {"summary": "text", "status": "status", "proposed": "proposed"}}
@@ -89,8 +91,7 @@ How changes work here: your own space is yours (write freely: notes, plans, what
         if role not in (me.meta.get("bound") or {}): await self.ctx.director.aviary.bind(me, {role})
         if not me.meta["bound"].get(role): role = "main"   # no helper model is set or free: the main model does it
         plan = {"name": "Delegated task", "roles": {"main": {"needs": ["chat"], "about": "the sub-agent's model"}}, "params": {}, "steps": [{"id": "work", "type": "agent", "needs": [], "gives": ["summary", "status", "proposed"], "config": sub}]}
-        self.given += 1
-        rid = f"{me.id}~{sid}~d{self.given}"
+        rid = f"{me.id}~{sid}~d{n}"
         st = await self.ctx.director.lend(me, self.ctx.step, self.ctx.director.aviary.sub(me, rid, plan, {}, {"main": role}))   # the model this answer holds is lent to the sub-agent while it waits
         r = self.ctx.director.runs[rid]
         return st == "done", json.dumps({"status": r.data.get("status", st), "summary": r.data.get("summary") or r.meta.get("error", ""), "proposed": r.data.get("proposed"), "run": rid}, ensure_ascii=False, default=str)

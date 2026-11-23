@@ -43,8 +43,14 @@ class Aviary:
             cands, pin = roles.candidates(self.lib, role, run.meta.get("profiles", [])), (run.meta.get("pins") or {}).get(role)
             if need.get("optional") and not cands and not pin: bound[role] = None
             else: bound[role] = await roles.place(self.lib, role, need, cands, pin, roles.facts(need, start, run.meta.get("case")), owner=run.meta.get("owner", ""))
-            self.director.caps.update({x["lane"]: int(x.get("streams", 1)) for x in ((bound[role], *bound[role].get("also", [])) if bound[role] else ())})
+            self.director.caps.update({x["lane"]: await self._streams(x) for x in ((bound[role], *bound[role].get("also", [])) if bound[role] else ())})
         run.meta["bound"] = bound
+
+    async def _streams(self, x: dict) -> int:
+        """How many steps a bound asset takes at once (its lane's cap): the candidate's own "streams", else what its machine lists as the requests it serves at once ("slots"; a node's pool: all its members'), else 1."""
+        if x.get("streams"): return int(x["streams"])
+        try: return int(next((a.get("slots") or 1 for a in await providers.assets(self.lib.get("provider", x["provider"])) if a["name"] == x["asset"]), 1))
+        except providers.ProviderError: return 1
 
     async def start(self, plan, inputs: dict = None, owner: str = "", profiles: list = (), pins: dict = None, priority: int = 0, watch=None, may: list = (), case: dict = None) -> str:
         """watch: fn(step, event), told what the run's steps report while they work, from its first step on. may: what the portal's owner allows this run that is not allowed by default (see policy), as answered by the caller for the person starting it. case: what the caller says of this piece of work (speed wanted, how private, ...), for candidates' "when"."""

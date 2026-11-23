@@ -1,7 +1,7 @@
 {
  "name": "Pose a character (pose picture + who)",
  "group": "images",
- "objective": "A picture of a character in a pose given as a picture: the pose picture (a 3D mannequin render, a depth map or a sketch, framed as the final picture should be) is what the painting starts from, so its layout and limbs are kept; the picture of the character is the reference the painted figure is made to match. Sitting, crouching and foreshortened poses come from the pose picture instead of from words.",
+ "objective": "A picture of a character in a pose given as a picture: the pose picture (a 3D mannequin render, a depth map or a sketch, framed as the final picture should be) is what the painting starts from, so its layout and limbs are kept; the picture of the character is the reference the painted figure is made to match. Sitting, crouching and foreshortened poses come from the pose picture instead of from words. The pose picture can also be given as a second reference instead of (or as well as) the start: the model then takes the pose from it the way it takes the character from the first.",
  "about": [
   "prompt_text",
   "pose",
@@ -41,6 +41,31 @@
    "space_from": "from_space",
    "default": [],
    "hint": "A clear picture of the character: face, clothes, colours. The painted figure is made to match it."
+  },
+  "pose_as": {
+   "label": "The pose picture is used as",
+   "pick_from": [
+    [
+     "start",
+     "the start of the painting (its layout kept; strength below)"
+    ],
+    [
+     "reference",
+     "a second reference (the painting starts blank and follows the figure's pose)"
+    ],
+    [
+     "both",
+     "both: the start and a second reference"
+    ]
+   ],
+   "default": "start",
+   "hint": "Start: the limbs stay where the pose picture has them, its look is painted over. Reference: the model reads the pose from the picture like it reads the character, which suits a skeleton or mannequin render from a pose editor (OpenPose) that should not show through. Both: try when one alone loses the pose."
+  },
+  "pose_words": {
+   "label": "Words for the references",
+   "type": "long",
+   "default": "The same character as in the first reference picture, in exactly the pose of the figure in the second reference picture.",
+   "hint": "Put before the prompt when the pose picture is a reference (reference or both), so the model knows which picture is who and which is the pose. The references are counted in this order: the character first, the pose second."
   },
   "prompt": {
    "label": "Words added after the kept prompt",
@@ -140,13 +165,29 @@
     "prompt"
    ],
    "gives": [
-    "prompt_text"
+    "prompt_base"
    ],
    "config": {
     "kind": "image_prompt",
     "ids": "{saved}",
     "after": "{prompt}",
     "join": "\n",
+    "give": "prompt_base"
+   }
+  },
+  {
+   "id": "posed",
+   "type": "expr",
+   "needs": [
+    "prompt_base",
+    "pose_as",
+    "pose_words"
+   ],
+   "gives": [
+    "prompt_text"
+   ],
+   "config": {
+    "expr": "prompt_base if pose_as == 'start' else (str(pose_words or '') + '\\n' + str(prompt_base or '')).strip()",
     "give": "prompt_text"
    }
   },
@@ -445,13 +486,43 @@
    }
   },
   {
+   "id": "start_img",
+   "type": "expr",
+   "needs": [
+    "b64",
+    "pose_as"
+   ],
+   "gives": [
+    "start_image"
+   ],
+   "config": {
+    "expr": "'' if pose_as == 'reference' else 'data:image/png;base64,' + b64",
+    "give": "start_image"
+   }
+  },
+  {
+   "id": "refs",
+   "type": "expr",
+   "needs": [
+    "b64",
+    "who_b64",
+    "pose_as"
+   ],
+   "gives": [
+    "references"
+   ],
+   "config": {
+    "expr": "['data:image/png;base64,' + who_b64] + (['data:image/png;base64,' + b64] if pose_as != 'start' else [])",
+    "give": "references"
+   }
+  },
+  {
    "id": "paint",
    "type": "capability",
    "once": true,
    "needs": [
     "embed",
     "prompt_text",
-    "b64",
     "strength",
     "steps",
     "seed",
@@ -461,7 +532,8 @@
     "shift",
     "offload",
     "vae_tiling",
-    "who_b64"
+    "start_image",
+    "references"
    ],
    "gives": [
     "file_name"
@@ -473,7 +545,7 @@
     "body": {
      "prompt": "{prompt_text}",
      "embed_job_id": "{embed}",
-     "image": "data:image/png;base64,{b64}",
+     "image": "{start_image}",
      "strength": "{strength}",
      "width": 0,
      "height": 0,
@@ -484,7 +556,7 @@
      "shift": "{shift}",
      "offload_mode": "{offload}",
      "vae_tiling": "{vae_tiling}",
-     "reference_image": "data:image/png;base64,{who_b64}"
+     "reference_images": "{references}"
     },
     "give": {
      "file_name": "result.file_name"

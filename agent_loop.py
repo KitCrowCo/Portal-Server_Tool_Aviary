@@ -19,7 +19,7 @@ _RESUME_NOTE = "This run continues where it stopped (stopped, failed, or out of 
 # --- Tool shape (MCP) ---
 
 def _p(t: str, d: str) -> dict: return {"type": t, "description": d}
-def _tool(name: str, desc: str, props: dict = None, required: list = None, read_only: bool = False) -> dict: return {"name": name, "description": desc, "inputSchema": {"type": "object", "properties": props or {}, "required": list(props or {}) if required is None else required}, "annotations": {"readOnlyHint": read_only}}
+def _tool(name: str, desc: str, props: dict = None, required: list = None, read_only: bool = False, together: bool = False) -> dict: return {"name": name, "description": desc, "inputSchema": {"type": "object", "properties": props or {}, "required": list(props or {}) if required is None else required}, "annotations": {"readOnlyHint": read_only}, **({"together": True} if together else {})}   # together: several calls of it in one reply run at the same time (sub-agents), not one after another
 
 class ToolError(Exception): """A tool-level failure the model should see and correct, not a fault of the run."""
 
@@ -496,12 +496,14 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
                 messages.append({"role": "user", "content": _nudge(text, thinking, offered) if cfg["mode"] == "task" else _ANSWER_NUDGE, "_nudge": True})
                 continue
             idle, results, finished = 0, [], None
+            fit = lambda c: not c.get("_error") and c["name"] in tool_of and not [k for k in tool_of[c["name"]]["inputSchema"].get("required", []) if k not in c["arguments"]]
+            together = {c["id"]: asyncio.create_task(owner[c["name"]].call(c["name"], c["arguments"])) for c in calls if fit(c) and tool_of[c["name"]].get("together")} if not any(c["name"] == "finish" for c in calls) else {}   # several sub-agents asked in one reply start at once; each result is taken in its turn below
             for c in calls:
                 if c["name"] == "finish": finished = c; break
                 if c.get("_error"): results.append((c, f"""error: {c["_error"]}""")); continue
                 if c["name"] not in tool_of: results.append((c, f"""error: unknown or disallowed tool '{c["name"]}'. Available: {", ".join(tool_of)}""")); continue
                 if missing := [k for k in tool_of[c["name"]]["inputSchema"].get("required", []) if k not in c["arguments"]]: results.append((c, f"""error: missing required argument(s): {", ".join(missing)} - send the call again with them""")); continue
-                try: ok, res = await owner[c["name"]].call(c["name"], c["arguments"])
+                try: ok, res = await (together.pop(c["id"]) if c["id"] in together else owner[c["name"]].call(c["name"], c["arguments"]))
                 except (ToolError, PermissionError, ValueError) as e: ok, res = False, str(e)   # what the call asked is not allowed or not there: the model's to correct
                 except (KeyError, OSError, providers.ProviderError) as e:   # a fault inside a tool ends this call, not the run; the traceback goes to the server log
                     traceback.print_exc()
