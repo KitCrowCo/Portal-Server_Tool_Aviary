@@ -119,20 +119,20 @@ def _euler(r) -> list:
     y = math.asin(max(-1.0, min(1.0, r[0][2])))
     return [math.atan2(-r[1][2], r[2][2]), y, math.atan2(-r[0][1], r[0][0]), "XYZ"] if abs(r[0][2]) < 0.9999999 else [math.atan2(r[2][1], r[1][1]), y, 0.0, "XYZ"]
 
-def _joints_in(joints) -> dict:
-    """Joint positions as given (JSON text or an object): {COCO18 name or editor name: [x, y, z]} in centimetres; z may be left out (0). Answers {editor name: [x, y, z]}."""
+def _joints_in(joints) -> list:
+    """Joint positions as given (JSON text or an object), one body or several: {name: [x, y, z]}, {"joints": {...}}, a list of either, or {"bodies": [...]}; COCO18 names (RElbow) or the editor's (right_elbow), centimetres, z may be left out (0). Answers one {editor name: [x, y, z]} per body."""
     j = json.loads(joints) if isinstance(joints, str) else joints
-    j = j.get("joints", j) if isinstance(j, dict) else j
-    if not isinstance(j, dict): raise ValueError(f"pose_scene: joints are an object of name: [x, y, z] - got {str(joints)[:200]}")
-    return {SCENE_JOINTS.get(k, k): [float(x) for x in (list(v) + [0, 0])[:3]] for k, v in j.items() if (SCENE_JOINTS.get(k, k) in SCENE_TREE) and isinstance(v, (list, tuple)) and len(v) >= 2}
+    j = j.get("bodies", j) if isinstance(j, dict) else j
+    out = [b.get("joints", b) if isinstance(b, dict) else b for b in (j if isinstance(j, list) else [j])]
+    if not out or not all(isinstance(b, dict) for b in out): raise ValueError(f"pose_scene: joints are an object of name: [x, y, z], or a list of such objects (one per body) - got {str(joints)[:200]}")
+    return [{SCENE_JOINTS.get(k, k): [float(x) for x in (list(v) + [0, 0])[:3]] for k, v in b.items() if (SCENE_JOINTS.get(k, k) in SCENE_TREE) and isinstance(v, (list, tuple)) and len(v) >= 2} for b in out]
 
-def scene_from_joints(joints, base: dict = None) -> dict:
-    """An editor scene whose body points its bones the way the joints say. The bone lengths, the camera and the links between joints come from base (an editor scene, its first body), else from the editor's new body: only directions are taken from the joints, so the body keeps its proportions and the editor loads it as its own. Joints left out keep base's turn (or none). The body stands where the neck is given."""
-    j, body = _joints_in(joints), json.loads(json.dumps((base or {}).get("object", {}).get("bodies", [None])[0] or {"position": TEMPLATE["position"], "child": {k: {"position": v} for k, v in TEMPLATE["child"].items()}}))
+def _posed(j: dict, body: dict) -> dict:
+    """One body (a copy of a base body) with its bones pointed the way the joints say: only directions are taken, so it keeps its proportions; joints left out keep the body's own turn; it stands where the neck is given."""
     child, pos = body.setdefault("child", {}), lambda n: (child.get(n) or {}).get("position") or TEMPLATE["child"].get(n, [0, 0, 0])
     for g in ("five", "right_shoulder_inner", "left_shoulder_inner", "right_hip_inner", "left_hip_inner"): child.setdefault(g, {}).pop("rotation", None)   # groups between joints stay unturned: each turn below is of a joint
-    rt = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
-    if all(k in j for k in ("right_shoulder", "left_shoulder", "neck")) and ("right_hip" in j and "left_hip" in j):
+    rt = [row[:3] for row in _local({"rotation": body["rotation"]})[:3]] if body.get("rotation") else [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    if all(k in j for k in ("right_shoulder", "left_shoulder", "neck", "right_hip", "left_hip")):
         x = _n(_v(j["right_shoulder"], j["left_shoulder"]))
         y = _n(_v([(a + b) / 2 for a, b in zip(j["right_hip"], j["left_hip"])], j["neck"]))
         z = _n(_x(x, y))
@@ -146,7 +146,14 @@ def scene_from_joints(joints, base: dict = None) -> dict:
         if a in j and b in j: r = _align(pos(b), _mv(_t(parent), _v(j[a], j[b]))); child.setdefault(a, {})["rotation"] = _euler(r)
         else: r = [[1, 0, 0], [0, 1, 0], [0, 0, 1]] if not (child.get(a) or {}).get("rotation") else [row[:3] for row in _local({"rotation": child[a]["rotation"]})[:3]]
         frame[a] = _mm(parent, r)
-    return {"header": "Openpose Editor by Yu Zhu", "version": (base or {}).get("version", "0.1.23"), "object": {"bodies": [body], "camera": (base or {}).get("object", {}).get("camera") or CAMERA}, "setting": {}}
+    return body
+
+def scene_from_joints(joints, base: dict = None) -> dict:
+    """An editor scene with one body per set of joints. Bone lengths, the camera and the links between joints come from base (an editor scene: its first body for the first set, its second for the second, its last for any more), else from the editor's new body; the editor loads it as its own."""
+    fresh = {"position": TEMPLATE["position"], "child": {k: {"position": v} for k, v in TEMPLATE["child"].items()}}
+    bases = (base or {}).get("object", {}).get("bodies") or [fresh]
+    bodies = [_posed(j, json.loads(json.dumps(bases[min(i, len(bases) - 1)]))) for i, j in enumerate(_joints_in(joints))]
+    return {"header": "Openpose Editor by Yu Zhu", "version": (base or {}).get("version", "0.1.23"), "object": {"bodies": bodies, "camera": (base or {}).get("object", {}).get("camera") or CAMERA}, "setting": {}}
 
 def _words(d) -> str:
     """A direction in plain words, strongest part first: up / down, to the viewer's left / right, toward / away from the viewer."""

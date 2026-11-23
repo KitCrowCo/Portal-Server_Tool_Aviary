@@ -19,6 +19,7 @@ def _empty(ctx, config: dict) -> bool:
 def _body(b: dict, config: dict, inputs: dict) -> dict:
     """The request a capability step sends to the provider its role was placed on: the binding's own body (its options), the step's body over it, and the placed asset as the model. "model": false - asked of the role's provider without naming its asset (a program that is not a model, like a prompt encoder beside an image model)"""
     mine = P.render(config.get("body") or {}, inputs)
+    if isinstance(mine.get("options"), dict): mine["options"] = {k: v for k, v in mine["options"].items() if v not in ("", None)}   # an option the step leaves empty (a form's blank) is not the step's to say: the binding's, else the machine's own
     return {**b.get("body", {}), **mine, **({"options": {**b["body"]["options"], **mine["options"]}} if isinstance(b.get("body", {}).get("options"), dict) and isinstance(mine.get("options"), dict) else {}), **({"model": b["asset"]} if b.get("asset") and config.get("model", True) else {})}
 
 # --- Context windows ---
@@ -46,6 +47,10 @@ async def capability(config: dict, inputs: dict, ctx) -> dict:
     async def one(b: dict, n: int) -> dict:
         p, t0 = lib.get("provider", b["provider"]), time.time()
         rid, body = f"""{ctx.run.id}.{ctx.step["id"]}""" + (f"+{n}" if n else ""), {**_body(b, config, inputs), **({"priority": ctx.run.meta["priority"]} if ctx.run.meta.get("priority") else {})}   # a run started with priority: the machine closes what stands in its way as soon as that has finished what it is doing
+        if (win := int((body.get("options") or {}).get("num_ctx") or 0)) and isinstance(body.get("messages"), list) and len(body["messages"]) > 1:   # a window asked for: the conversation is fitted to it before it is sent (its oldest turns left out, said in a note), not only after the program refuses it
+            kept = fitted(body["messages"], int((win - min(win // 4, 4096)) * 2.5))
+            if len(kept) != len(body["messages"]): ctx.run.note("fit", step=ctx.step["id"], window=win, messages=len(kept), said="fitted to the window asked for")
+            body = {**body, "messages": kept}
         for tries in range(4):   # a conversation that no longer fits the model's window: its oldest turns are left out and it is asked again, rather than failing the turn
             try:
                 out = await (providers.run_detached(p, config["capability"], body, rid) if config.get("detached") else providers.run(p, config["capability"], body, rid, on_event=lambda ev: ctx.run.emit(ctx.step, ev)))

@@ -75,6 +75,12 @@
    "label": "Language to translate pictures' text into",
    "default": "English",
    "advanced": true
+  },
+  "num_ctx": {
+   "label": "Context window (tokens)",
+   "type": "integer",
+   "default": "",
+   "hint": "How much of the conversation the model holds at once. Empty: the machine's own plan for the model (with several requests at once, each gets a share of its window, so it can be small). Set it (e.g. 32768) to have the machine plan the model with this much per request; the oldest turns are left out, with a note, once the conversation is longer."
   }
  },
  "steps": [
@@ -250,7 +256,8 @@
    "type": "capability",
    "needs": [
     "framed",
-    "session"
+    "session",
+    "num_ctx"
    ],
    "gives": [
     "text",
@@ -264,7 +271,8 @@
      "messages": "{framed}",
      "think": "{think}",
      "options": {
-      "cache_session": "{session}"
+      "cache_session": "{session}",
+      "num_ctx": "{num_ctx}"
      }
     },
     "give": {
