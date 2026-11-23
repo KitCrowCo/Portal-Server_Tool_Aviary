@@ -113,6 +113,7 @@ class Resources:
             for i, gpu in enumerate(hw.get("gpus") or []): self._put(db, "parts", {"id": f"{g}/gpu{i}", "grp": g, "kind": "gpu", "name": str(gpu.get("name") if isinstance(gpu, dict) else gpu), "attrs": gpu if isinstance(gpu, dict) else {}})
             for loc in locs.get("locations", []): self._put(db, "parts", {"id": f"""{g}/storage/{loc["name"]}""", "grp": g, "kind": "storage", "name": loc["name"], "attrs": {"path": loc["path"], **(loc.get("disk") or {})}})
             for n in node.get("net") or []: self._put(db, "parts", {"id": f"""{g}/net/{n["name"]}""", "grp": g, "kind": "net", "name": n["name"], "attrs": n})   # an older node reports no interfaces
+            for n, src in ((node.get("adapters") or {}).get("remote") or {}).items(): self._put(db, "parts", {"id": f"{g}/source/{n}", "grp": g, "kind": "source", "name": n, "attrs": {k: src.get(k) for k in ("url", "models", "version", "error")}})   # a server this machine passes work on to (an Ollama elsewhere): a resource reached through it
         for n in node.get("net") or []: self.state(f"""{g}/net/{n["name"]}""", "link_mbit", n.get("speed_mbit"), "Mbit/s", "negotiated link, as the driver reports it")
         self.state(f"{g}/cpu", "threads", hw.get("threads"), "threads")
         self.state(f"{g}/ram", "total_gb", hw.get("ram_gb"), "GB")
@@ -139,6 +140,9 @@ class Resources:
         with self._db() as db:
             db.execute("DELETE FROM copies WHERE grp=?", (g,))
             self._put(db, "groups", {"id": g, "kind": "server", "name": p.get("name") or g, "provider": g})
+            if (providers.translator(p["speaks"]).get("assets") or {}).get("models") is False:   # a server whose assets are files of its own kind (poses in a pose bridge), not models: counted, not listed with the models
+                self._put(db, "parts", {"id": f"{g}/files", "grp": g, "kind": "files", "name": "files", "attrs": {"count": len(ms)}})
+                return {"group": g, "models": 0, "files": len(ms), "parts": 1}
             for m in ms:
                 mid = f"""{m["name"].replace("-", "_")}-{int(m.get("size") or 0)}"""
                 self._put(db, "models", {"id": mid, "name": m["name"], "facts": {**(m.get("facts") or {}), "capabilities": m.get("capabilities", [])}})   # what the server says of it (quant, parameters: its translator's "facts") is all there is, so it is read again each time

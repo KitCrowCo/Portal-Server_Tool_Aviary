@@ -15,7 +15,8 @@
     "pose_add",
     "pose_write"
    ]
-  }
+  },
+  "models": false
  },
  "run": {
   "pose_read": {

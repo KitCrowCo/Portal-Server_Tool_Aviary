@@ -83,11 +83,11 @@ class Aviary:
         if child.meta["state"] != "done": await self.go(rid)
         return await self.director.wait(rid)
 
-    def _made(self, parent, rid: str, plan: dict, inputs: dict, roles: dict = None, **meta):
-        """A run made for another run: its owner and priority, profiles, pins (and the bindings of the roles it fills, roles: {its role: the parent's role}), what it may, its case."""
-        self.director.create(plan, inputs, parent.meta.get("owner", ""), parent.meta.get("priority", 0), rid=rid)
-        same = {r: {k: parent.meta["bound"][mine][k] for k in ("provider", "asset", "also") if k in parent.meta["bound"][mine]} for r, mine in (roles or {}).items() if mine in (parent.meta.get("bound") or {})}
-        self.director.runs[rid].meta.update(profiles=parent.meta.get("profiles", []), pins={**parent.meta.get("pins", {}), **same}, may=parent.meta.get("may", []), case=parent.meta.get("case", {}), **meta)
+    def _made(self, by, rid: str, plan: dict, inputs: dict, roles: dict = None, **meta):
+        """A run made for another run (by): its owner and priority, profiles, pins (and the bindings of the roles it fills, roles: {its role: the parent's role}), what it may, its case."""
+        self.director.create(plan, inputs, by.meta.get("owner", ""), by.meta.get("priority", 0), rid=rid)
+        same = {r: {k: by.meta["bound"][mine][k] for k in ("provider", "asset", "also") if k in by.meta["bound"][mine]} for r, mine in (roles or {}).items() if mine in (by.meta.get("bound") or {})}
+        self.director.runs[rid].meta.update(profiles=by.meta.get("profiles", []), pins={**by.meta.get("pins", {}), **same}, may=by.meta.get("may", []), case=by.meta.get("case", {}), **meta)
 
     async def beside(self, parent, rid: str, plan: dict, inputs: dict, roles: dict = None, label: str = "") -> str:
         """A run started for another run that does not wait for it: a run of its own (listed with the owner's runs, going on after the run that started it has ended, stopped on its own), marked started_by. Answers its state once it has started (or why it could not)."""
