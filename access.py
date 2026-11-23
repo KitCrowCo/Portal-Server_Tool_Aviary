@@ -1,5 +1,5 @@
 """access.py - named sets of what the providers hold (pools), and who may use what.
-A pool (library kind "pool"): {"name", "about", "members": ["<provider id or *>|<asset name or glob>", ...], "users": [portal user names], "prefer": "running" | "listed"}.
+A pool (library kind "pool"): {"name", "about", "members": ["<provider id or *>|<asset name or glob>", ...], "users": [portal user names], "prefer": "running" | "listed", "serve": kept by every Magpie machine as pool~<id> (Corvid spread_view.py), "class", "tags", "slots": {"<provider id>|<asset>": requests at once}}.
 As a set: a role's candidate may name a pool instead of one asset ({"pool": id}). The role is then filled by a member that offers what the role needs and fits now, so one role draws on several machines and models without naming any (roles.py).
 As a limit: a pool that lists users restricts its members. An asset held by at least one such pool is used only by the people one of those pools lists, and by work that runs as them. An asset no restricting pool holds is open to everyone, as it was before any pool existed.
 Nobody stands above a limit, an admin included: an admin changes a pool (a library change, kept with its earlier versions, so it shows) and then uses its members like anyone it lists. Work with no owner uses only what is open to everyone."""

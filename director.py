@@ -104,6 +104,28 @@ class Director:
         run.state("stopping" if run.busy else "stopped")
         if now: [t.cancel() for t in run.busy.values()]
 
+    def amend(self, rid: str, values: dict, source: dict) -> list:
+        """Changes what a run that is not under way was given, and goes back only as far as the change reaches: the plan is written out again from source (the plan before expand, as the library holds it) with the new inputs, and a step is no longer done when its config or what it needs changed, nor is any step after it that uses what it gives. What a step kept of its own work (an agent's transcript) stays, so that step goes on from there with the new values. The run is left stopped: go picks it up. Answers the step ids that will run again."""
+        run = self.runs[rid]
+        if run.meta["state"] in LIVE: raise ValueError(f"{rid} is under way: stop it first")
+        changed = {k: v for k, v in values.items() if k in P.given(source) and run.data.get(k) != v}
+        plan = P.expand(source, {**{k: run.data[k] for k in P.given(source) if k in run.data}, **changed}, {name: fn.verbatim for name, fn in self.types.items() if hasattr(fn, "verbatim")})
+        P.check(plan, self.types)
+        old = {s["id"]: s for s in run.plan["steps"]}
+        if set(old) != {s["id"] for s in plan["steps"]}: raise ValueError(f"""the steps of {plan.get("name") or rid} have changed since this run started: run it again instead""")
+        redo = {s["id"] for s in plan["steps"] if s.get("config") != old[s["id"]].get("config") or P.needs(s) & set(changed)}
+        while (more := {s["id"] for s in plan["steps"] if s["id"] not in redo and any(P.needs(s) & P.gives(t) for t in plan["steps"] if t["id"] in redo)}): redo |= more
+        for k in {x for s in plan["steps"] if s["id"] in redo for x in (P.mark(s), *P.gives(s))}:
+            run.data.pop(k, None)
+            (run.dir / "kept" / f"""{quote(k, safe="")}.json""").unlink(missing_ok=True)
+        (run.dir / "plan.json").write_text(json.dumps(plan, indent=1))
+        run.plan = plan
+        run.keep(changed)
+        run.data.update(changed)
+        run.state("stopped")
+        run.note("amended", keys=sorted(changed), redo=sorted(redo))
+        return sorted(redo)
+
     def remove(self, rid: str):
         """Deletes a run that is not under way, with the runs its steps made: its folder, what it kept and its journal."""
         if self.runs[rid].meta["state"] in LIVE: raise ValueError(f"{rid} is under way: stop it first")

@@ -21,6 +21,21 @@ def _body(b: dict, config: dict, inputs: dict) -> dict:
     mine = P.render(config.get("body") or {}, inputs)
     return {**b.get("body", {}), **mine, **({"options": {**b["body"]["options"], **mine["options"]}} if isinstance(b.get("body", {}).get("options"), dict) and isinstance(mine.get("options"), dict) else {}), **({"model": b["asset"]} if b.get("asset") and config.get("model", True) else {})}
 
+# --- Context windows ---
+
+_TOO_LONG = re.compile(r"exceed\w*[_ ]context|context[_ ](?:size|length|window)[^.]{0,40}(?:exceed|too)|maximum context length|prompt is too long|too many tokens|input length exceeds", re.I)
+def too_long(err: str) -> bool: return bool(_TOO_LONG.search(err))   # an answer saying the request did not fit the model's context window (llama-server, OpenAI-style servers)
+def window_of(err: str) -> int: return int(next(g for g in m.groups() if g)) if (m := re.search(r"n_ctx\W{0,4}(\d{3,7})|maximum context length is (\d{3,7})|context (?:size|length|window) (?:is |of )?(\d{3,7})", err)) else 0   # the window it names, when it names one
+
+def fitted(messages: list, keep_chars: int) -> list:
+    """The conversation with its oldest turns left out until it is at most keep_chars long: system messages and the last message always stay, and a note says what was left out."""
+    fixed = [m for m in messages if m.get("role") == "system"]
+    rest = [m for m in messages if m.get("role") != "system"]
+    size = lambda ms: sum(len(str(m.get("content", ""))) for m in ms)
+    while len(rest) > 1 and size(fixed) + size(rest) > keep_chars: rest.pop(0)
+    left = len(messages) - len(fixed) - len(rest)
+    return fixed + ([{"role": "user", "content": f"[The {left} oldest messages of this conversation were left out to fit the model's context window.]"}] if left else []) + rest
+
 async def capability(config: dict, inputs: dict, ctx) -> dict:
     """Any capability, through a role. config: {"role", "capability", "body": the request ({key} filled from inputs), "give": {name: part of the answer}}.
     Parts: text, thinking, tool_calls, result (and result.<field>), usage (and usage.<field>), seconds, job, provider and asset (where it was done). "all": true - where the role holds several assets (its binding's "also"), every one is asked and the answers are joined. While it works, what the provider reports is passed to whoever watches the run (ctx.run.emit). The binding's own body values come first, the step's over them ("options" joined key by key, so a binding's context size and a step's cache session both hold); the asset is the binding's.
@@ -31,7 +46,15 @@ async def capability(config: dict, inputs: dict, ctx) -> dict:
     async def one(b: dict, n: int) -> dict:
         p, t0 = lib.get("provider", b["provider"]), time.time()
         rid, body = f"""{ctx.run.id}.{ctx.step["id"]}""" + (f"+{n}" if n else ""), {**_body(b, config, inputs), **({"priority": ctx.run.meta["priority"]} if ctx.run.meta.get("priority") else {})}   # a run started with priority: the machine closes what stands in its way as soon as that has finished what it is doing
-        out = await (providers.run_detached(p, config["capability"], body, rid) if config.get("detached") else providers.run(p, config["capability"], body, rid, on_event=lambda ev: ctx.run.emit(ctx.step, ev)))
+        for tries in range(4):   # a conversation that no longer fits the model's window: its oldest turns are left out and it is asked again, rather than failing the turn
+            try:
+                out = await (providers.run_detached(p, config["capability"], body, rid) if config.get("detached") else providers.run(p, config["capability"], body, rid, on_event=lambda ev: ctx.run.emit(ctx.step, ev)))
+                break
+            except providers.ProviderError as e:
+                if tries == 3 or not isinstance(body.get("messages"), list) or len(body["messages"]) < 2 or not too_long(str(e)): raise
+                win = window_of(str(e)) or int((body.get("options") or {}).get("num_ctx") or 0)
+                body = {**body, "messages": fitted(body["messages"], int((win - min(win // 4, 4096)) * 2.5) if win else sum(len(str(m.get("content", ""))) for m in body["messages"]) * 2 // 3)}
+                ctx.run.note("fit", step=ctx.step["id"], window=win, messages=len(body["messages"]), said=str(e)[:300])
         out.update(seconds=round(time.time() - t0, 3), provider=p["id"], asset=b.get("asset", ""))   # where it was done: a result kept on that machine (an encoding) names it
         ctx.run.note("work", step=ctx.step["id"], role=config["role"], capability=config["capability"], provider=p["id"], asset=b.get("asset", ""), usage=out.get("usage") or {})   # where the work was done and what the provider reported of it, kept with the run whatever the plan gives or keeps: the source of measure.py's rows
         return out

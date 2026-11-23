@@ -2,7 +2,9 @@
 An AI is treated like a person who was given access: it reads what it was let see, keeps its own notes without asking, and proposes every change to anything that is not its own. Safety and trust come from the stakes rules (proposals, masks, review), the same for any model behind it - a small local one, a large one, an outside one.
 
 A profile: {"name", "about", "owner": the portal user who grants it (its work runs for them, and it never has more than they have), "users": [others who may work with it],
-  "system": standing instructions written by a person (the AI only proposes changes to them),
+  "prompts" / "contexts": [library ids]: instruction blocks kept in the library, put before / after "system": standing instructions written by a person (the AI only proposes changes to them),
+  how its model runs: "num_ctx", "rounds", "kv_cache_type", "reply_tokens", "think", "temperature" (a run's own values stand above them),
+  what it may reach, as fields (library kind agent) or under "grants" (older profiles; a field stands above the same grant there):
   "read_first": [{"project", "file"}]: files of a shared project put before it at the start of every run (preferences, skills, house rules - shared with the person, changed by proposal),
   "grants": {
     "space": its own space (agent_spaces/<name>): notes, plans, what it thinks matters - written directly, it is the only stakeholder,
@@ -17,6 +19,14 @@ import json
 from . import agent_loop as AL
 
 GRANTS = ("space", "projects", "files", "tools", "skills", "delegate")
+RUNS = {"num_ctx": "num_ctx", "rounds": "rounds"}   # profile field -> agent config key, used where the run sets none
+OPTIONS = {"kv_cache_type": "kv_cache_type", "reply_tokens": "num_predict", "temperature": "temperature"}   # profile field -> request option, under what the run asks itself
+
+def grants(pr: dict) -> dict:
+    """What a profile grants: its fields (library kind agent), over its older "grants" object. delegate_most 0 means it may not hand work on."""
+    g = {**(pr.get("grants") or {}), **{k: pr[k] for k in ("space", "projects", "files", "tools", "skills") if pr.get(k) not in (None, "", [])}}
+    if "delegate_most" in pr: g = {k: v for k, v in g.items() if k != "delegate"} | ({"delegate": {"most": int(pr["delegate_most"]), "rounds": int(pr.get("delegate_rounds") or 30)}} if int(pr.get("delegate_most") or 0) > 0 else {})
+    return g
 
 def _lib(ctx): return ctx.director.aviary.lib
 
@@ -39,8 +49,12 @@ def prepare(cfg: dict, ctx) -> dict:
     aid = str(cfg["profile"])
     pr = _lib(ctx).get("agent", aid)
     if pr.get("owner") and owner not in (pr["owner"], *(pr.get("users") or [])): raise PermissionError(f"""the AI {aid} works for {pr["owner"]}{" and " + ", ".join(pr["users"]) if pr.get("users") else ""}, not for {owner or "work without an owner"}""")
-    g = pr.get("grants") or {}
+    g = grants(pr)
     out = {**cfg, **{k: _within(k, cfg.get(k), g.get(k)) for k in GRANTS if k in g or cfg.get(k)}, "as": f"agent:{aid}", "author": cfg.get("author") or f"agent:{aid}"}
+    out.update({to: pr[k] for k, to in RUNS.items() if pr.get(k) and not cfg.get(to)})
+    out.update({k: [*(pr.get(k) or []), *[x for x in cfg.get(k) or [] if x not in (pr.get(k) or [])]] for k in ("prompts", "contexts") if pr.get(k) or cfg.get(k)})
+    body, opts = cfg.get("body") or {}, {to: pr[k] for k, to in OPTIONS.items() if pr.get(k) not in (None, "", 0)}
+    if opts or pr.get("think"): out["body"] = {**({"think": pr["think"] == "on"} if pr.get("think") else {}), **body, "options": {**opts, **(body.get("options") or {})}}
     skills = "\n\n".join(str(_lib(ctx).get("skill", s).get("text", "")) for s in out.get("skills") or [] if _lib(ctx).has("skill", s))
     out["system"] = "\n\n".join(x for x in (str(pr.get("system") or ""), str(cfg.get("system") or ""), f"Skills:\n{skills}" if skills else "") if x)
     out["_profile"] = {"id": aid, **pr}
@@ -48,7 +62,7 @@ def prepare(cfg: dict, ctx) -> dict:
 
 class AgentTools:
     """What the AI has, said at the start and on asking (my_grants); delegate when it may hand work on. Served when the step names a profile."""
-    def __init__(self, cfg, ctx): self.cfg, self.ctx, self.pr, self.given = cfg, ctx, cfg["_profile"], 0
+    def __init__(self, cfg, ctx): self.cfg, self.ctx, self.pr, self.given = cfg, ctx, {**cfg["_profile"], "grants": grants(cfg["_profile"])}, 0
     def _have(self) -> dict: return {"you": self.cfg["as"], "name": self.pr.get("name") or self.pr["id"], "working for": self.ctx.run.meta.get("owner") or "nobody", **{k: self.cfg.get(k) for k in GRANTS if self.cfg.get(k)}}
     async def open(self) -> str:
         first = "\n\n".join(self._read_first())

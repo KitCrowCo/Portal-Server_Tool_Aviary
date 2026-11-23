@@ -18,6 +18,7 @@ class Aviary:
     def __init__(self, data: Path, shipped: list = (), on_restart: str = "ask"):
         self.data, self.lib, self.types = Path(data), Library(Path(data) / "library", shipped), dict(steps.TYPES)
         self.types["agent"], agent_loop.SPACES_DIR, code_index.INDEX_DIR = agent_loop.agent, self.data / "agent_spaces", self.data / "code_index"   # the agent loop (agent_loop.py) and where its own spaces and code maps are kept
+        agent_loop.SPACES_DIR.mkdir(parents=True, exist_ok=True)   # also the library space "agent_spaces": people open the AI members' own spaces like any other
         self.director = Director(Path(data) / "runs", self.types, lane=self._lane, on_restart=on_restart, place=self.bind)
         providers.translator = lambda tid: self.lib.get("translator", tid)
         self.director.aviary, self.bi = self, None   # bi: the portal's built-in parts (file manager, proposed-change store), set when Aviary runs inside a portal

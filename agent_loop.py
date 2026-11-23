@@ -49,7 +49,7 @@ class SpaceTools:
     async def open(self) -> str:
         self.root.mkdir(parents=True, exist_ok=True)
         f = self.root / "AGENTS.md"
-        return (f"""Instructions kept with this space, from the person who set it up:\n{f.read_text(errors="replace")[:8000]}\n\n""" if f.is_file() else "") + f"""You own a space named '{self.root.name}' (space_* tools): yours to organise, kept between runs.{" It is for your own notes only: the work itself is proposed in the Files folder." if self.beside_files else ""}"""
+        return (f"""Instructions kept with this space, from the person who set it up:\n{f.read_text(errors="replace")[:8000]}\n\n""" if f.is_file() else "") + f"""You own a space named '{self.root.name}' (space_* tools): yours to organise, kept between runs.{" It is for your own notes and drafts: the work itself goes into the Files folder as proposals - write it there directly, or propose_from_space once a draft here is ready." if self.beside_files else ""}"""
     async def tools(self) -> list: return self.catalog({})
     @staticmethod
     def catalog(cfg: dict) -> list: return [_tool("space_list", "List files in your own space.", {"path": _p("string", "folder, default the space root")}, [], read_only=True), _tool("space_read", "Read a file from your own space.", {"path": _p("string", "file path in the space")}, read_only=True), _tool("space_write", "Create or replace a file in your own space.", {"path": _p("string", "file path in the space"), "content": _p("string", "full file content")})]
@@ -118,6 +118,7 @@ class FilesTools:
         fm, self.shadow = ctx.director.aviary.space(cfg["files"])
         self.root, self.author, self.tag = Path(fm.resolve("")).resolve(), f"""agent:{cfg.get("author") or ctx.run.id}""", ctx.run.id
         self.skip = [x.strip() for x in str(_FILES_SKIP if cfg.get("files_skip") is None else cfg["files_skip"]).split(",") if x.strip()]
+        self.own = (SPACES_DIR / Path(str(cfg["space"])).name).resolve() if cfg.get("space") else None   # its own space, when it has one: what it made there can be proposed here (propose_from_space)
     def _excluded(self, rel: Path) -> bool: return any(fnmatch.fnmatch(part, pat) or fnmatch.fnmatch(str(Path(*rel.parts[:i + 1])), pat) for i, part in enumerate(rel.parts) for pat in self.skip)
     def _path(self, rel) -> Path:
         p = (self.root / str(rel or ".")).resolve()
@@ -156,6 +157,14 @@ class FilesTools:
         if e and e["status"] == "pending" and e.get("author") != self.author: raise ToolError(f"""{rel} already has a change pending review from {e.get("author") or "someone else"} - leave it, and mention what you wanted to change in finish""")
         self.shadow.stage(rel, content, author=self.author, tag=self.tag)
         return True, f"""proposed {rel} for review ({len(content.splitlines())} lines) - read_file now shows this version{self._stage_note(rel)}"""
+    def _from_space(self, src: str, dest: str) -> tuple:
+        """Files of its own space proposed here, each as propose_file would (text files; a folder brings everything under it, at the same relative paths under dest)."""
+        p = (self.own / src).resolve()
+        if p != self.own and self.own not in p.parents: raise ToolError(f"path escapes your own space: {src}")
+        if not p.exists(): raise ToolError(f"no file or folder {src} in your own space - space_list shows what is there")
+        files = [p] if p.is_file() else sorted(f for f in p.rglob("*") if f.is_file())
+        said = [self._stage(dest if p.is_file() else str(Path(dest) / f.relative_to(p)), f.read_text(errors="replace"))[1] for f in files]
+        return True, "\n".join(said) or f"{src} is an empty folder"
     def _diagnose(self, rel: str) -> tuple:
         p = self._path(rel)
         before, now = {_problem_key(x) for x in _problems(rel, p.read_text(errors="replace"))} if p.is_file() else set(), _problems(rel, self._text(rel))
@@ -176,9 +185,9 @@ class FilesTools:
         self.index = code_index.CodeIndex(self.root, self._excluded)
         st = await asyncio.to_thread(self.index.update)
         return self._guide() + f"""Files: you can read the folder '{self.root.name}' ({st["files"]} code and text files). Find your way with the code map first - search_code (words), find_symbol (a definition), references (where a name, intent, route, CSS class or element id is used), file_map (a file's sections and functions), read_symbol (one function's source) - then read only the lines you need (read_file with start / end). Change files with propose_edit (a few changed lines), replace_symbol (a whole function or class by name) and propose_file (a new file). Each change is kept as soon as you make it and waits for its owners' review; read_file shows it, and a later edit can improve it. Proposals of {" and ".join(_CHECKED)} files are checked and the result added to the reply."""
-    async def tools(self) -> list: return self.catalog({})
+    async def tools(self) -> list: return self.catalog({"own": bool(self.own)})
     @staticmethod
-    def catalog(cfg: dict) -> list: return [
+    def catalog(cfg: dict) -> list: return ([_tool("propose_from_space", "Propose files you made in your own space into this folder, for review: one file, or a folder with everything in it.", {"from": _p("string", "file or folder in your own space"), "path": _p("string", "where it goes in this folder (default: the same path)")}, ["from"])] if cfg.get("own") else []) + [
         _tool("list_files", "List files under a folder (hidden, data and generated folders are excluded).", {"path": _p("string", "folder, default the root"), "pattern": _p("string", "optional glob on the name or path, e.g. *.py")}, [], read_only=True),
         _tool("read_file", "Read a file with line numbers. Long files: read a range. Shows your proposed version when you changed the file; version 'original' shows it as it was.", {"path": _p("string", "file path"), "start": _p("integer", "first line, default 1"), "end": _p("integer", "last line, default the end"), "version": _p("string", "optional: 'original'")}, ["path"], read_only=True),
         _tool("compare", "What your proposed version of a file changed from the original, as a diff.", {"path": _p("string", "file path")}, ["path"], read_only=True),
@@ -225,6 +234,7 @@ class FilesTools:
             reports = [self._report(r) for r in ([self._rel(self._path(args["path"]))] if args.get("path") else [e["path"] for e in self.shadow.pending() if e.get("author") == self.author])]
             return all(ok for ok, _ in reports), "\n".join(t for _, t in reports) or "nothing proposed yet - give a path to check a file"
         if name == "propose_file": return self._stage(args["path"], str(args.get("content", "")))
+        if name == "propose_from_space": return self._from_space(str(args.get("from") or ""), str(args.get("path") or args.get("from") or ""))
         if name == "compare":
             rel = self._rel(self._path(args["path"]))
             if not self._mine(rel): return True, f"{rel}: no proposed change from this run"
@@ -417,10 +427,16 @@ async def _check(cfg: dict, ctx, owner: dict, summary: str, inputs: dict) -> tup
 
 # --- The step ---
 
+def _blocks(ctx, kind: str, ids) -> list:
+    """The texts of library objects of kind (prompts before the standing instructions, contexts after them), in the order named. One asked for and missing stops the run: an instruction is never left out silently."""
+    lib, ids = ctx.director.aviary.lib, [i for i in (ids if isinstance(ids, list) else [ids]) if i]
+    if missing := [i for i in ids if not lib.has(kind, i)]: raise ValueError(f"""agent: the library holds no {kind} named {", ".join(missing)}""")
+    return [str(lib.get(kind, i).get("text", "")) for i in ids]
+
 async def agent(config: dict, inputs: dict, ctx) -> dict:
     """config (each a template over the step's inputs where it is text):
       "role": the model's role; "messages": the conversation so far (an answer), or "task": the task (finish ends it); "mode": "answer" | "task" (default: task when "task" is given);
-      "system"; "tools": pipelines as tools ([id or {"pipeline", "name", "about", "fixed", "give"}]); "space": an own space's name; "files": a library space read and changed by proposal; "files_skip"; any registered toolset's own key;
+      "system"; "prompts" / "contexts": library ids whose texts go before / after it; "tools": pipelines as tools ([id or {"pipeline", "name", "about", "fixed", "give"}]); "space": an own space's name; "files": a library space read and changed by proposal; "files_skip"; any registered toolset's own key;
       "allow" / "deny": tool names; "read_only"; "rounds" (40); "result_chars" (12000); "num_ctx" (32768: the window the conversation is kept inside); "write_reminder" (8 turns without saving, 0 = never); "written": the model is also told the written call form;
       "profile": an AI's profile (agents.py: its grants, identity and standing instructions; what the config asks beyond them is refused); "check": see _check; "author": whose proposals these are in the review store (runs sharing one build on each other's); "body": more for each request; "give": {name: part}.
     Parts given: text (the answer, or finish's summary), status (answered, done, blocked, stalled, stuck, rounds, check_failed, stopped), messages, calls, rounds, open (no answer yet), notes, proposed, space."""
@@ -435,14 +451,15 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
     kept = me.dir / "agent" / f"{sid}.json"
     state = json.loads(kept.read_text()) if kept.exists() else None
     out, most, cap = {"status": "rounds", "text": ""}, int(cfg.get("rounds") or 40), int(cfg.get("result_chars") or 12000)
-    budget = (int(cfg.get("num_ctx") or 32768) - min(int(cfg.get("num_ctx") or 32768) // 4, 8192)) * 3   # about 3 characters a token; a quarter of the window (at most 8192 tokens) left for the reply
+    win, cpt, overflows = int(cfg.get("num_ctx") or 32768), 3.0, 0   # win: the context window in tokens (the setting, lowered when the program says its own is smaller); cpt: characters per token, learned from the program's own counts
+    budget = lambda: int((win - min(win // 4, 8192)) * cpt)   # in characters; a quarter of the window (at most 8192 tokens) left for the reply
     try:
         context = "\n\n".join(c for c in [await ts.open() for ts in toolsets] if c)
         offered, owner = await _route(toolsets, cfg)
         if (cfg.get("check") or {}).get("tool") and cfg["check"]["tool"] not in owner: raise RuntimeError(f"""agent: the check tool {cfg["check"]["tool"]} is not served by any toolset""")
         native_tools = [{"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["inputSchema"]}} for t in offered]
-        system = "\n\n".join(x for x in [str(cfg.get("system") or (_DEFAULT_SYSTEM if cfg["mode"] == "task" else "")), context, (_TEXT_PROTOCOL + "\n".join(json.dumps({k: t[k] for k in ("name", "description", "inputSchema")}) for t in offered)) if cfg.get("written") and offered else ""] if x)
-        if state and cfg["mode"] == "task" and state.pop("stopped", False): state["messages"].append({"role": "user", "content": _RESUME_NOTE})   # picked up after a stop: told so, once
+        system = "\n\n".join(x for x in [*_blocks(ctx, "prompt", cfg.get("prompts")), str(cfg.get("system") or (_DEFAULT_SYSTEM if cfg["mode"] == "task" else "")), *_blocks(ctx, "context", cfg.get("contexts")), context, (_TEXT_PROTOCOL + "\n".join(json.dumps({k: t[k] for k in ("name", "description", "inputSchema")}) for t in offered)) if cfg.get("written") and offered else ""] if x)
+        if state and cfg["mode"] == "task" and (state.pop("stopped", False) | bool(state.pop("ended", ""))): state["messages"].append({"role": "user", "content": _RESUME_NOTE})   # picked up after a stop, or gone on with after it ended short (more rounds, a larger window): told so, once
         state = state or {"messages": list(cfg["messages"]) if cfg["mode"] == "answer" else [{"role": "user", "content": str(cfg["task"])}], "calls": [], "round": 0, "notes": ""}
         core.notes = state.get("notes", "")
         tool_of, saving, fixed = {t["name"]: t for t in offered}, _saving(offered), len(json.dumps(native_tools))
@@ -452,9 +469,17 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
             if state["round"] >= most: out["status"] = "rounds"; break
             if me.meta.get("state") == "stopping": out["status"] = "stopped"; state["stopped"] = True; break
             n, t0 = state["round"], time.time()
-            if _compact(messages, int(budget * tight), fixed + len(system)): me.note("agent", step=sid, said="older tool results removed to fit the context window")
+            if _compact(messages, int(budget() * tight), fixed + len(system)): me.note("agent", step=sid, said="older tool results removed to fit the context window")
             sent = ([{"role": "system", "content": core.pinned(system)}] if system or core.notes else []) + [{k: v for k, v in m.items() if not k.startswith("_")} for m in messages]
-            got = await providers.run(p, "chat", {**b.get("body", {}), **cfg["body"], "model": b["asset"], "messages": sent, **({"tools": native_tools} if native_tools else {})}, f"{me.id}.{sid}.{n}", on_event=lambda ev: me.emit(ctx.step, ev))
+            options = {k: v for k, v in {**(b.get("body", {}).get("options") or {}), **(cfg["body"].get("options") or {}), **({"num_ctx": int(cfg["num_ctx"])} if cfg.get("num_ctx") else {})}.items() if v not in ("", None) and not (k == "num_predict" and int(v or 0) <= 0)}   # the window asked of the program: a machine plans the model's context for it (each of its parallel slots gets this much); an option left empty is the machine's own
+            try: got = await providers.run(p, "chat", {**b.get("body", {}), **cfg["body"], "options": options, "model": b["asset"], "messages": sent, **({"tools": native_tools} if native_tools else {})}, f"{me.id}.{sid}.{n}", on_event=lambda ev: me.emit(ctx.step, ev))
+            except providers.ProviderError as e:   # the conversation did not fit the window the model was loaded with: its real size is taken from the answer when it says, and the round asked again after compacting to it
+                if not steps.too_long(str(e)) or overflows >= 3: raise
+                overflows, win, tight = overflows + 1, min(win, steps.window_of(str(e)) or int(win * 0.7)), max(0.4, tight * 0.8)
+                me.note("agent", step=sid, said=f"the model's context window is {win} tokens where it runs: older tool results removed to fit, and the round asked again ({overflows} of 3)")
+                continue
+            overflows, u = 0, got.get("usage") or {}
+            if u.get("prompt_n"): cpt = max(1.5, min(6.0, (fixed + len(system) + sum(_size(m) for m in messages)) / (int(u["prompt_n"]) + int(u.get("cache_n") or 0))))   # tokens the program counted for what was sent, its cached part included
             me.note("work", step=sid, role=cfg["role"], capability="chat", provider=p["id"], asset=b.get("asset", ""), usage={**(got.get("usage") or {}), "seconds": round(time.time() - t0, 3)})
             text, thinking = got.get("text") or "", got.get("thinking") or ""
             if "<tool_call>" in text and _repeats(text): text = text[:text.rindex("<tool_call>")]   # a block that repeats one already written in this reply: cut there
@@ -505,6 +530,7 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
         for ts in toolsets: out.update(await ts.close(out["status"]))
         if state:
             state["notes"] = core.notes
+            if out["status"] not in ("answered", "done", "blocked", "stopped"): state["ended"] = out["status"]   # ended short of its goal: a later go on (Change, then go on) tells it where it stands
             kept.parent.mkdir(exist_ok=True)
             kept.write_text(json.dumps(state, ensure_ascii=False, default=str))
     done = {**out, "messages": [{k: v for k, v in m.items() if not k.startswith("_")} for m in (state or {}).get("messages", [])], "calls": (state or {}).get("calls", []), "rounds": (state or {}).get("round", 0), "open": out["status"] not in ("answered", "done", "blocked")}
