@@ -31,7 +31,7 @@
    "many": true,
    "default": [],
    "section": "Instructions",
-   "hint": "Prompts kept in the library, each its own block before the standing instructions. Make and change them in Tessa > Build > Prompts; one block can serve several AIs."
+   "hint": "Prompts kept in the library, each its own block before the standing instructions. Make and change them in Designer > Parts; one block can serve several AIs."
   },
   "system": {
    "label": "Standing instructions",

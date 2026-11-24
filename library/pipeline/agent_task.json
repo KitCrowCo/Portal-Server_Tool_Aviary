@@ -19,7 +19,7 @@
    "label": "Files (a library space)",
    "pick": "space",
    "default": "",
-   "hint": "A folder it reads directly and changes only by proposals, which wait in that space's review (Tessa > Review, or wherever the review panel is)."
+   "hint": "A folder it reads directly and changes only by proposals, which wait in that space's review (Tessa > Agents, or Designer > Lab)."
   },
   "space": {
    "label": "Its own space",
