@@ -441,7 +441,7 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
       "profile": an AI's profile (agents.py: its grants, identity and standing instructions; what the config asks beyond them is refused); "check": see _check; "author": whose proposals these are in the review store (runs sharing one build on each other's); "body": more for each request; "give": {name: part}.
     Parts given: text (the answer, or finish's summary), status (answered, done, blocked, stalled, stuck, rounds, check_failed, stopped), messages, calls, rounds, open (no answer yet), notes, proposed, space."""
     me, sid = ctx.run, ctx.step["id"]
-    cfg = {**{k: P.render(v, inputs) for k, v in config.items() if k not in ("give", "body")}, "body": config.get("body") or {}}
+    cfg = {**{k: P.render(v, inputs) for k, v in config.items() if k not in ("give", "body")}, "body": P.render(config.get("body") or {}, inputs)}   # the body's {inputs} filled too (a conversation's preferences: options.goals)
     cfg["mode"] = cfg.get("mode") or ("task" if cfg.get("task") else "answer")
     for f in PREPARE: cfg = f(cfg, ctx)
     b, p = steps._bound(ctx, cfg["role"])

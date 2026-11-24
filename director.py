@@ -51,6 +51,8 @@ class Run:
         have = set(self.data)
         return {**self.meta, "id": self.id, "name": self.plan.get("name", ""), "done": [s["id"] for s in self.plan["steps"] if P.mark(s) in have], "busy": sorted(self.busy), "course": P.course(self.plan, have), "unreached": P.unreached(self.plan, have)}
 
+def _named(plan: dict, k: str) -> str: return f"""{(plan.get("params") or {}).get(k, {}).get("label") or k} ({k})"""   # an input as a person sees it on a form, with its key
+
 class Director:
     def __init__(self, root: Path, types: dict, lane=None, caps: dict = None, on_restart: str = "ask", place=None):
         self.root, self.types, self.lane, self.caps, self.runs, self.held = Path(root), types, lane or (lambda run, step: None), caps or {}, {}, {}   # held: lane -> {(run id, step id)}
@@ -63,7 +65,7 @@ class Director:
     def create(self, plan: dict, inputs: dict = None, owner: str = "", priority: int = 0, rid: str = "") -> str:
         """A run of this plan, not yet started. Its inputs are kept: without them there is nothing to pick up. rid: the run's name when its maker must find it again by that name (a run made by a step of another run)."""
         inputs = P.start_keys(plan, inputs)
-        if miss := sorted(P.given(plan) - set(inputs)): raise ValueError(f"this plan needs: {miss}")
+        if miss := sorted(P.given(plan) - set(inputs)): raise ValueError(f"""this plan needs: {", ".join(_named(plan, k) for k in miss)} - set it where the run is started (a conversation: This conversation, then Use in this conversation)""")
         plan = P.expand(plan, inputs, {name: fn.verbatim for name, fn in self.types.items() if hasattr(fn, "verbatim")})
         P.check(plan, self.types)
         folder = self.root / (rid or f"""{time.strftime("%Y%m%d-%H%M%S")}-{uuid.uuid4().hex[:4]}""")

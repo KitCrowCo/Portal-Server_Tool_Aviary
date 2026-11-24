@@ -47,6 +47,29 @@
    "default": false,
    "advanced": true,
    "hint": "For a model or program without tool calling of its own."
+  },
+  "prefer": {
+   "label": "What to favour when the model is loaded",
+   "pick_from": [
+    [
+     "",
+     "the machine's own order (context, then quality, then speed)"
+    ],
+    [
+     "speed,quality,ctx",
+     "speed first"
+    ],
+    [
+     "quality,ctx,speed",
+     "quality first (full-precision context memory)"
+    ],
+    [
+     "ctx,quality,speed",
+     "the most context first"
+    ]
+   ],
+   "default": "",
+   "hint": "How the machine trades context size, context-memory precision and speed when it loads the model for this conversation. It takes effect when the model is next loaded (a model already loaded for other work is used as it is)."
   }
  },
  "steps": [
@@ -58,7 +81,8 @@
     "profile",
     "rounds",
     "num_ctx",
-    "written"
+    "written",
+    "prefer"
    ],
    "gives": [
     "text",
@@ -79,6 +103,11 @@
      "calls": "calls",
      "rounds_used": "rounds",
      "open": "open"
+    },
+    "body": {
+     "options": {
+      "goals": "{prefer}"
+     }
     }
    }
   }

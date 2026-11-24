@@ -1,6 +1,6 @@
 {
  "name": "Check a picture",
- "group": "image",
+ "group": "images",
  "read_only": true,
  "objective": "A model that can see looks at a picture against what was asked (and the pose it was to follow) and answers: how well it matches, each difference that matters, and changes to the prompt or settings that would close them. For a person or an AI deciding whether to keep a picture or make it again.",
  "roles": {

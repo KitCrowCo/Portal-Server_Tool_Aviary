@@ -81,6 +81,29 @@
    "type": "integer",
    "default": "",
    "hint": "How much of the conversation the model holds at once. Empty: the machine's own plan for the model (with several requests at once, each gets a share of its window, so it can be small). Set it (e.g. 32768) to have the machine plan the model with this much per request; the oldest turns are left out, with a note, once the conversation is longer."
+  },
+  "prefer": {
+   "label": "What to favour when the model is loaded",
+   "pick_from": [
+    [
+     "",
+     "the machine's own order (context, then quality, then speed)"
+    ],
+    [
+     "speed,quality,ctx",
+     "speed first"
+    ],
+    [
+     "quality,ctx,speed",
+     "quality first (full-precision context memory)"
+    ],
+    [
+     "ctx,quality,speed",
+     "the most context first"
+    ]
+   ],
+   "default": "",
+   "hint": "How the machine trades context size, context-memory precision and speed when it loads the model for this conversation. It takes effect when the model is next loaded (a model already loaded for other work is used as it is)."
   }
  },
  "steps": [
@@ -257,7 +280,8 @@
    "needs": [
     "framed",
     "session",
-    "num_ctx"
+    "num_ctx",
+    "prefer"
    ],
    "gives": [
     "text",
@@ -272,7 +296,8 @@
      "think": "{think}",
      "options": {
       "cache_session": "{session}",
-      "num_ctx": "{num_ctx}"
+      "num_ctx": "{num_ctx}",
+      "goals": "{prefer}"
      }
     },
     "give": {

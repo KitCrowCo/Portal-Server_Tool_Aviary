@@ -19,6 +19,8 @@ The agent loop reads profiles through PREPARE and serves the toolset "agent" (wh
 import json, time, asyncio
 from . import agent_loop as AL, steps
 
+def _may_use(pr: dict, who: str) -> bool: return not pr.get("owner") or who in (pr["owner"], *(pr.get("users") or [])) or "*" in (pr.get("users") or [])   # works for no one person, or for this one, or for everyone ("*")
+
 GRANTS = ("space", "projects", "files", "tools", "skills", "delegate", "background")
 RUNS = {"num_ctx": "num_ctx", "rounds": "rounds"}   # profile field -> agent config key, used where the run sets none
 OPTIONS = {"kv_cache_type": "kv_cache_type", "reply_tokens": "num_predict", "temperature": "temperature"}   # profile field -> request option, under what the run asks itself
@@ -45,12 +47,12 @@ def prepare(cfg: dict, ctx) -> dict:
     if "profile" not in cfg: return cfg
     owner = str(ctx.run.meta.get("owner") or "")
     if not cfg["profile"]:   # a pipeline that takes a profile but was given none: the one AI this person may work with, else ask
-        mine = [x["id"] for x in _lib(ctx).list("agent") if not x.get("owner") or owner in (x["owner"], *(x.get("users") or []))]
+        mine = [x["id"] for x in _lib(ctx).list("agent") if _may_use(x, owner)]
         if len(mine) != 1: raise ValueError(f"""choose which AI works here (its profile){": " + ", ".join(mine) if mine else ": there is none yet (library kind agent)"}""")
         cfg = {**cfg, "profile": mine[0]}
     aid = str(cfg["profile"])
     pr = _lib(ctx).get("agent", aid)
-    if pr.get("owner") and owner not in (pr["owner"], *(pr.get("users") or [])): raise PermissionError(f"""the AI {aid} works for {pr["owner"]}{" and " + ", ".join(pr["users"]) if pr.get("users") else ""}, not for {owner or "work without an owner"}""")
+    if not _may_use(pr, owner): raise PermissionError(f"""the AI {aid} works for {pr["owner"]}{" and " + ", ".join(pr["users"]) if pr.get("users") else ""}, not for {owner or "work without an owner"}""")
     g = grants(pr)
     out = {**cfg, **{k: _within(k, cfg.get(k), g.get(k)) for k in GRANTS if k in g or cfg.get(k)}, "as": f"agent:{aid}", "author": cfg.get("author") or f"agent:{aid}"}
     out.update({to: pr[k] for k, to in RUNS.items() if pr.get(k) and not cfg.get(to)})

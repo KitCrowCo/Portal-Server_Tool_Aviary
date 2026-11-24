@@ -44,6 +44,7 @@ class Aviary:
             if need.get("optional") and not cands and not pin: bound[role] = None
             else: bound[role] = await roles.place(self.lib, role, need, cands, pin, roles.facts(need, start, run.meta.get("case")), owner=run.meta.get("owner", ""))
             self.director.caps.update({x["lane"]: await self._streams(x) for x in ((bound[role], *bound[role].get("also", [])) if bound[role] else ())})
+            if bound[role]: run.note("placed", role=role, provider=bound[role]["provider"], asset=bound[role]["asset"], fits=bound[role]["fits"], will=bound[role].get("will", ""), need_gb=bound[role].get("need_gb"), pinned=bound[role].get("pinned", False))   # what was chosen for the role and what its machine said it would take, shown beside the run
         run.meta["bound"] = bound
 
     async def _streams(self, x: dict) -> int:

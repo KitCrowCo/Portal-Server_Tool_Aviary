@@ -14,12 +14,14 @@
   "owner": {
    "label": "Works for",
    "pick_user": true,
+   "empty": "(whoever works with it - anyone in the portal)",
    "section": "Who",
-   "hint": "Its work runs on this person's behalf and never reaches more than they may. Only they (and the people below) may work with it."
+   "hint": "Its work runs on this person's behalf and never reaches more than they may. Only they (and the people below) may work with it. None: it works for whoever uses it, with that person's reach."
   },
   "users": {
    "label": "Others who may work with it",
    "pick_users": true,
+   "everyone": true,
    "default": [],
    "section": "Who"
   },
