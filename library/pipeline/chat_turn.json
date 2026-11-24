@@ -29,6 +29,42 @@
    "label": "Conversation so far",
    "type": "list"
   },
+  "num_ctx": {
+   "label": "Context window (tokens)",
+   "type": "integer",
+   "default": "",
+   "hint": "How much of the conversation the model holds, per request. Empty: the machine's own plan for the model (with several requests at once, each gets a share of its window, so it can be small). Set (e.g. 32768): exactly this window - the machine plans everything else around it and starts the model with it even when its estimate says it does not fit (the run then shows that, and the load decides). The oldest turns are left out, with a note, once the conversation is longer."
+  },
+  "at_once": {
+   "label": "Requests at once on its server",
+   "type": "integer",
+   "default": "",
+   "advanced": true,
+   "hint": "With a context window set: how many requests the model's server takes at once, each with that window (empty: 1, so this conversation has the server to itself). Without one, the machine's own setting (llama.parallel) holds."
+  },
+  "prefer": {
+   "label": "What to favour when the model is loaded",
+   "pick_from": [
+    [
+     "",
+     "the machine's own order (context, then quality, then speed)"
+    ],
+    [
+     "speed,quality,ctx",
+     "speed first"
+    ],
+    [
+     "quality,ctx,speed",
+     "quality first (full-precision context memory)"
+    ],
+    [
+     "ctx,quality,speed",
+     "the most context first"
+    ]
+   ],
+   "default": "",
+   "hint": "How the machine trades context size, context-memory precision and speed when it loads the model for this conversation. It takes effect when the model is next loaded (a model already loaded for other work is used as it is)."
+  },
   "prompt": {
    "label": "Prompt",
    "pick": "prompt",
@@ -75,35 +111,6 @@
    "label": "Language to translate pictures' text into",
    "default": "English",
    "advanced": true
-  },
-  "num_ctx": {
-   "label": "Context window (tokens)",
-   "type": "integer",
-   "default": "",
-   "hint": "How much of the conversation the model holds at once. Empty: the machine's own plan for the model (with several requests at once, each gets a share of its window, so it can be small). Set it (e.g. 32768) to have the machine plan the model with this much per request; the oldest turns are left out, with a note, once the conversation is longer."
-  },
-  "prefer": {
-   "label": "What to favour when the model is loaded",
-   "pick_from": [
-    [
-     "",
-     "the machine's own order (context, then quality, then speed)"
-    ],
-    [
-     "speed,quality,ctx",
-     "speed first"
-    ],
-    [
-     "quality,ctx,speed",
-     "quality first (full-precision context memory)"
-    ],
-    [
-     "ctx,quality,speed",
-     "the most context first"
-    ]
-   ],
-   "default": "",
-   "hint": "How the machine trades context size, context-memory precision and speed when it loads the model for this conversation. It takes effect when the model is next loaded (a model already loaded for other work is used as it is)."
   }
  },
  "steps": [
@@ -281,7 +288,8 @@
     "framed",
     "session",
     "num_ctx",
-    "prefer"
+    "prefer",
+    "at_once"
    ],
    "gives": [
     "text",
@@ -297,8 +305,12 @@
      "options": {
       "cache_session": "{session}",
       "num_ctx": "{num_ctx}",
-      "goals": "{prefer}"
-     }
+      "goals": "{prefer}",
+      "parallel": "{at_once}"
+     },
+     "firm": [
+      "num_ctx"
+     ]
     },
     "give": {
      "text": "text",

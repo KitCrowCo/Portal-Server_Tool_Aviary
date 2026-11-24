@@ -34,13 +34,22 @@ ANY = {"id": "*", "name": "anything that fits", "members": ["*|*"]}   # the pool
 
 CAN = ("yes", "wait")   # a machine's plan that needs nothing changed: it starts the work at once, or holds it until its own work in progress ends and then makes room by itself
 def pl_wait(pl: dict) -> bool: return pl.get("fits") == "wait"   # among machines that can, one that starts at once goes before one that waits
+def _short(pl: dict) -> float: return float(pl.get("need_gb") or 0) - float((pl.get("have") or {}).get("free_if_alone_gb") or 0)   # how far an estimate says a machine is from holding it, everything else stopped
+
+def _try(c: dict, p: dict, asset: str, pl: dict, **more) -> dict:
+    """A machine's plan said no (or only if changed), from an estimate: the work is sent anyway - the real load decides, and fails with its own reason if it cannot. The plan's verdict goes with it as a warning, on the run and in the trace."""
+    return {**c, "provider": p["id"], "asset": asset, "fits": "try", "will": f"Tried although its plan says it does not fit as set - the load decides. {_verdict(p, pl)}", "need_gb": pl.get("need_gb"), "lane": f"""{p["id"]}/{asset}""", **more}
 
 async def _from_pool(lib, caps: list, c: dict, pool: dict, found: list) -> dict:
     """A pool's member for the role: of those offered that fit as things stand, one already running first, then the fastest as measured (or estimated) in the resources, then the pool's own order; a pool that says "prefer": "listed" keeps its own order alone."""
     opts = sorted(((p, n) for p, names in found for n in names), key=lambda o: access.rank(pool, o[0]["id"], o[1]))[:24]
     plans = await asyncio.gather(*(providers.ask(p, "plan", body={"capability": caps[0], "model": n, "want": c.get("body") or {}}) for p, n in opts), return_exceptions=True) if caps else [{"fits": "yes"}] * len(opts)
     fit = sorted((i for i, pl in enumerate(plans) if isinstance(pl, dict) and pl.get("fits") in CAN), key=lambda i: (pl_wait(plans[i]), pool.get("prefer", "running") == "running" and not plans[i].get("running"), pool.get("prefer") != "listed" and -SPEED(opts[i][1], opts[i][0]["id"]), i))
-    if not fit: raise ValueError(f"""nothing in the pool {pool.get("name") or pool["id"]} fits as things are: """ + "; ".join(f"""{n} on {p.get("name") or p["id"]}: {pl.get("will", "") if isinstance(pl, dict) else pl}""" for (p, n), pl in zip(opts, plans)))
+    if not fit:
+        near = sorted((i for i, pl in enumerate(plans) if isinstance(pl, dict)), key=lambda i: (_short(plans[i]), i))   # nothing fits by its plan: the one nearest to fitting is tried
+        if not near: raise ValueError(f"""nothing in the pool {pool.get("name") or pool["id"]} answered: """ + "; ".join(f"""{n} on {p.get("name") or p["id"]}: {pl}""" for (p, n), pl in zip(opts, plans)))
+        (p, n), pl = opts[near[0]], plans[near[0]]
+        return _try(c, p, n, pl, running=False, speed=SPEED(n, p["id"]), chosen_from=[f"""{q.get("name") or q["id"]}: {m}""" for q, m in opts], fit_count=0)
     (p, n), pl = opts[fit[0]], plans[fit[0]]
     return {**c, "provider": p["id"], "asset": n, "fits": pl["fits"], "will": pl.get("will", ""), "need_gb": pl.get("need_gb"), "lane": f"""{p["id"]}/{n}""", "running": bool(pl.get("running")), "speed": SPEED(n, p["id"]), "chosen_from": [f"""{q.get("name") or q["id"]}: {m}""" for q, m in opts], "fit_count": len(fit)}
 
@@ -65,7 +74,8 @@ async def _fit(lib, caps: list, c: dict, owner: str = "") -> dict:
         plans.append((p, pl))
         if pl["fits"] == "yes": return {**c, "provider": p["id"], "asset": asset, "fits": "yes", "will": pl.get("will", ""), "need_gb": pl.get("need_gb"), "lane": f"""{p["id"]}/{asset}"""}
     if (later := next(((p, pl) for p, pl in plans if pl["fits"] == "wait"), None)): return {**c, "provider": later[0]["id"], "asset": asset, "fits": "wait", "will": later[1].get("will", ""), "lane": f"""{later[0]["id"]}/{asset}"""}   # none can start it at once; this one gets there by itself when its work in progress ends
-    raise ValueError(f"""{asset} fits on none of the {len(plans)} machine(s) that have it: """ + " | ".join(_verdict(p, pl) for p, pl in plans))
+    p, pl = min(plans, key=lambda x: _short(x[1]))   # none fits by its plan: the machine nearest to fitting is tried
+    return _try(c, p, asset, pl)
 
 def _verdict(p: dict, pl: dict) -> str:
     """One machine's answer in full: what it says it would need, what it has, and the ways it offers (each with the setting it changes)."""
@@ -73,6 +83,7 @@ def _verdict(p: dict, pl: dict) -> str:
     room = f""" It would need about {pl["need_gb"]} GB; free now {h.get("free_gb")} GB, {h.get("free_if_alone_gb")} GB if everything else stopped (of {h.get("ram_total_gb")} GB, {h.get("reserve_gb")} GB kept for the system).""" if pl.get("need_gb") is not None else ""
     plan = pl.get("needs") or {}
     how = (f""" Its parts ({plan.get("source", "estimated")}): {", ".join(f"{k} {v} GB" for k, v in plan["parts"].items())}.""" if plan.get("parts") else f""" ({plan.get("source")})""" if plan.get("source") else "") + "".join(f" {n}" for n in plan.get("notes") or [])   # the node's own breakdown (weights, KV for the context it planned, buffers), so a figure that looks wrong can be traced
+    how += "".join(f" {x}" for x in [plan.get("loads_as") or "", plan.get("checked") or "", *(f"Could load: {c['label']}." for c in plan.get("choices") or [])] if x)   # what the program's own planner weighed (context and KV cache type for llama), and whether its estimate was checked against a real load
     said = "; ".join(w["label"] + (" (setting " + ", ".join(f"{k} = {v}" for k, v in w["set"].items()) + ")" if w.get("set") else "") for w in ways) or "none"   # each way with the setting it changes: Settings > Machines > Its settings
     return f"""{p.get("name") or p["id"]}: {pl.get("will", "")}{room}{how} Ways: {said}"""
 
@@ -86,12 +97,17 @@ async def place(lib, role: str, need: dict, cands: list, pin: dict = None, case:
     if pin:
         try: return {**await _fit_all(lib, caps, pin, owner), "pinned": True, "passed": []}
         except ValueError as e: raise ValueError(f"role {role!r} is pinned to {pin.get('asset')}: {e}")
-    passed = []
+    passed, tried = [], None
     for c in cands or [{"pool": "*"}]:   # nothing said for the role: placement over everything that can do it (D-01); a profile's candidates only narrow it
         if not holds(c.get("when", ""), case or {}):
             passed.append({"asset": c.get("asset", ""), "why": f"""not its case ({c["when"]})"""})
             continue
-        try: return {**await _fit_all(lib, caps, c, owner), "pinned": False, "passed": passed}
-        except ValueError as e: passed.append({"asset": c.get("asset") or c.get("pool", ""), "why": str(e)})
+        try: got = await _fit_all(lib, caps, c, owner)
+        except ValueError as e:
+            passed.append({"asset": c.get("asset") or c.get("pool", ""), "why": str(e)})
+            continue
+        if got["fits"] != "try" and all(a["fits"] != "try" for a in got.get("also", [])): return {**got, "pinned": False, "passed": passed}
+        tried = tried or got   # a later candidate that fits by its plan is taken first; this one is sent only when none does
+    if tried: return {**tried, "pinned": False, "passed": passed}
     why = "; ".join((x["asset"] + ": " if x["asset"] else "") + x["why"] for x in passed)
     raise ValueError(f"""role `{role}` ({", ".join(f"`{c}`" for c in caps)}) is not filled: {why}""")
