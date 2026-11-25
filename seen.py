@@ -11,6 +11,7 @@ SAVE_S = 2.0   # answers are written to disk at most this often
 class Seen:
     def __init__(self, path: Path):
         self.path, self.tasks, self.saved, self.later = path, {}, 0.0, None
+        self.listeners = []   # fn(key, before, after) after each ask: before {"value", "error"} as kept until then, after the entry now - a module tells the pages showing what changed (Corvid machines.seen_said)
         self.rows = json.loads(path.read_text()) if path.exists() else {}   # key -> {"value", "t" (answered), "asked", "error", "away"}
 
     def get(self, key: str, ask, fresh_s: float = 15.0) -> dict:
@@ -29,11 +30,12 @@ class Seen:
 
     async def _ask(self, key: str, ask):
         r = self.rows.setdefault(key, {"value": None, "t": 0.0, "asked": 0.0, "error": "", "away": False})
-        r["asked"] = time.time()
+        r["asked"], before = time.time(), {"value": r.get("value"), "error": r.get("error", "")}
         TRY_ANYWAY.set(True)   # in this background task only: a machine marked down is tried too, so one back up is seen
         try: r.update(value=await ask(), t=time.time(), error="", away=False, misses=0, missed_since=0.0)
         except Exception as e: r.update(error=str(e)[:2000], away=type(e).__name__ == "Unreachable", misses=r.get("misses", 0) + 1, missed_since=r.get("missed_since") or time.time())   # the last answer stays, marked by its age and why it is not newer
         self._save()
+        for fn in self.listeners: fn(key, before, r)
 
     def _save(self, later: bool = False):
         """At most once every SAVE_S; one held back is written when that time has passed."""

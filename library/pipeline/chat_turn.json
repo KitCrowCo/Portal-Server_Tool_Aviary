@@ -65,23 +65,64 @@
    "default": "",
    "hint": "How the machine trades context size, context-memory precision and speed when it loads the model for this conversation. It takes effect when the model is next loaded (a model already loaded for other work is used as it is)."
   },
+  "kv_type": {
+   "label": "Context memory precision (KV cache)",
+   "pick_from": [
+    [
+     "",
+     "the machine's choice (by what to favour)"
+    ],
+    [
+     "f16",
+     "f16 - full precision, the most memory"
+    ],
+    [
+     "q8_0",
+     "q8_0 - about half, near-lossless"
+    ],
+    [
+     "q5_1",
+     "q5_1"
+    ],
+    [
+     "q5_0",
+     "q5_0"
+    ],
+    [
+     "q4_1",
+     "q4_1"
+    ],
+    [
+     "iq4_nl",
+     "iq4_nl"
+    ],
+    [
+     "q4_0",
+     "q4_0 - about a quarter, the most loss"
+    ]
+   ],
+   "default": "",
+   "advanced": true,
+   "hint": "How precisely the model's context memory (the KV cache) is kept: lower precision holds a longer context in the same memory, with some loss of quality. Set: used exactly, the machine plans everything else around it (it needs flash attention, which the machine turns on). Some GPUs give wrong output with q4 types (the machine's own rules say which); empty lets the machine choose. Takes effect when the model is next loaded."
+  },
   "prompt": {
-   "label": "Prompt",
+   "label": "System prompt, part 1: a kept prompt",
    "pick": "prompt",
    "default": "",
-   "hint": "A prompt kept in the library, put before the standing instructions."
+   "hint": "The system prompt is the one message (role \"system\") the model is sent first with every turn, before the conversation; it is not a message of the conversation and is sent again each turn. It is made of three parts, in this order: 1. this prompt, kept in the library (Prompts); 2. the contexts; 3. the instructions below. What the model was actually sent: the button What the model was sent last, below these settings."
   },
   "contexts": {
-   "label": "Contexts",
+   "label": "System prompt, part 2: contexts",
    "pick": "context",
    "many": true,
    "default": [],
-   "hint": "Contexts kept in the library, added after the prompt."
+   "hint": "Background texts kept in the library (Contexts), added to the system prompt after the kept prompt, one after another. Elsewhere these are often called a system message, a persona, or context."
   },
   "system": {
-   "label": "Standing instructions",
+   "label": "System prompt, part 3: this conversation's instructions",
    "default": "",
-   "type": "long"
+   "type": "long",
+   "hint": "Written here, added at the end of the system prompt. Elsewhere called the system prompt or custom instructions. The conversation itself (your messages, role \"user\"; the answers, role \"assistant\") follows the system prompt."
   },
   "think": {
    "label": "Thinking",
@@ -90,18 +131,42 @@
   },
   "effort": {
    "label": "Reasoning effort",
-   "choices": [
-    "",
-    "none",
-    "minimal",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max"
-   ],
    "default": "",
-   "hint": "For models whose chat template takes a level (Inkling 2, gpt-oss): how much it thinks before answering. Empty: the template's own default. Sent beside Thinking; a model whose template does not read it ignores it."
+   "hint": "For models whose chat template takes a level (gpt-oss: low, medium, high; Inkling 2 and others name their own): how much the model reasons before answering. A level a template does not know is ignored by most templates. Sent beside Thinking.",
+   "pick_from": [
+    [
+     "",
+     "the model's own (its template's default)"
+    ],
+    [
+     "low",
+     "low"
+    ],
+    [
+     "medium",
+     "medium"
+    ],
+    [
+     "high",
+     "high"
+    ],
+    [
+     "none",
+     "none (some templates)"
+    ],
+    [
+     "minimal",
+     "minimal (some templates)"
+    ],
+    [
+     "xhigh",
+     "extra high (some templates)"
+    ],
+    [
+     "max",
+     "max (some templates)"
+    ]
+   ]
   },
   "session": {
    "label": "Cache session",
@@ -304,7 +369,8 @@
     "session",
     "num_ctx",
     "prefer",
-    "at_once"
+    "at_once",
+    "kv_type"
    ],
    "gives": [
     "text",
@@ -318,14 +384,16 @@
      "messages": "{framed}",
      "think": "{think}",
      "firm": [
-      "num_ctx"
+      "num_ctx",
+      "kv_cache_type"
      ],
      "reasoning_effort": "{effort}",
      "options": {
       "cache_session": "{session}",
       "num_ctx": "{num_ctx}",
       "goals": "{prefer}",
-      "parallel": "{at_once}"
+      "parallel": "{at_once}",
+      "kv_cache_type": "{kv_type}"
      }
     },
     "give": {
