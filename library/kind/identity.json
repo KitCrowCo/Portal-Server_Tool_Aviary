@@ -30,6 +30,12 @@
    "default": true,
    "hint": "On: talking with someone who is not a primary user, it is given only that person's part of its stream. Off: it is given all of it and decides itself what to share, as any user would."
   },
+  "show_last": {
+   "label": "Messages of its stream shown on the page",
+   "type": "integer",
+   "default": 200,
+   "hint": "Only the drawing: the stream keeps everything, and what a turn is given is set above."
+  },
   "memory": {
    "label": "Its long-term memory (knowledge group)",
    "hint": "The knowledge group that holds what it keeps between conversations. Stored here; read by pipelines that take a memory group."

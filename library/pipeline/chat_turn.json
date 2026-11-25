@@ -88,6 +88,21 @@
    "type": "boolean",
    "default": false
   },
+  "effort": {
+   "label": "Reasoning effort",
+   "choices": [
+    "",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "default": "",
+   "hint": "For models whose chat template takes a level (Inkling 2, gpt-oss): how much it thinks before answering. Empty: the template's own default. Sent beside Thinking; a model whose template does not read it ignores it."
+  },
   "session": {
    "label": "Cache session",
    "default": "",
@@ -302,15 +317,16 @@
     "body": {
      "messages": "{framed}",
      "think": "{think}",
+     "firm": [
+      "num_ctx"
+     ],
+     "reasoning_effort": "{effort}",
      "options": {
       "cache_session": "{session}",
       "num_ctx": "{num_ctx}",
       "goals": "{prefer}",
       "parallel": "{at_once}"
-     },
-     "firm": [
-      "num_ctx"
-     ]
+     }
     },
     "give": {
      "text": "text",
