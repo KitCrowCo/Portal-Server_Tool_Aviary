@@ -10,6 +10,7 @@ class Unreachable(ProviderError): """Nothing answered at its address: off, aslee
 
 DOWN: dict = {}   # provider id -> (time, why, wait s): ones that did not answer; asked again only after wait, which doubles while it stays silent (DOWN_S up to DOWN_MAX_S), so an asleep or far-away machine does not slow every page and placement
 DOWN_S, DOWN_MAX_S = 20.0, 300.0
+READ_IDLE_S = 1800.0   # a translated server's longest silence during work, unless its provider ("read_timeout_s") or translator says otherwise
 
 TRY_ANYWAY = contextvars.ContextVar("try_anyway", default=False)   # set by a question asked in the background (seen.py), which holds up nothing and so tries a machine marked down as well: that is how one back up is noticed
 
@@ -194,7 +195,7 @@ async def _tr_run(p: dict, tr: dict, capability: str, body: dict, out: dict, on_
         if w.get("usage") and (not w.get("done") or _take(d, w["done"])): out["usage"].update({k: _take(d, x) for k, x in w["usage"].items() if _take(d, x) is not None})
         if "result" in w: out["result"] = _take(d, w["result"])
     try:
-        async with _client(p, None, 60.0) as c:
+        async with _client(p, float(p.get("read_timeout_s") or tr.get("read_timeout_s") or READ_IDLE_S), 60.0) as c:   # the longest silence allowed (between pieces of a stream, or before a whole answer): a server that went quiet fails with that said, instead of holding the run forever
             if not w.get("stream"):
                 path, method = re.sub(r"\{(\w+)\}", lambda m: urllib.parse.quote(str(req.get(m.group(1), "")), safe=""), w["path"]), w.get("method", "POST").upper()
                 r = await c.request(method, p["url"] + path, headers=_head(p), **({} if method == "GET" else {"json": _fill(w.get("body") or {}, req)}))

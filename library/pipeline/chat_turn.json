@@ -127,7 +127,8 @@
   "think": {
    "label": "Thinking",
    "type": "boolean",
-   "default": false
+   "default": true,
+   "hint": "Lets a model that can reason do so before it answers (Qwen3, DeepSeek, gpt-oss, Inkling ...: its template's thinking switch); the reasoning is shown folded above the answer and is not part of what later turns are sent. Off: the model answers at once (quicker, often less careful). A model that cannot reason ignores it. The chat's Think box shows and changes this for each message."
   },
   "effort": {
    "label": "Reasoning effort",

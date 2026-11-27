@@ -194,7 +194,10 @@ class Resources:
             to = f["to"]
             t = await providers.machine(dst, "POST", "/files/ticket", {"location": to["location"], "under": to["path"].rsplit("/", 1)[0] if "/" in to["path"] else to["path"], "seconds": 6 * 3600}, timeout=10.0)
             note(f"""sending {f["path"].rsplit("/", 1)[-1]} ({f["size"] / 1e9:.1f} GB) to {to["location"]}/{to["path"]}""")
-            await providers.machine(src, "POST", "/files/send", {"from": {"location": f["location"], "path": f["path"]}, "to": {"url": dst["url"], "ticket": t["ticket"], "location": to["location"], "path": to["path"]}}, timeout=24 * 3600.0)
+            try: await providers.machine(src, "POST", "/files/send", {"from": {"location": f["location"], "path": f["path"]}, "to": {"url": dst["url"], "ticket": t["ticket"], "location": to["location"], "path": to["path"]}}, timeout=24 * 3600.0)
+            except providers.ProviderError as e:
+                if f is w["files"][0] or "exists" not in str(e): raise
+                note(f"""{to["path"]} is there already: kept as it is (a file the model shares, such as a vision projector another quantization of it brought)""")   # nothing is replaced
         await self._sync_one(dst)
         here = [c for c in self.copies(mid) if c["grp"] == dst["id"]]
         note(f"""arrived: {"the same model (size and header agree)" if here else "a file arrived but it does not read as the same model - check it before removing anything"}""")
