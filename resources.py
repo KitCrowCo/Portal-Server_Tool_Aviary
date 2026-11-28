@@ -248,10 +248,12 @@ class Resources:
     async def test_model(self, p: dict, name: str, mid: str, rounds: int = 2) -> dict:
         """A model's prefill and decode speed and time to first token on one machine, from its own figures. Cold against warm: whether it was already loaded is asked first; the first round's whole time is kept as cold_s (not loaded before) or first_s (it was), the later rounds' as warm_s, and their difference as load_s when it started cold."""
         got, s, wall = [], f"""{mid}@{p["id"]}""", []
-        cold, watts = not any(x.get("model") == name for x in await self._running(p)), []
-        async def sample():   # the machine's draw once a second while a warm round runs
+        cold, watts, wall_w = not any(x.get("model") == name for x in await self._running(p)), [], []
+        async def sample():   # the machine's draw once a second while a warm round runs: its chip's sensors, and at the wall when it has an outlet meter
             while True:
-                if (w := await self._power(p)) is not None: watts.append(w)
+                now = ((await providers.machine(p, "GET", "/node", timeout=10.0)).get("now") or {})
+                if now.get("power_w"): watts.append(sum(now["power_w"].values()))
+                if now.get("outlet_w") is not None: wall_w.append(now["outlet_w"])
                 await asyncio.sleep(1.0)
         for i in range(rounds):
             t0 = time.time()
@@ -270,17 +272,15 @@ class Resources:
             if watts and (u := got[-1] if got else {}).get("gen_n"):
                 self.measure(s, "power_w_busy", sum(watts) / len(watts), "W (its own sensors, while answering)")
                 self.measure(s, "joules_per_token", sum(watts) / len(watts) * wall[-1] / ((u.get("gen_n") or 0) + (u.get("prompt_n") or 0) or 1), "J per token read or written (its own sensors: the chip, not the outlet)")
+            if wall_w and (u := got[-1] if got else {}).get("gen_n"):
+                self.measure(s, "power_w_busy_wall", sum(wall_w) / len(wall_w), "W at the wall (its outlet meter, while answering)")
+                self.measure(s, "joules_per_token_wall", sum(wall_w) / len(wall_w) * wall[-1] / ((u.get("gen_n") or 0) + (u.get("prompt_n") or 0) or 1), "J per token read or written, at the wall (the whole machine: what the electricity bill sees)")
         await self._loaded(p, name, s)
         for u in got:
             if u.get("gen_ms") and u.get("gen_n"): self.measure(s, "decode_tps", u["gen_n"] / u["gen_ms"] * 1000, "tokens/s")
             if u.get("prompt_ms") and u.get("prompt_n"): self.measure(s, "prefill_tps", u["prompt_n"] / u["prompt_ms"] * 1000, "tokens/s")
             if u.get("ttft_ms"): self.measure(s, "ttft_s", u["ttft_ms"] / 1000, "s")
         return {s: {k: v["measured"] for k, v in self.figures(s).get(s, {}).items()}}
-
-    async def _power(self, p: dict) -> float:
-        """What the machine's own sensors say it draws now (watts, summed over its sensors; GET /node "now"); None when it has none (or is an older node)."""
-        w = ((await providers.machine(p, "GET", "/node", timeout=10.0)).get("now") or {}).get("power_w") or {}
-        return round(sum(w.values()), 1) if w else None
 
     async def _running(self, p: dict) -> list:
         """The machine's programs that are up now, each with the model it holds (its own account, GET /node)."""
@@ -297,7 +297,10 @@ class Resources:
     async def test_machine(self, p: dict) -> dict:
         """The machine's own speed test (processor, memory, the models place's disk), as measurements of its parts."""
         sp, g = await providers.machine(p, "POST", "/node/speed", timeout=300.0), p["id"]
-        if not await self._running(p) and (w := await self._power(p)) is not None: self.measure(f"{g}/cpu", "power_w_idle", w, "W (its own sensors, nothing loaded)")   # at rest only when no program is up
+        if not await self._running(p):   # at rest only when no program is up
+            now = (await providers.machine(p, "GET", "/node", timeout=10.0)).get("now") or {}
+            if now.get("power_w"): self.measure(f"{g}/cpu", "power_w_idle", round(sum(now["power_w"].values()), 1), "W (its own sensors, nothing loaded)")
+            if now.get("outlet_w") is not None: self.measure(f"{g}/cpu", "power_w_idle_wall", now["outlet_w"], "W at the wall (its outlet meter, nothing loaded)")
         busy = (sp.get("during") or {}).get("jobs")   # work running there while it measured shares the processor and the memory bus: such a test reads low
         for k, v in sp.items():
             if k in ("sig", "t", "during") or not v: continue

@@ -74,12 +74,27 @@ async def server_do(p: dict, verb: str, model: str, timeout: float = 60.0) -> di
     if not spec: _fail(p, f"""it speaks {p.get("speaks") or "the node contract"}, which describes no "{verb}" here: that is done on the server itself""")
     return await _foreign(p, spec.get("method", "POST"), spec["path"], {k: v.replace("{model}", model) if isinstance(v, str) else v for k, v in (spec.get("body") or {}).items()}, timeout)
 
+SAID = {}   # (provider, model, its version) -> the capabilities its server says it has (None: it says nothing), asked once per version of a model
+
+async def _said(p: dict, a: dict, x: dict, name: str):
+    """What the server itself says one model can do, when the translator describes how to ask ("ask": {"method", "path", "body" ({model} filled in), "list": dotted path of its words, "as": {its word: [capabilities]}, "key": dotted path of the entry's version}); None when it says nothing (an older server, or not described)."""
+    if not (q := a.get("ask")): return None
+    k = (p["id"], name, _dig(x, q.get("key", "digest")))
+    if k not in SAID:
+        try: got = _dig(await _foreign(p, q.get("method", "POST"), q["path"], {kk: v.replace("{model}", name) if isinstance(v, str) else v for kk, v in (q.get("body") or {}).items()}, 15.0), q["list"])
+        except ProviderError: return None   # not kept: asked again with the next listing
+        SAID[k] = sorted({c for w in got for c in q["as"].get(w, [])}) if got else None
+    return SAID[k]
+
 async def _tr_assets(p: dict, tr: dict, capability: str) -> list:
-    """Its assets in the contract's shape. Which capabilities an asset has is the translator's rule: "capabilities": {"default": [...], "match": {capability: regex over the name - such names have that capability only}, "add": {capability: regex - such names have it as well as the others}}; "facts": {fact: dotted path in the server's entry} for what it says of each (quantization, parameters, family)."""
+    """Its assets in the contract's shape. Which capabilities an asset has, first found wins: the provider record's own "capabilities": {model: [...]} (set by a manager); what the server says of the model (_said); the translator's rule over its name: "capabilities": {"default": [...], "match": {capability: regex over the name - such names have that capability only}, "add": {capability: regex - such names have it as well as the others}}. "capabilities_from" says which one. "facts": {fact: dotted path in the server's entry} for what it says of each (quantization, parameters, family)."""
     import re
-    a, rule = tr["assets"], tr["assets"]["capabilities"]
+    a, rule, own = tr["assets"], tr["assets"]["capabilities"], p.get("capabilities") or {}
     def caps(name): return next(([c] for c, rx in rule.get("match", {}).items() if re.search(rx, name, re.I)), [*rule["default"], *(c for c, rx in rule.get("add", {}).items() if re.search(rx, name, re.I))])
-    rows = [{"name": _dig(x, a["name"]), "capabilities": caps(_dig(x, a["name"])), "size": _dig(x, a["size"]) if a.get("size") else 0, "kind": "model", "notes": "through " + p["speaks"], "facts": {k: v for k, path in a.get("facts", {}).items() if (v := _dig(x, path))}} for x in _dig(await _foreign(p, "GET", a["path"]), a["list"]) or []]
+    xs = _dig(await _foreign(p, "GET", a["path"]), a["list"]) or []
+    said = await asyncio.gather(*(_said(p, a, x, _dig(x, a["name"])) for x in xs))
+    def found(n, s): return (list(own[n]), "set here") if own.get(n) else (s, "its server") if s else (caps(n), "its name")
+    rows = [{"name": (n := _dig(x, a["name"])), **dict(zip(("capabilities", "capabilities_from"), found(n, s))), "size": _dig(x, a["size"]) if a.get("size") else 0, "kind": "model", "notes": "through " + p["speaks"], "facts": {k: v for k, path in a.get("facts", {}).items() if (v := _dig(x, path))}} for x, s in zip(xs, said)]
     return [r for r in rows if not capability or capability in r["capabilities"]]
 
 async def fetch(p: dict, location: str, path: str) -> bytes:

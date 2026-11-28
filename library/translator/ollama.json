@@ -1,6 +1,6 @@
 {
  "name": "Ollama",
- "about": "The Ollama server's own API (port 11434 by default). Chat, embeddings and vision (a model whose name says it sees: llava, gemma3, qwen2.5vl ...); it says nothing of memory, so placement takes it as it is. Models there can be removed and pulled from here (manage); they cannot be copied to or from it, since it keeps its files its own way. What it holds loaded (its /api/ps: size, the part on the GPU, context, until when) is shown in Asio, Now.",
+ "about": "The Ollama server's own API (port 11434 by default). Chat, embeddings and vision (what Ollama says each model can do; for an older Ollama that does not say, a model whose name says it sees: llava, gemma3, qwen2.5vl ...); it says nothing of memory, so placement takes it as it is. Models there can be removed and pulled from here (manage); they cannot be copied to or from it, since it keeps its files its own way. What it holds loaded (its /api/ps: size, the part on the GPU, context, until when) is shown in Asio, Now.",
  "describe": {
   "path": "/api/version"
  },
@@ -13,6 +13,28 @@
    "quant": "details.quantization_level",
    "params": "details.parameter_size",
    "family": "details.family"
+  },
+  "ask": {
+   "_doc": "What Ollama itself says a model can do (its /api/show capabilities, Ollama 0.6 and later): asked once per model version (digest). The name rule below is used only when it says nothing.",
+   "method": "POST",
+   "path": "/api/show",
+   "body": {
+    "model": "{model}"
+   },
+   "list": "capabilities",
+   "key": "digest",
+   "as": {
+    "completion": [
+     "chat",
+     "generate"
+    ],
+    "vision": [
+     "vision"
+    ],
+    "embedding": [
+     "embed"
+    ]
+   }
   },
   "capabilities": {
    "default": [

@@ -1,0 +1,502 @@
+{
+ "name": "Pose to picture in a world's style",
+ "group": "pose",
+ "objective": "One picture from a scene in words, a pose in the pose editor, a picture of the character and a world's look: the pose is read back in words, the world's knowledge group (if chosen) is asked how the world looks, a model writes the Flux 2 prompt from all of it with the style and prompt-writing skills, Pose a character paints it, and Check a picture judges it. Every part is its own step, so a run can be changed at any step and gone on with (Change ... > Go on with these), or a step run alone.",
+ "roles": {
+  "writer": {
+   "needs": [
+    "chat"
+   ],
+   "about": "writes the picture prompt from the scene, the world's look, the pose and the rules"
+  },
+  "library": {
+   "needs": [
+    "knowledge_query"
+   ],
+   "about": "the world's knowledge group(s): asked how the world looks. Optional: chosen here or left out.",
+   "optional": true,
+   "many": true
+  },
+  "poser": {
+   "needs": [
+    "pose_read"
+   ],
+   "about": "the pose editor's bridge (reads the pose, in words and as a picture)"
+  },
+  "encoder": {
+   "needs": [
+    "text_encode"
+   ],
+   "about": "the encoder model and the machine that encodes - only when the prompt has no encoding yet for this text and length (step kept). A run that finds one never places or loads it."
+  },
+  "painter": {
+   "needs": [
+    "image_generate"
+   ],
+   "about": "the image model and the machine that paints"
+  },
+  "eyes": {
+   "needs": [
+    "vision"
+   ],
+   "about": "a model that can see; it checks the picture (with Check the picture after on)"
+  }
+ },
+ "params": {
+  "scene": {
+   "label": "The scene in words",
+   "type": "long",
+   "hint": "Who, doing what, where, the moment and the mood - as you would tell it. The prompt is written from this, the world's look and the pose."
+  },
+  "who_words": {
+   "label": "Who, in words (the same words every time)",
+   "type": "long",
+   "default": "",
+   "hint": "The character's fixed description (face, build, hair, clothes, colours). Written into every prompt word for word, so a series stays the same person."
+  },
+  "character": {
+   "label": "Who (a picture of the character)",
+   "type": "items",
+   "space_from": "from_space",
+   "default": [],
+   "hint": "A clear picture of the character: face, clothes, colours. The painted figure is made to match it."
+  },
+  "bridge_pose": {
+   "label": "Pose in the editor",
+   "pick_assets": "pose",
+   "one": true,
+   "default": "",
+   "hint": "(none): the pose last written there (the editor's active pose)."
+  },
+  "style": {
+   "label": "The world's look (skills)",
+   "pick": "skill",
+   "many": true,
+   "default": [],
+   "hint": "Skills of the library that say how pictures of this world look: medium, palette, light, line, what to do instead of what to avoid. Make one per world or style (Designer > Parts, kind Skills)."
+  },
+  "rules": {
+   "label": "How to write the prompt (skills)",
+   "pick": "skill",
+   "many": true,
+   "default": [],
+   "hint": "Skills on writing prompts for the picture model (for example one on Flux 2 prompting). Empty: the general rules written into this pipeline are used alone."
+  },
+  "ask_world": {
+   "label": "Asked of the world's knowledge group",
+   "type": "long",
+   "default": "What do the places, people, clothing, materials, colours and light of this world look like? Answer with concrete visual details only.",
+   "hint": "Sent only when a knowledge group is chosen under Who does what (library); its answer is given to the prompt writer beside the style."
+  },
+  "pose_as": {
+   "label": "The pose picture is used as",
+   "pick_from": [
+    [
+     "start",
+     "the start of the painting (its layout kept; strength below)"
+    ],
+    [
+     "reference",
+     "a second reference (the painting starts blank and follows the figure's pose)"
+    ],
+    [
+     "both",
+     "both: the start and a second reference"
+    ]
+   ],
+   "default": "reference",
+   "hint": "Start: the limbs stay where the pose picture has them, its look is painted over. Reference: the model reads the pose from the picture like it reads the character, which suits a skeleton or mannequin render from a pose editor (OpenPose) that should not show through. Both: try when one alone loses the pose."
+  },
+  "pose_words": {
+   "label": "Words for the references",
+   "type": "long",
+   "default": "The same character as in the first reference picture, in exactly the pose of the figure in the second reference picture.",
+   "hint": "Put before the prompt when the pose picture is a reference (reference or both), so the model knows which picture is who and which is the pose. The references are counted in this order: the character first, the pose second."
+  },
+  "strength": {
+   "label": "How far from the pose picture (0 to 1)",
+   "type": "number",
+   "default": 0.9,
+   "hint": "How much of the pose picture is painted over. 0.85 to 0.95 keeps the pose's layout and limbs and repaints everything else; lower keeps more of the mannequin's look, higher may lose the pose. Try 0.85, 0.9 and 0.95 on a new pose and keep what works for that kind of pose."
+  },
+  "steps": {
+   "label": "Steps",
+   "type": "integer",
+   "default": 4
+  },
+  "seed": {
+   "label": "Seed (-1: a new one each time)",
+   "type": "integer",
+   "default": -1
+  },
+  "loras": {
+   "label": "LoRAs, each at its own strength",
+   "pick_assets": "image_lora",
+   "strengths": true,
+   "default": {},
+   "hint": "A strength beside each LoRA the machines offer (the files in a machine's image models, lora/flux2): empty or 0 leaves it out, 1 is its full effect. At most three are used at once. A pose LoRA (for example one trained for mannequin-to-character pose transfer) goes here."
+  },
+  "from_space": {
+   "label": "Picked from",
+   "pick": "space",
+   "default": "media"
+  },
+  "space": {
+   "label": "Kept in",
+   "pick": "space",
+   "default": "media"
+  },
+  "folder": {
+   "label": "Folder there",
+   "default": "images/posed"
+  },
+  "offload": {
+   "label": "Memory saving",
+   "pick_from": [
+    [
+     "none",
+     "none (fastest, most memory)"
+    ],
+    [
+     "vae_cpu",
+     "decoder on the processor (about 1 GB less)"
+    ],
+    [
+     "sequential",
+     "block by block (slowest, least memory)"
+    ]
+   ],
+   "default": "none",
+   "hint": "What the painter keeps on the graphics side while it works. When a run ends with \"out of memory\", take the next heavier one.",
+   "advanced": true
+  },
+  "check": {
+   "label": "Check the picture after",
+   "type": "boolean",
+   "default": true,
+   "hint": "A model that can see judges the picture against the scene, the pose and the prompt (Check a picture). Off: the run ends with the picture."
+  },
+  "think": {
+   "label": "Thinking (prompt writer and checker)",
+   "type": "boolean",
+   "default": false,
+   "advanced": true
+  }
+ },
+ "keep": true,
+ "about": [
+  "scene"
+ ],
+ "views": [
+  {
+   "type": "text",
+   "title": "Pose in words",
+   "key": "pose_said"
+  },
+  {
+   "type": "text",
+   "title": "Prompt",
+   "key": "prompt"
+  },
+  {
+   "type": "text",
+   "title": "Check",
+   "key": "judged"
+  }
+ ],
+ "steps": [
+  {
+   "id": "style_text",
+   "type": "texts",
+   "needs": [
+    "style"
+   ],
+   "gives": [
+    "style_text"
+   ],
+   "config": {
+    "kind": "skill",
+    "ids": "{style}",
+    "give": "style_text"
+   }
+  },
+  {
+   "id": "rules_text",
+   "type": "texts",
+   "needs": [
+    "rules"
+   ],
+   "gives": [
+    "rules_text"
+   ],
+   "config": {
+    "kind": "skill",
+    "ids": "{rules}",
+    "before": "More rules:",
+    "give": "rules_text"
+   }
+  },
+  {
+   "id": "pose_name",
+   "type": "expr",
+   "needs": [
+    "bridge_pose"
+   ],
+   "gives": [
+    "pose_name"
+   ],
+   "config": {
+    "expr": "bridge_pose or 'latest'",
+    "give": "pose_name"
+   }
+  },
+  {
+   "id": "look",
+   "type": "pipeline",
+   "needs": [
+    "pose_name"
+   ],
+   "gives": [
+    "seen"
+   ],
+   "config": {
+    "pipeline": "pose_look",
+    "inputs": {
+     "pose": "{pose_name}"
+    },
+    "give": {
+     "seen": "seen"
+    }
+   }
+  },
+  {
+   "id": "pose_said",
+   "type": "expr",
+   "needs": [
+    "seen"
+   ],
+   "gives": [
+    "pose_said"
+   ],
+   "config": {
+    "expr": "(seen or {}).get('in_words') or '(the pose could not be read)'",
+    "give": "pose_said"
+   }
+  },
+  {
+   "id": "world",
+   "type": "capability",
+   "needs": [
+    "ask_world"
+   ],
+   "gives": [
+    "world"
+   ],
+   "config": {
+    "role": "library",
+    "capability": "knowledge_query",
+    "body": {
+     "query": "{ask_world}"
+    },
+    "give": {
+     "world": "text"
+    },
+    "all": true
+   }
+  },
+  {
+   "id": "world_text",
+   "type": "expr",
+   "needs": [
+    "world"
+   ],
+   "gives": [
+    "world_text"
+   ],
+   "config": {
+    "expr": "world or '(no knowledge group chosen)'",
+    "give": "world_text"
+   }
+  },
+  {
+   "id": "frame",
+   "type": "shape",
+   "needs": [
+    "scene",
+    "who_words",
+    "pose_said",
+    "style_text",
+    "world_text",
+    "rules_text"
+   ],
+   "gives": [
+    "framed"
+   ],
+   "config": {
+    "set": {
+     "framed": [
+      {
+       "role": "system",
+       "content": "You write one prompt for a picture model (Flux 2) from a scene, a world's look and a pose. Answer with the prompt alone: no title, no quotes around it, no notes.\n\nGeneral rules:\n- Plain sentences, most important first: the subject (who, what they look like), what they do and their pose, where (setting, time, weather), light, camera (shot size, angle, lens), then style and medium.\n- Say what is wanted, never what is not: the model has no negative prompt (\"bare-headed\", not \"no hat\").\n- Concrete words, exact colours; one moment; usually 40 to 120 words.\n- Name the pose in words as well, matching the pose given.\n- Put the character's fixed description in word for word.\n\n{rules_text}"
+      },
+      {
+       "role": "user",
+       "content": "THE SCENE:\n{scene}\n\nWHO (word for word):\n{who_words}\n\nTHE POSE (as the editor holds it):\n{pose_said}\n\nTHE WORLD'S LOOK (its style):\n{style_text}\n\nWHAT THE WORLD'S KNOWLEDGE SAYS OF ITS LOOK:\n{world_text}\n\nWrite the prompt."
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "write",
+   "type": "capability",
+   "needs": [
+    "framed",
+    "think"
+   ],
+   "gives": [
+    "answer"
+   ],
+   "keep": true,
+   "config": {
+    "role": "writer",
+    "capability": "chat",
+    "body": {
+     "messages": "{framed}",
+     "think": "{think}"
+    },
+    "give": {
+     "answer": "text"
+    }
+   }
+  },
+  {
+   "id": "clean",
+   "type": "regex",
+   "needs": [
+    "answer"
+   ],
+   "gives": [
+    "prompt_raw"
+   ],
+   "config": {
+    "of": "answer",
+    "pattern": "<think>.*?</think>|```[a-z]*|^\\s*prompt\\s*:",
+    "dotall": true,
+    "replace": "",
+    "give": "prompt_raw"
+   }
+  },
+  {
+   "id": "prompt",
+   "type": "expr",
+   "needs": [
+    "prompt_raw"
+   ],
+   "gives": [
+    "prompt"
+   ],
+   "keep": true,
+   "config": {
+    "expr": "prompt_raw.strip().strip('\"').strip()",
+    "give": "prompt"
+   }
+  },
+  {
+   "id": "paint",
+   "type": "pipeline",
+   "needs": [
+    "prompt",
+    "bridge_pose",
+    "character",
+    "pose_as",
+    "pose_words",
+    "strength",
+    "steps",
+    "seed",
+    "loras",
+    "from_space",
+    "space",
+    "folder",
+    "offload"
+   ],
+   "gives": [
+    "made"
+   ],
+   "keep": true,
+   "config": {
+    "pipeline": "image_pose",
+    "inputs": {
+     "saved": "",
+     "prompt": "{prompt}",
+     "pose_from": "bridge",
+     "bridge_pose": "{bridge_pose}",
+     "character": "{character}",
+     "pose_as": "{pose_as}",
+     "pose_words": "{pose_words}",
+     "strength": "{strength}",
+     "steps": "{steps}",
+     "seed": "{seed}",
+     "loras": "{loras}",
+     "from_space": "{from_space}",
+     "space": "{space}",
+     "folder": "{folder}",
+     "offload": "{offload}"
+    },
+    "give": {
+     "made": "made"
+    }
+   }
+  },
+  {
+   "id": "checking",
+   "type": "expr",
+   "needs": [
+    "made",
+    "check"
+   ],
+   "gives": [
+    "go_check",
+    "no_check"
+   ],
+   "config": {
+    "expr": "'yes' if check else 'no'",
+    "routes": {
+     "yes": "go_check",
+     "no": "no_check"
+    }
+   }
+  },
+  {
+   "id": "judge",
+   "type": "pipeline",
+   "needs": [
+    "go_check",
+    "made",
+    "scene",
+    "pose_said",
+    "prompt",
+    "space",
+    "think"
+   ],
+   "gives": [
+    "judged"
+   ],
+   "keep": true,
+   "config": {
+    "pipeline": "image_check",
+    "inputs": {
+     "space": "{space}",
+     "path": "{made}",
+     "asked": "{scene}",
+     "pose": "{pose_said}",
+     "prompt": "{prompt}",
+     "think": "{think}"
+    },
+    "give": {
+     "judged": "judged"
+    }
+   }
+  }
+ ]
+}

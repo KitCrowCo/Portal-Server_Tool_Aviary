@@ -1,0 +1,9 @@
+{
+ "name": "Flux 2 prompting",
+ "about": "Writing prompts for Flux 2 pictures",
+ "text": "Write Flux 2 prompts as plain sentences, most important first.\nOrder: the subject (who, what they look like), then what they are doing and their pose, then where (setting, time of day, weather), then light, then camera (shot size, angle, lens), then style and medium.\nSay what you want, never what you do not want: Flux 2 has no negative prompt, so \"no hat\" can bring a hat. Write \"bare-headed\" instead.\nBe concrete: \"a weathered brass lantern\" beats \"a nice lamp\". Name colours exactly; a hex code works (\"a coat in #2E4A62\").\nName the pose in words even when a pose picture guides it (\"reaching up with the right arm, left foot on the second rung\"): the words and the pose picture should agree.\nKeep one prompt to one moment. 40 to 100 words is the usual range; longer is fine for crowded scenes.\nFor a series (a story, the same character), repeat the same description of the character, word for word, in every prompt.\nText in the picture goes in quotes with where it sits: the sign above the door reads \"OPEN\".\nAfter a picture, change one or two things at a time, so you know which change did what.",
+ "tags": [
+  "images",
+  "prompting"
+ ]
+}
