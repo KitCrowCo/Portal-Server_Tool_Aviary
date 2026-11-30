@@ -208,6 +208,19 @@
    "label": "Language to translate pictures' text into",
    "default": "English",
    "advanced": true
+  },
+  "loras": {
+   "label": "LoRAs applied",
+   "many": true,
+   "default": [],
+   "advanced": true,
+   "hint": "Adapter files (in the machine's loras place) the answering model is started with; a stream gets its identity's. A different set restarts the model with them. Machines that cannot take adapters ignore this."
+  },
+  "draft": {
+   "label": "Draft model",
+   "default": "",
+   "advanced": true,
+   "hint": "A small model of the same family (same vocabulary) that guesses ahead so the answering model checks several tokens at once (speculative decoding): a file in the machine's text models, by name. Empty: none. A stream gets its identity's."
   }
  },
  "steps": [
@@ -457,7 +470,9 @@
       "num_ctx": "{num_ctx}",
       "goals": "{prefer}",
       "parallel": "{at_once}",
-      "kv_cache_type": "{kv_type}"
+      "kv_cache_type": "{kv_type}",
+      "lora_paths": "{loras}",
+      "draft_model": "{draft}"
      },
      "firm": [
       "num_ctx",

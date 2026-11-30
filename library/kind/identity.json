@@ -38,13 +38,17 @@
   },
   "memory": {
    "label": "Its long-term memory (knowledge group)",
-   "hint": "The knowledge group that holds what it keeps between conversations. Stored here; read by pipelines that take a memory group."
+   "hint": "The knowledge group that holds what it keeps between conversations. Its stream reads it when the identity's mode answers with Chat with knowledge and pins the library role to this group (Tessa > Tessa: make that mode once, then pick it under How it answers)."
   },
   "loras": {
    "label": "LoRAs built for it",
    "type": "list",
    "default": [],
-   "hint": "Adapter files trained for this identity, by name. Stored here; applying them per request is not built yet."
+   "hint": "Adapter files trained for this identity, by file name in the machines' loras place. Every turn of its stream is answered with them (Chat turn, Chat with knowledge); a machine without the file says so."
+  },
+  "draft_model": {
+   "label": "Draft model",
+   "hint": "A small model of the same family as the one it answers with (same vocabulary), by file name: every turn of its stream is drafted by it (speculative decoding), so answers come faster. Empty: none."
   },
   "notes": {
    "label": "Notes (why this model, what changed)",

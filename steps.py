@@ -19,7 +19,7 @@ def _empty(ctx, config: dict) -> bool:
 def _body(b: dict, config: dict, inputs: dict) -> dict:
     """The request a capability step sends to the provider its role was placed on: the binding's own body (its options), the step's body over it, and the placed asset as the model. "model": false - asked of the role's provider without naming its asset (a program that is not a model, like a prompt encoder beside an image model)"""
     mine = P.render(config.get("body") or {}, inputs)
-    if isinstance(mine.get("options"), dict): mine["options"] = {k: v for k, v in mine["options"].items() if v not in ("", None)}   # an option the step leaves empty (a form's blank) is not the step's to say: the binding's, else the machine's own
+    if isinstance(mine.get("options"), dict): mine["options"] = {k: v for k, v in mine["options"].items() if v not in ("", None, [])}   # an option the step leaves empty (a form's blank, an empty list) is not the step's to say: the binding's, else the machine's own
     return {**b.get("body", {}), **mine, **({"options": {**b["body"]["options"], **mine["options"]}} if isinstance(b.get("body", {}).get("options"), dict) and isinstance(mine.get("options"), dict) else {}), **({"model": b["asset"]} if b.get("asset") and config.get("model", True) else {})}
 
 # --- Context windows ---
