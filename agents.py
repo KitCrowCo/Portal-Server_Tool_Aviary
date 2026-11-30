@@ -46,6 +46,7 @@ def prepare(cfg: dict, ctx) -> dict:
     """An agent step's config with its profile applied: the grants (narrowed by what the config asks), the identity agent:<id> for project masks, its standing instructions and skills, and its sub-agent rules. A step with no profile is left as it is."""
     if "profile" not in cfg: return cfg
     owner = str(ctx.run.meta.get("owner") or "")
+    if not cfg["profile"] and cfg.get("profile_optional"): return {k: v for k, v in cfg.items() if k not in ("profile", "profile_optional")}   # a pipeline where choosing a member is optional, and none was chosen: it works as before, without one
     if not cfg["profile"]:   # a pipeline that takes a profile but was given none: the one AI this person may work with, else ask
         mine = [x["id"] for x in _lib(ctx).list("agent") if _may_use(x, owner)]
         if len(mine) != 1: raise ValueError(f"""choose which AI works here (its profile){": " + ", ".join(mine) if mine else ": there is none yet (library kind agent)"}""")
@@ -56,7 +57,7 @@ def prepare(cfg: dict, ctx) -> dict:
     g = grants(pr)
     out = {**cfg, **{k: _within(k, cfg.get(k), g.get(k)) for k in GRANTS if k in g or cfg.get(k)}, "as": f"agent:{aid}", "author": cfg.get("author") or f"agent:{aid}"}
     out.update({to: pr[k] for k, to in RUNS.items() if pr.get(k) and not cfg.get(to)})
-    out.update({k: [*(pr.get(k) or []), *[x for x in cfg.get(k) or [] if x not in (pr.get(k) or [])]] for k in ("prompts", "contexts") if pr.get(k) or cfg.get(k)})
+    out.update({k: [*(pr.get(k) or []), *[x for x in cfg.get(k) or [] if x not in (pr.get(k) or [])]] for k in ("prompts", "contexts", "blocks") if pr.get(k) or cfg.get(k)})   # blocks: context blocks with their levels (steps.arrange), the member's first
     body, opts = cfg.get("body") or {}, {to: pr[k] for k, to in OPTIONS.items() if pr.get(k) not in (None, "", 0)}
     if opts or pr.get("think"): out["body"] = {**({"think": pr["think"] == "on"} if pr.get("think") else {}), **body, "options": {**opts, **(body.get("options") or {})}}
     skills = "\n\n".join(str(_lib(ctx).get("skill", s).get("text", "")) for s in out.get("skills") or [] if _lib(ctx).has("skill", s))
@@ -114,7 +115,7 @@ How changes work here: your own space is yours (write freely: notes, plans, what
         if self.given >= int(d.get("most", 3)): return False, f"""this run has handed on {self.given} tasks, its most ({d.get("most", 3)}): do the rest yourself or finish"""
         self.given += 1
         n = self.given   # taken before anything waits: sub-agents asked together each get their own number and count against the most
-        sub = {"role": "main", "task": str(a["task"]), "mode": "task", "as": self.cfg["as"], "author": self.cfg.get("author"), "rounds": int(d.get("rounds", 30)), "space": f"""{self.cfg["space"]}-work""" if self.cfg.get("space") else "",
+        sub = {"role": "main", "task": str(a["task"]), "mode": "task", "as": self.cfg["as"], "author": self.cfg.get("author"), "rounds": int(d.get("rounds", 30)), "space": (f"""{self.cfg["space"].partition("/_sub/")[0]}/_sub/{self.ctx.run.id}-d{self.given}""" if self.cfg.get("space_in") == "users" else f"""{self.cfg["space"]}-work""") if self.cfg.get("space") else "", "space_in": self.cfg.get("space_in", ""),   # a sub-agent's own space: in the users' store, under its account's _sub/ (kept until someone decides otherwise)
                "tools": _within("tools", list(a.get("tools") or []), self.cfg.get("tools") or []) if a.get("tools") else [], "projects": _within("projects", list(a.get("projects") or []), self.cfg.get("projects")) if a.get("projects") else False,
                "files": self.cfg.get("files") if a.get("files") else "", "system": self.cfg.get("system", ""), "give": {"summary": "text", "status": "status", "proposed": "proposed"}}
         if sub["files"]: sub["check"] = {"tool": "check_files"}

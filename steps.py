@@ -124,6 +124,26 @@ async def texts(config: dict, inputs: dict, ctx) -> dict:
     parts = [str(P.render(config.get("before", ""), inputs) or ""), *(str(lib.get(config["kind"], i).get(config.get("field", "text"), "")) for i in ids), str(P.render(config.get("after", ""), inputs) or "")]
     return {config.get("give", "text"): config.get("join", "\n\n").join(p for p in parts if p.strip())}
 
+LEVELS = {"system": "with the standing instructions, every turn", "start": "at the start of the conversation (its first message), dropped first when the window is tight", "latest": "with the latest message, every turn", "known": "not sent: named to the model, which reads it when it needs it (read_block)"}   # where a context block goes in what a model is sent; the level belongs to the use of a block, not to the block
+
+def arrange(lib, blocks, standing: str, messages: list) -> tuple:
+    """(standing, messages, known) with context blocks placed by their level: [{"kind": prompt | context | skill, "id", "level": one of LEVELS, "order": a number within the level}]. The same block may be system-level in one set and latest-level in another. known: [{"kind", "id", "name", "about"}] for the model to read on asking. A block the library does not hold stops the work: an instruction is never left out silently."""
+    blocks = sorted((b for b in (blocks or []) if b.get("id")), key=lambda b: (float(b.get("order") or 0), b["id"]))
+    if missing := [f"""{b.get("kind", "context")} {b["id"]}""" for b in blocks if not lib.has(b.get("kind", "context"), b["id"])]: raise ValueError(f"""the library holds no {", ".join(missing)}""")
+    text = lambda lv: "\n\n".join(str(lib.get(b.get("kind", "context"), b["id"]).get("text", "")) for b in blocks if b.get("level", "system") == lv)
+    first, last = next((i for i, m in enumerate(messages) if m.get("role") == "user"), None), next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), None)
+    msgs = [dict(m) for m in messages]
+    for i, lv in ((first, "start"), (last, "latest")):
+        if i is not None and (t := text(lv)): msgs[i]["content"] = f"""{t}\n\n{msgs[i]["content"]}"""
+    known = [{"kind": b.get("kind", "context"), "id": b["id"], "name": (o := lib.get(b.get("kind", "context"), b["id"])).get("name") or b["id"], "about": o.get("about", "")} for b in blocks if b.get("level") == "known"]
+    return "\n\n".join(x for x in (standing, text("system")) if x), msgs, known
+
+async def blocks(config: dict, inputs: dict, ctx) -> dict:
+    """Context blocks placed by their level (arrange): config {"blocks": template (the list), "standing": input name, "talk": input name, "give": {"standing", "talk", "known"}: names}. No blocks: the standing instructions and the talk as they came."""
+    st, talk, known = arrange(ctx.director.aviary.lib, P.render(config.get("blocks"), inputs) or [], str(inputs.get(config["standing"]) or ""), list(inputs.get(config["talk"]) or []))
+    g = config.get("give") or {}
+    return {g.get("standing", "standing"): st, g.get("talk", "talk"): talk, g.get("known", "known"): known}
+
 def kept_encoding(record: dict, text, max_len, default_len: int = 512) -> dict:
     """The one rule for whether a saved prompt already has an encoding to paint from: its newest noted encoding ("encodings": [{"embed", "at", "text", "max_len", ...}]) made of this text (spaces and line ends aside) at this length; {} when it has none. Everything that asks - the step below, a prompt editor showing "ready" - asks here, so they cannot disagree."""
     same = lambda a: " ".join(str(a or "").split())
@@ -239,7 +259,7 @@ async def python(config: dict, inputs: dict, ctx) -> dict:
     The step's inputs arrive as one JSON object on standard input. The last line it prints is its result: a JSON object gives those names, anything else is given as "value". It runs in the run's own scratch folder."""
     need = "python_fixed" if config.get("script") else "python"
     if need not in ctx.run.meta.get("may", []): raise PermissionError(f"""this run may not run {"the Python code written into its pipeline" if need == "python_fixed" else "Python code of its starter's choosing"}. The portal's owner decides who may (policy "aviary", key "{need}"); it was started by {ctx.run.meta.get("owner") or "nobody"}""")
-    code = config.get("script") or (inputs[config["from"]] if config.get("from") else ctx.director.aviary.space(config["space"])[0].read(P.render(config["path"], inputs)))
+    code = config.get("script") or (inputs[config["from"]] if config.get("from") else ctx.director.aviary.space(config["space"], ctx.run.meta.get("owner", ""))[0].read(P.render(config["path"], inputs)))
     f = ctx.run.dir / "scratch" / f"""{ctx.step["id"]}.py"""
     f.parent.mkdir(exist_ok=True)
     f.write_text(code)
@@ -260,18 +280,18 @@ python.verbatim = ("script",)   # code is taken as written: its own braces are n
 
 async def file_read(config: dict, inputs: dict, ctx) -> dict:
     """config: {"space", "path" (template), "give": name, "base64": true for the file as it is (a PDF, an image), base64, instead of its text}."""
-    fm, path = ctx.director.aviary.space(config["space"])[0], P.render(config["path"], inputs)
+    fm, path = ctx.director.aviary.space(config["space"], ctx.run.meta.get("owner", ""))[0], P.render(config["path"], inputs)
     return {config.get("give", "text"): base64.b64encode(fm.resolve(path).read_bytes()).decode() if config.get("base64") else fm.read(path)}
 
 async def file_uri(config: dict, inputs: dict, ctx) -> dict:
     """The first of the picked files as a data URI (a picture sent to a program), or nothing when none was picked - for optional pictures (a clip's start and end frames). config: {"space", "paths": the picked list (template), "give"}."""
-    fm, picked = ctx.director.aviary.space(P.render(config["space"], inputs))[0], P.render(config["paths"], inputs) or []
+    fm, picked = ctx.director.aviary.space(P.render(config["space"], inputs), ctx.run.meta.get("owner", ""))[0], P.render(config["paths"], inputs) or []
     first = next((fm.resolve(x) for x in (picked if isinstance(picked, list) else [picked]) if x and fm.resolve(x).is_file()), None)
     return {config.get("give", "uri"): f"""data:{mimetypes.guess_type(first.name)[0] or "application/octet-stream"};base64,{base64.b64encode(first.read_bytes()).decode()}""" if first else None}
 
 async def file_list(config: dict, inputs: dict, ctx) -> dict:
     """Paths of the files in a space, relative to it. config: {"space", "under": one folder, or "paths": picked files and folders (a folder stands for every file in it), "extensions": [".md", ...], "skip": [patterns], "give": name}. Hidden names and __pycache__ are left out."""
-    fm = ctx.director.aviary.space(config["space"])[0]
+    fm = ctx.director.aviary.space(config["space"], ctx.run.meta.get("owner", ""))[0]
     base, picked = fm.resolve(""), P.render(config["paths"], inputs) if "paths" in config else [P.render(config.get("under", ""), inputs)]
     skip = P.render(config.get("skip", []), inputs)   # fnmatch patterns: "folder/" anywhere in the path, else matched against the path and the file name
     def skipped(rel: str) -> bool: return any(("/" + x) in ("/" + rel) if x.endswith("/") else fnmatch.fnmatch(rel, x) or fnmatch.fnmatch(rel.rsplit("/", 1)[-1], x) for x in skip)
@@ -281,7 +301,7 @@ async def file_list(config: dict, inputs: dict, ctx) -> dict:
 
 async def file_write(config: dict, inputs: dict, ctx) -> dict:
     """Proposes a file's new content; nothing in the space changes until someone with a say accepts it. config: {"space", "path" (template), "of": input name of the content, "give": name}. Gives {"path", "status"}."""
-    entry = ctx.director.aviary.space(config["space"])[1].stage(P.render(config["path"], inputs), str(inputs[config["of"]]), author=f"""Aviary, for {ctx.run.meta.get("owner") or "nobody"}""", tag=ctx.run.id)
+    entry = ctx.director.aviary.space(config["space"], ctx.run.meta.get("owner", ""))[1].stage(P.render(config["path"], inputs), str(inputs[config["of"]]), author=f"""Aviary, for {ctx.run.meta.get("owner") or "nobody"}""", tag=ctx.run.id)
     return {config.get("give", "written"): {"path": entry["path"], "status": entry["status"]}}
 
 async def fetch(config: dict, inputs: dict, ctx) -> dict:
@@ -292,7 +312,7 @@ async def fetch(config: dict, inputs: dict, ctx) -> dict:
     if not sp.get("direct"): raise PermissionError(f"""space {space} takes proposals only: a fetched file needs a space that takes files directly ("direct": true)""")
     src = P.render(config["path"], inputs)
     rel = "/".join(x for x in (P.render(config.get("into", ""), inputs).strip("/"), src.rsplit("/", 1)[-1]) if x)
-    dest = ctx.director.aviary.space(space)[0].resolve(rel)
+    dest = ctx.director.aviary.space(space, ctx.run.meta.get("owner", ""))[0].resolve(rel)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(await providers.fetch(p, config.get("location", "outputs"), src))
     return {config.get("give", "file"): rel}
@@ -429,5 +449,5 @@ async def turns(config: dict, inputs: dict, ctx) -> dict:
             ctx.run.keep_live(f"{sid}:notes", notes)
     return {give["transcript"]: log, give["notes"]: notes, give["ended"]: "judge" if over() else "rounds"}
 
-TYPES = {**{f.__name__: f for f in poses.STEPS}, "turns": turns, "draw": draw, "json_read": json_read, "carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "lib_get": lib_get, "lib_put": lib_put, "kept_encoding": kept, "lib_note": lib_note, "file_uri": file_uri}   # "agent" is agent_loop.agent, added by Aviary (it imports this file)
+TYPES = {**{f.__name__: f for f in poses.STEPS}, "turns": turns, "draw": draw, "json_read": json_read, "carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "blocks": blocks, "lib_get": lib_get, "lib_put": lib_put, "kept_encoding": kept, "lib_note": lib_note, "file_uri": file_uri}   # "agent" is agent_loop.agent, added by Aviary (it imports this file)
 for _f in (*poses.STEPS, capability, describe, fill, digest, shape, expr, regex, chunk, file_read, file_list, texts, lib_get, kept, file_uri, json_read, draw): _f.warm = True   # run in a warm run as in any other (director.py): they only read, or warm instead of working (capability)

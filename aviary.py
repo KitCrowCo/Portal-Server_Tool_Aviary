@@ -4,7 +4,7 @@ Use: rid = await AVIARY.start("pipeline id" or a plan, inputs, owner=..., profil
 import json
 from pathlib import Path
 from .providers import ProviderError
-from . import plan as P, roles, steps, providers, access, agent_loop, agents, code_index, seen, catalog   # providers, seen: also for callers that show what a provider offers, and what machines last said; catalog: models outside, read through a machine; agents: AI profiles, applied by the agent loop once imported
+from . import plan as P, roles, steps, providers, access, agent_loop, agents, reach, code_index, seen, catalog   # reach: an AI account's reach, applied to agent steps that name one (after agents: a profile is narrowed by it); providers, seen: also for callers that show what a provider offers, and what machines last said; catalog: models outside, read through a machine; agents: AI profiles, applied by the agent loop once imported
 from .library import Library
 from .director import Director
 from .measure import Measure
@@ -105,9 +105,11 @@ class Aviary:
         rule = self.policy().get(what, "nobody")
         return rule == "everyone" or (rule == "admins" and admin) or (isinstance(rule, list) and user in rule)
 
-    def space(self, sid: str) -> tuple:
-        """A space is a folder work may read, and write into only as proposals (library kind "space": {"id", "name", "root"}). Answers its file manager and its store of proposed changes."""
-        root, store = Path(self.lib.get("space", sid)["root"]), self.data / "proposals" / sid   # kept beside Aviary's own data, not inside the space, so a picker or a folder listing of the space never shows them
+    def space(self, sid: str, owner: str = "") -> tuple:
+        """A space is a folder work may read, and write into only as proposals (library kind "space": {"id", "name", "root"}). Answers its file manager and its store of proposed changes. A root with {owner} in it is each person's own folder (the space "mine": data/_users/<owner>), filled with whose work it is; such a space has no folder for work without an owner."""
+        root = self.lib.get("space", sid)["root"]
+        if "{owner}" in root and not owner: raise ValueError(f"the space {sid} is each person's own folder, and this work belongs to nobody")
+        root, store = Path(root.replace("{owner}", Path(owner).name)), self.data / "proposals" / sid / (Path(owner).name if "{owner}" in root else "")   # kept beside Aviary's own data, not inside the space, so a picker or a folder listing of the space never shows them
         if (root / "_shadow").is_dir() and not store.exists():   # once, for proposals made while they were kept inside the space
             store.parent.mkdir(parents=True, exist_ok=True)
             (root / "_shadow").rename(store)

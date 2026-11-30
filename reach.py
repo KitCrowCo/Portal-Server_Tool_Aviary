@@ -1,0 +1,107 @@
+"""reach.py - what an AI account may reach, top down or bottom up per category, and the agent step's config filled from it; an AI member's profile narrows it as a mask.
+An AI account's reach is one record (<data>/reach/<account>.json). Each category is set one of two ways, chosen per category and mixable: "open" (everything of it, less what "except" names) or "closed" (nothing of it, but what "only" names). A category the record does not name follows "*", and with no record at all the portal's own AI account (AI_USER, else aviary) is open everywhere and any other account closed everywhere: Tessa starts able to do everything, anything new starts able to do nothing, and either is narrowed or widened from there.
+Categories are by what things do, each served once: files (library spaces, read and changed by proposal), own_space (its own notes, written directly), tools (library pipelines as tools; except / only take pipeline ids or "group:<group>"), projects (Muninn), delegate (sub-agents), background (tasks it starts and does not wait for).
+This is the Corvid side of reach (what is opened to AI). It never adds to what the portal's own rights allow where those are enforced (the review store's owners, project masks)."""
+import json, os
+from . import agent_loop as AL
+
+PRIMARY = os.getenv("AI_USER", "aviary")   # the portal's AI account, as the core makes it at start
+CATEGORIES = {
+    "files": {"label": "Files", "about": "Folders of the portal (library spaces) it reads, and changes only by proposal: each change waits for review.", "cfg": "files"},
+    "own_space": {"label": "Its own space", "about": "Its own folder in the users' store (data/_users/<account>) for notes, drafts and plans, written without asking. A sub-agent's is under it (_sub/), kept until someone decides otherwise.", "cfg": "space"},
+    "tools": {"label": "Tools (pipelines)", "about": "Library pipelines it may call as tools, by group or one by one. Turn pipelines (those answering a conversation) are not tools.", "cfg": "tools"},
+    "projects": {"label": "Projects", "about": "Muninn projects, worked through their masks: what a mask lets it write directly, the rest proposed. Open: every project its masks let it into; closed: only the projects named (their slugs).", "cfg": "projects"},
+    "delegate": {"label": "Sub-agents", "about": "Handing a task to a sub-agent that works as it, with a part of its reach and never more.", "cfg": "delegate"},
+    "background": {"label": "Tasks it starts", "about": "Starting its tools as tasks of their own that go on while it answers, checking on them and stopping them.", "cfg": "background"}}
+LIMITS = {"delegate": {"most": 3, "rounds": 30}, "background": {"most": 3}}   # how much a category opens with, until the record says otherwise
+
+def _file(aviary, account: str): return aviary.data / "reach" / f"{account}.json"
+def record(aviary, account: str) -> dict: return json.loads(f.read_text()) if (f := _file(aviary, account)).is_file() else {"*": "open" if account == PRIMARY else "closed"}
+def save(aviary, account: str, rec: dict):
+    _file(aviary, account).parent.mkdir(exist_ok=True)
+    _file(aviary, account).write_text(json.dumps(rec, indent=1, ensure_ascii=False))
+
+def setting(rec: dict, cat: str) -> dict: return {"how": rec.get("*", "closed"), **(rec.get(cat) or {})}   # {"how": "open" | "closed", "except": [...], "only": [...], and a category's own numbers}
+
+def masked(have: dict, mask: dict) -> dict:
+    """What a mask (an AI member's "reach", the same shape as an account's record) leaves of what its account has (effective): open - all of it less except; closed - only what it names. A mask can only take away. A category the mask does not name follows its "*", and a mask with no "*" is closed: something new starts able to do nothing."""
+    out = {}
+    for cat, spec in CATEGORIES.items():
+        k, s = spec["cfg"], {"how": mask.get("*", "closed"), **(mask.get(cat) or {})}
+        if k not in have or s["how"] != "open" and not s.get("only"): continue
+        if isinstance(have[k], list): out[k] = [x for x in have[k] if x not in (s.get("except") or [])] if s["how"] == "open" else [x for x in have[k] if x in s["only"]]
+        elif isinstance(have[k], dict): out[k] = {n: min(int(s.get(n, v)), int(v)) for n, v in have[k].items()}
+        elif cat == "projects" and s["how"] != "open": out[k] = list(s["only"]) if have[k] is True else [x for x in have[k] if x in s["only"]]
+        else: out[k] = have[k]
+    return {k: v for k, v in out.items() if v not in ([], None)}
+
+def items(aviary, cat: str) -> list:
+    """(id, label, group) of everything a category can hold on this portal."""
+    lib = aviary.lib
+    if cat == "files": return [(s["id"], s.get("name") or s["id"], "") for s in lib.list("space") if s["id"] != "agent_spaces"]   # the AI spaces are reached through own_space
+    if cat == "tools": return [(p["id"], p.get("name") or p["id"], p.get("group") or "other") for p in lib.list("pipeline") if "messages" not in (p.get("params") or {})]
+    return []
+
+def _picked(s: dict, all_: list) -> list:
+    """The ids a setting lets through: open - all less except; closed - only. An entry "group:<g>" stands for every item of that group."""
+    hit = lambda names, x: x[0] in names or f"group:{x[2]}" in names
+    return [x[0] for x in all_ if not hit(s.get("except") or [], x)] if s["how"] == "open" else [x[0] for x in all_ if hit(s.get("only") or [], x)]
+
+def effective(aviary, account: str) -> dict:
+    """The account's reach as agent step config: files [spaces], space, tools [pipelines], projects (True or [slugs]), delegate {most, rounds}, background {most}. A category it may not use is left out."""
+    rec, out = record(aviary, account), {}
+    for cat in ("files", "tools"):
+        if got := _picked(setting(rec, cat), items(aviary, cat)): out[CATEGORIES[cat]["cfg"]] = got
+    if setting(rec, "own_space")["how"] == "open": out["space"] = account
+    if (s := setting(rec, "projects"))["how"] == "open": out["projects"] = True   # projects are listed by Muninn, not here: open is every project its masks let this account into
+    elif s.get("only"): out["projects"] = list(s["only"])
+    for cat, base in LIMITS.items():
+        if (s := setting(rec, cat))["how"] == "open": out[cat] = {k: int(s.get(k, v)) for k, v in base.items()}
+    return out
+
+def grants_as_reach(pr: dict) -> dict:
+    """An AI member's older grant fields (agents.py grants) in the shape effective() answers, to show what a member without a mask may reach."""
+    from .agents import grants
+    g = grants(pr)
+    return {**{k: v if isinstance(v, (list, dict, bool)) else [v] for k, v in g.items() if k in ("files", "tools", "projects", "delegate", "background") and v}, **({"space": g["space"]} if g.get("space") else {})}
+
+def summary(aviary, account: str) -> str:
+    """One line per category: what it may reach, for a person to read."""
+    rec, eff = record(aviary, account), effective(aviary, account)
+    def one(cat):
+        s, got = setting(rec, cat), eff.get(CATEGORIES[cat]["cfg"])
+        n = f"{len(got or [])} of {len(items(aviary, cat))}" if items(aviary, cat) else "yes" if got else "no"
+        return f"""{CATEGORIES[cat]["label"]}: {n} ({s["how"]}{", except " + ", ".join(s["except"]) if s["how"] == "open" and s.get("except") else ""}{", only " + ", ".join(s["only"]) if s["how"] == "closed" and s.get("only") else ""})"""
+    return "\n".join(one(c) for c in CATEGORIES)
+
+def _narrow(asked, have):
+    """What a run asks of one category, inside what the reach has: nothing asked - all of it; a list - the part of it the reach has (a name outside it is refused); a limit - the smaller numbers."""
+    if asked in (None, "", [], False): return have
+    if isinstance(have, dict) and isinstance(asked, dict): return {k: min(int(asked.get(k, v)), int(v)) for k, v in have.items()}
+    if have is True: return asked
+    if isinstance(have, list):
+        asked_l = asked if isinstance(asked, list) else [asked]
+        if out := [x for x in asked_l if x not in have]: raise PermissionError(f"outside this AI's reach: {', '.join(map(str, out))}")
+        return asked_l
+    if asked in (True, have): return have
+    raise PermissionError(f"outside this AI's reach: {asked}")
+
+def _within(cfg: dict, eff: dict) -> dict:
+    """cfg with each category narrowed to eff: what it asks nothing of is all of eff's, what it asks is checked against it, what eff lacks is closed."""
+    out = {k: v for k, v in cfg.items() if k not in [c["cfg"] for c in CATEGORIES.values()]}
+    out.update({c["cfg"]: _narrow(cfg.get(c["cfg"]), eff[c["cfg"]]) for c in CATEGORIES.values() if c["cfg"] in eff})
+    return out
+
+def prepare(cfg: dict, ctx) -> dict:
+    """An agent step that names "reach" (an AI account) works with that account's reach, acting as ai:<account>, its own space in the users' store. A step whose AI member (profile, applied before this) has a "reach" mask works with that mask over its account's reach ("account", default the portal's AI account): its older grant fields are then checked inside it. A member without a mask keeps its grant fields as they are."""
+    av = ctx.director.aviary
+    if cfg.get("reach"):
+        acct = str(cfg["reach"])
+        return {**_within(cfg, effective(av, acct)), "as": cfg.get("as") or f"ai:{acct}", "author": cfg.get("author") or f"ai:{acct}", **({"space_in": "users"} if effective(av, acct).get("space") else {})}
+    pr = cfg.get("_profile") or {}
+    if "reach" not in pr: return cfg
+    eff = masked(effective(av, pr.get("account") or PRIMARY), pr["reach"])
+    if "space" in eff: eff["space"] = f"""{eff["space"]}/_sub/{pr["id"]}"""   # a member's own space is its own, under its account's
+    return {**_within({k: v for k, v in cfg.items() if k != "space"}, eff), **({"space_in": "users"} if "space" in eff else {})}
+
+AL.PREPARE.append(prepare)

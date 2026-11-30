@@ -1,7 +1,7 @@
 {
  "name": "Chat turn",
  "group": "conversation",
- "objective": "One answer to a conversation so far. Pictures attached to the message are read first by the eyes role (a model that can see), and what it read joins the message as text.",
+ "objective": "One answer to a conversation so far. Pictures attached to the message are read first by the eyes role (a model that can see), and what it read joins the message as text. Given a reach (an AI account), the answer may use that account's tools and files on the way (an agent turn); without one it is a plain answer.",
  "roles": {
   "main": {
    "needs": [
@@ -192,6 +192,37 @@
    "label": "Language to translate pictures' text into",
    "default": "English",
    "advanced": true
+  },
+  "reach": {
+   "label": "Tools and files: whose reach",
+   "default": "",
+   "advanced": true,
+   "hint": "An AI account: the answer may use what that account may reach (files, tools, its own space, projects, sub-agents - Settings > Users and scopes > What AI may reach). Empty: a plain answer, except in an AI's stream (Tessa), which uses its own account. none: a plain answer everywhere."
+  },
+  "rounds": {
+   "label": "Most rounds with tools",
+   "type": "integer",
+   "default": 40,
+   "advanced": true,
+   "hint": "With a reach: one round is one answer of the model with the tool uses it asks for. When they run out, what it has so far is the answer."
+  },
+  "fit": {
+   "label": "How a long tool result is fitted",
+   "type": "object",
+   "default": {
+    "how": "cut",
+    "chars": 12000
+   },
+   "advanced": true,
+   "hint": "how: cut (its start, saying how much was left out), whole (never), or pipeline (a library pipeline given text, chars and tool, whose text is used - for example a small model rewriting it); chars: the length a result may have; pipeline: its id."
+  },
+  "blocks": {
+   "label": "Context blocks",
+   "type": "object",
+   "default": [],
+   "advanced": true,
+   "hint": "Library texts (contexts, prompts, skills) placed by level: [{\"kind\", \"id\", \"level\": system | start | latest | known, \"order\"}]. system: with the standing instructions every turn; start: at the start of the conversation; latest: with the latest message; known: named only, read when needed. Set from a conversation's Context blocks panel rather than typed. known needs tools to be read (a reach, or a pipeline that gives tools); in a plain answer it is not sent.",
+   "internal": true
   }
  },
  "steps": [
@@ -348,24 +379,67 @@
    }
   },
   {
+   "id": "arrange",
+   "type": "blocks",
+   "needs": [
+    "talk",
+    "standing",
+    "blocks"
+   ],
+   "gives": [
+    "talk_set",
+    "standing_set",
+    "known"
+   ],
+   "config": {
+    "blocks": "{blocks}",
+    "talk": "talk",
+    "standing": "standing",
+    "give": {
+     "talk": "talk_set",
+     "standing": "standing_set",
+     "known": "known"
+    }
+   }
+  },
+  {
    "id": "frame",
    "type": "expr",
    "needs": [
-    "talk",
-    "standing"
+    "talk_set",
+    "standing_set"
    ],
    "gives": [
     "framed"
    ],
    "config": {
-    "expr": "([{'role': 'system', 'content': standing}] if standing else []) + talk",
+    "expr": "([{'role': 'system', 'content': standing_set}] if standing_set else []) + talk_set",
     "give": "framed"
+   }
+  },
+  {
+   "id": "way",
+   "type": "expr",
+   "needs": [
+    "reach"
+   ],
+   "gives": [
+    "plain",
+    "reaching"
+   ],
+   "config": {
+    "expr": "'reach' if reach and reach != 'none' else 'plain'",
+    "routes": {
+     "plain": "plain",
+     "reach": "reaching"
+    }
    }
   },
   {
    "id": "answer",
    "type": "capability",
    "needs": [
+    "plain",
     "framed",
     "session",
     "num_ctx",
@@ -402,6 +476,58 @@
      "thinking": "thinking",
      "usage": "usage"
     }
+   }
+  },
+  {
+   "id": "answer_with_reach",
+   "type": "agent",
+   "needs": [
+    "reaching",
+    "talk_set",
+    "standing_set",
+    "session",
+    "num_ctx",
+    "prefer",
+    "at_once",
+    "kv_type",
+    "rounds",
+    "fit",
+    "known"
+   ],
+   "gives": [
+    "text",
+    "calls"
+   ],
+   "keep": true,
+   "config": {
+    "role": "main",
+    "mode": "answer",
+    "messages": "{talk_set}",
+    "system": "{standing_set}",
+    "reach": "{reach}",
+    "rounds": "{rounds}",
+    "num_ctx": "{num_ctx}",
+    "fit": "{fit}",
+    "body": {
+     "think": "{think}",
+     "firm": [
+      "num_ctx",
+      "kv_cache_type"
+     ],
+     "reasoning_effort": "{effort}",
+     "options": {
+      "cache_session": "{session}",
+      "num_ctx": "{num_ctx}",
+      "goals": "{prefer}",
+      "parallel": "{at_once}",
+      "kv_cache_type": "{kv_type}"
+     }
+    },
+    "give": {
+     "text": "text",
+     "calls": "calls"
+    },
+    "known": "{known}"
    }
   }
  ]

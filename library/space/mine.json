@@ -1,0 +1,5 @@
+{
+ "name": "My files",
+ "about": "Each person's own file store (data/_users/<person>): for work, the files of whoever the work is for. An AI working for someone reads and proposes changes here like in any space; it never reaches another person's store this way.",
+ "root": "./data/_users/{owner}"
+}

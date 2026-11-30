@@ -53,19 +53,31 @@ async def _from_pool(lib, caps: list, c: dict, pool: dict, found: list) -> dict:
     (p, n), pl = opts[fit[0]], plans[fit[0]]
     return {**c, "provider": p["id"], "asset": n, "fits": pl["fits"], "will": pl.get("will", ""), "need_gb": pl.get("need_gb"), "lane": f"""{p["id"]}/{n}""", "running": bool(pl.get("running")), "speed": SPEED(n, p["id"]), "chosen_from": [f"""{q.get("name") or q["id"]}: {m}""" for q, m in opts], "fit_count": len(fit)}
 
+def _not_here(caps: list, per: list, names: list, kept: list, c: dict, pool, owner: str) -> str:
+    """Why one machine that answered does not count for a candidate, in words."""
+    able = set.intersection(*per) if per else set()
+    if not able: return "offers nothing for " + " and ".join(caps) + (f""" ({", ".join(f"{k}: {len(x)}" for k, x in zip(caps, per))}; one model has to do all of them)""" if len(caps) > 1 else "")
+    if c.get("asset"): return f"""{c["asset"]} is not among the {len(names)} it offers for this"""
+    if kept and not names and pool is ANY: return f"""its {len(kept)} are kept by a pool's users from {owner or "work without an owner"}"""
+    return f"""none of its {len(able)} is in the pool {pool.get("name") or pool["id"]}"""
+
 async def _fit(lib, caps: list, c: dict, owner: str = "") -> dict:
     """One candidate completed (provider decided, the provider's plan, its lane), or ValueError with why not. A candidate names an asset, or a pool whose members it may be any of. Assets a pool keeps from the run's owner are passed over as if not offered, and said when one was asked for by name."""
-    found, plans, pool = [], [], ANY if c.get("pool") == "*" else lib.get("pool", c["pool"]) if c.get("pool") else None   # found: (provider, asset names it offers for every capability the role needs)
+    found, plans, pool, why = [], [], ANY if c.get("pool") == "*" else lib.get("pool", c["pool"]) if c.get("pool") else None, []   # found: (provider, asset names it offers for every capability the role needs); why: what each machine that did not count said
     for p in ([lib.get("provider", c["provider"])] if c.get("provider") else lib.list("provider")):
+        pn = p.get("name") or p["id"]
         try: per = [{a["name"] for a in await providers.assets(p, cap)} for cap in caps]
         except providers.ProviderError as e:
             if c.get("provider"): raise ValueError(str(e))
+            why.append(f"{pn}: not reached ({e})")
             continue
         names = sorted(set.intersection(*per)) if per else []
         if c.get("asset") in names and not access.allowed(lib, owner, p["id"], c["asset"]): raise ValueError(access.why_not(lib, owner, p["id"], c["asset"]))
-        names = [n for n in names if access.allowed(lib, owner, p["id"], n) and (not pool or access.holds(pool, p["id"], n))]
+        kept = [n for n in names if not access.allowed(lib, owner, p["id"], n)]
+        names = [n for n in names if n not in kept and (not pool or access.holds(pool, p["id"], n))]
         if (c.get("asset") in names) if c.get("asset") else names: found.append((p, names))
-    if not found: raise ValueError(f"""no provider offers {c.get("asset") or ("a member of the pool " + c["pool"] if pool else "anything")} for {", ".join(caps)}""" + (f" that {owner or 'work without an owner'} may use" if lib.list("pool") else ""))
+        else: why.append(f"{pn}: {_not_here(caps, per, names, kept, c, pool, owner)}")
+    if not found: raise ValueError(f"""nothing offers {c.get("asset") or ("a member of the pool " + (pool.get("name") or pool["id"]) if pool is not ANY and pool else "a model")} for {", ".join(caps)}: """ + ("; ".join(why) or "no machines are set up (Settings > Machines)"))
     if pool and not c.get("asset"): return await _from_pool(lib, caps, c, pool, found)
     if not c.get("asset") and (len(found) > 1 or len(found[0][1]) > 1): return await _from_pool(lib, caps, c, ANY, found)   # nothing chosen: as "anything that fits" - every offer is weighed, none has to be set up first
     asset = c.get("asset") or found[0][1][0]
@@ -104,7 +116,7 @@ async def place(lib, role: str, need: dict, cands: list, pin: dict = None, case:
             continue
         try: got = await _fit_all(lib, caps, c, owner)
         except ValueError as e:
-            passed.append({"asset": c.get("asset") or c.get("pool", ""), "why": str(e)})
+            passed.append({"asset": c.get("asset") or ("" if c.get("pool") == "*" else f"""pool {c.get("pool", "")}"""), "why": str(e)})   # placement over everything needs no name of its own in the reason
             continue
         if got["fits"] != "try" and all(a["fits"] != "try" for a in got.get("also", [])): return {**got, "pinned": False, "passed": passed}
         tried = tried or got   # a later candidate that fits by its plan is taken first; this one is sent only when none does

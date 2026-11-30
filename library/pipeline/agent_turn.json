@@ -76,6 +76,20 @@
    "type": "boolean",
    "default": false,
    "hint": "The project tools: read the projects its mask shows and propose changes, which wait for each project's owner. Works as agent:local for whoever started it."
+  },
+  "blocks": {
+   "label": "Context blocks",
+   "type": "object",
+   "default": [],
+   "advanced": true,
+   "hint": "Library texts (contexts, prompts, skills) placed by level: [{\"kind\", \"id\", \"level\": system | start | latest | known, \"order\"}]. system: with the standing instructions every turn; start: at the start of the conversation; latest: with the latest message; known: named only, read when needed. Set from a conversation's Context blocks panel rather than typed. known needs tools to be read (a reach, or a pipeline that gives tools); in a plain answer it is not sent.",
+   "internal": true
+  },
+  "profile": {
+   "label": "AI member (optional)",
+   "pick": "agent",
+   "default": "",
+   "hint": "An AI member (Tessa > Agents) to do it: its instructions, blocks and what it may reach of its account. Empty: no member - the values here alone."
   }
  },
  "steps": [
@@ -131,15 +145,41 @@
    }
   },
   {
-   "id": "answer",
-   "type": "agent",
+   "id": "arrange",
+   "type": "blocks",
    "needs": [
     "messages",
     "standing",
+    "blocks"
+   ],
+   "gives": [
+    "talk_set",
+    "standing_set",
+    "known"
+   ],
+   "config": {
+    "blocks": "{blocks}",
+    "talk": "messages",
+    "standing": "standing",
+    "give": {
+     "talk": "talk_set",
+     "standing": "standing_set",
+     "known": "known"
+    }
+   }
+  },
+  {
+   "id": "answer",
+   "type": "agent",
+   "needs": [
+    "talk_set",
+    "standing_set",
     "tools",
     "rounds",
     "written",
-    "projects"
+    "projects",
+    "known",
+    "profile"
    ],
    "gives": [
     "text",
@@ -150,8 +190,8 @@
    "keep": true,
    "config": {
     "role": "main",
-    "messages": "{messages}",
-    "system": "{standing}",
+    "messages": "{talk_set}",
+    "system": "{standing_set}",
     "tools": "{tools}",
     "rounds": "{rounds}",
     "written": "{written}",
@@ -161,7 +201,10 @@
      "rounds_used": "rounds",
      "open": "open"
     },
-    "projects": "{projects}"
+    "projects": "{projects}",
+    "known": "{known}",
+    "profile": "{profile}",
+    "profile_optional": true
    }
   }
  ]
