@@ -123,7 +123,7 @@ class Resources:
             facts = {}
             if "chat" in m.get("capabilities", []) or "embed" in m.get("capabilities", []):
                 try: facts = await providers.machine(p, "GET", f"""/api/model/facts?model={m["name"]}""", timeout=20.0)
-                except providers.ProviderError as e: facts = {"unread": str(e)[:300]}   # a program without header facts (or an older node): the model is still listed, by size, with why its header was not read
+                except providers.ProviderError as e: facts = {"unread": str(e)}   # a program without header facts (or an older node): the model is still listed, by size, with why its header was not read
             mid = f"""{facts["general.architecture"]}-{m["size"]}""" if facts.get("general.architecture") else f"""{m["name"].replace("-", "_")}-{m["size"]}"""   # the same file under other names is one model; without its header, a name and size are all there is to tell files apart
             with self._db() as db:
                 if facts or not db.execute("SELECT 1 FROM models WHERE id=?", (mid,)).fetchone(): self._put(db, "models", {"id": mid, "name": m["name"], "facts": {**{k: v for k, v in facts.items() if k not in ("name", "size", "source")}, "capabilities": m.get("capabilities", [])}})
@@ -368,7 +368,7 @@ class Resources:
                 t = await providers.machine(b, "POST", "/node/linktest/ticket", timeout=10.0)
                 got = await providers.machine(a, "POST", "/node/linktest", {"url": ln["url"], "ticket": t["ticket"], "mb": mb, "from": ln["a_addr"]}, timeout=600.0)
             except providers.ProviderError as e:
-                out.append({**ln, "error": str(e)[:300]})
+                out.append({**ln, "error": str(e)})
                 continue
             with self._db() as db: self._put(db, "parts", {"id": lid, "grp": a["id"], "kind": "lane", "name": f"""{a.get("name") or a["id"]} {ln["a_if"]} ~ {b.get("name") or b["id"]} {ln["b_if"]}""", "attrs": {"a": a["id"], "b": b["id"], **ln}})
             for k, unit in (("to_mb_s", "MB/s"), ("from_mb_s", "MB/s"), ("rtt_ms", "ms (median round trip)")):

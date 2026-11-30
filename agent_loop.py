@@ -280,16 +280,25 @@ register_toolset("own space", SpaceTools, lambda cfg: cfg.get("space"))
 register_toolset("files", FilesTools, lambda cfg: cfg.get("files"))
 register_toolset("pipelines", PipelineTools, lambda cfg: cfg.get("tools"))
 
+def _label(ts) -> str: return next((t["label"] for t in TOOLSETS if isinstance(ts, t["cls"])), "core" if isinstance(ts, CoreTools) else type(ts).__name__)
+
 async def _route(toolsets: list, cfg: dict) -> tuple:
-    """(tools offered, name -> toolset), narrowed by allow / deny / read_only. finish is never left out; a name served twice is a configuration error."""
-    tools, owner = [], {}
+    """(tools offered, name -> toolset, names offered once though served twice), narrowed by allow / deny / read_only; finish is never left out.
+    A name served twice where one of the two is a library pipeline offered as a tool is one call offered twice (Muninn ships its projects toolset and pipelines of the same names): the toolset serves it and the pipeline is left out. Two toolsets serving one name is a configuration error, raised with both named."""
+    deny, tools, owner, twice = set(cfg.get("deny") or []), [], {}, []
     for ts in toolsets:
         for t in await ts.tools():
-            if t["name"] in owner: raise RuntimeError(f"""agent: tool '{t["name"]}' is served by two toolsets - rename one or narrow "allow\"""")
+            if t["name"] in deny and t["name"] != "finish": continue   # left out before it can clash: deny is how a person picks between two toolsets serving one name
+            if t["name"] in owner:
+                first = owner[t["name"]]
+                if not isinstance(ts, PipelineTools) and not isinstance(first, PipelineTools): raise RuntimeError(f"""agent: tool '{t["name"]}' is served by both the "{_label(first)}" and the "{_label(ts)}" toolsets - leave one out with "deny" (its name), or rename one""")
+                twice.append(f"""{t["name"]} (its pipeline left out: the "{_label(ts if isinstance(first, PipelineTools) else first)}" toolset serves it)""")
+                if isinstance(ts, PipelineTools): continue
+                tools = [x for x in tools if x["name"] != t["name"]]
             tools.append(t)
             owner[t["name"]] = ts
-    allow, deny = set(cfg.get("allow") or []), set(cfg.get("deny") or [])
-    return [t for t in tools if t["name"] == "finish" or ((not allow or t["name"] in allow) and t["name"] not in deny and (not cfg.get("read_only") or t["annotations"].get("readOnlyHint")))], owner
+    allow = set(cfg.get("allow") or [])
+    return [t for t in tools if t["name"] == "finish" or ((not allow or t["name"] in allow) and (not cfg.get("read_only") or t["annotations"].get("readOnlyHint")))], owner, twice
 
 # --- Reading calls a model wrote as text ---
 
@@ -455,7 +464,8 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
     budget = lambda: int((win - min(win // 4, 8192)) * cpt)   # in characters; a quarter of the window (at most 8192 tokens) left for the reply
     try:
         context = "\n\n".join(c for c in [await ts.open() for ts in toolsets] if c)
-        offered, owner = await _route(toolsets, cfg)
+        offered, owner, twice = await _route(toolsets, cfg)
+        if twice: me.note("agent", step=sid, said="offered once though served twice: " + "; ".join(twice))
         if (cfg.get("check") or {}).get("tool") and cfg["check"]["tool"] not in owner: raise RuntimeError(f"""agent: the check tool {cfg["check"]["tool"]} is not served by any toolset""")
         native_tools = [{"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["inputSchema"]}} for t in offered]
         system = "\n\n".join(x for x in [*_blocks(ctx, "prompt", cfg.get("prompts")), str(cfg.get("system") or (_DEFAULT_SYSTEM if cfg["mode"] == "task" else "")), *_blocks(ctx, "context", cfg.get("contexts")), context, (_TEXT_PROTOCOL + "\n".join(json.dumps({k: t[k] for k in ("name", "description", "inputSchema")}) for t in offered)) if cfg.get("written") and offered else ""] if x)

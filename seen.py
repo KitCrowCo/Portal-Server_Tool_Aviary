@@ -33,7 +33,7 @@ class Seen:
         r["asked"], before = time.time(), {"value": r.get("value"), "error": r.get("error", "")}
         TRY_ANYWAY.set(True)   # in this background task only: a machine marked down is tried too, so one back up is seen
         try: r.update(value=await ask(), t=time.time(), error="", away=False, misses=0, missed_since=0.0)
-        except Exception as e: r.update(error=str(e)[:2000], away=type(e).__name__ == "Unreachable", misses=r.get("misses", 0) + 1, missed_since=r.get("missed_since") or time.time())   # the last answer stays, marked by its age and why it is not newer
+        except Exception as e: r.update(error=str(e), away=type(e).__name__ == "Unreachable", misses=r.get("misses", 0) + 1, missed_since=r.get("missed_since") or time.time())   # the last answer stays, marked by its age and why it is not newer
         self._save()
         for fn in self.listeners: fn(key, before, r)
 

@@ -196,7 +196,7 @@ class Director:
         except Exception as e:
             err = f"{type(e).__name__}: {e}"
             if warm: out, err = {**{k: None for k in P.gives(step)}, P.mark(step): True}, None   # a warm run goes on past a step that fails on the empty values before it
-            if warm: run.note("warm_skip", step=step["id"], why=f"{type(e).__name__}: {e}"[:300])
+            if warm: run.note("warm_skip", step=step["id"], why=f"{type(e).__name__}: {e}")
         if lane: self.held[lane].discard((run.id, step["id"]))
         del run.busy[step["id"]]
         if out:

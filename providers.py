@@ -65,7 +65,7 @@ async def _foreign(p: dict, method: str, path: str, body=None, timeout=60.0):
         _slow(p, f"{method} {path}", t0)
         DOWN.pop(p["id"], None)
     except httpx.HTTPError as e: _lost(p, e, "cannot be reached")
-    if r.status_code != 200: _fail(p, f"{method} {path} answered {r.status_code}: {r.text[:300]}")
+    if r.status_code != 200: _fail(p, f"{method} {path} answered {r.status_code}: {r.text}")
     return r.json() if r.content.strip() else {}   # some servers answer an act with 200 and nothing (Ollama's delete)
 
 async def server_do(p: dict, verb: str, model: str, timeout: float = 60.0) -> dict:
@@ -102,7 +102,7 @@ async def fetch(p: dict, location: str, path: str) -> bytes:
     try:
         async with _client(p, 600.0, 30.0) as c: r = await c.get(f"""{p["url"]}/files/{location}/{path}""", headers=_head(p))
     except httpx.HTTPError as e: _lost(p, e, f"lost fetching {location}/{path}")
-    if r.status_code != 200: _fail(p, f"""{location}/{path} answered {r.status_code}: {r.text[:300]}""")
+    if r.status_code != 200: _fail(p, f"""{location}/{path} answered {r.status_code}: {r.text}""")
     return r.content
 
 async def put(p: dict, location: str, path: str, data: bytes, overwrite: bool = False) -> dict:
@@ -110,7 +110,7 @@ async def put(p: dict, location: str, path: str, data: bytes, overwrite: bool = 
     try:
         async with _client(p, 600.0, 600.0) as c: r = await c.put(f"""{p["url"]}/files/{location}/{path}""" + ("?overwrite=1" if overwrite else ""), content=data, headers=_head(p))
     except httpx.HTTPError as e: _lost(p, e, f"lost writing {location}/{path}")
-    if r.status_code != 200: _fail(p, f"""writing {location}/{path} answered {r.status_code}: {r.text[:300]}""")
+    if r.status_code != 200: _fail(p, f"""writing {location}/{path} answered {r.status_code}: {r.text}""")
     return r.json()
 
 def _head(p: dict) -> dict: return {"Authorization": f"""Bearer {p["key"]}"""} if p.get("key") else {}
@@ -136,7 +136,7 @@ async def ask(p: dict, verb: str, query: str = "", body: dict = None, timeout: f
         _slow(p, verb, t0)
     except httpx.HTTPError as e: _lost(p, e, "cannot be reached")
     DOWN.pop(p["id"], None)
-    if r.status_code != 200: raise ProviderError(f"""{p.get("name") or p["id"]} answered {verb} with {r.status_code}: {r.text[:300]}""")
+    if r.status_code != 200: raise ProviderError(f"""{p.get("name") or p["id"]} answered {verb} with {r.status_code}: {r.text}""")
     return r.json()
 
 async def assets(p: dict, capability: str = "", timeout: float = 60.0) -> list: return (await ask(p, "assets", f"?capability={capability}" if capability else "", timeout=timeout))["models"]
@@ -148,7 +148,7 @@ async def manage(p: dict, method: str, kind: str = "", name: str = "", body: dic
     try:
         async with _client(p, 120.0, 30.0) as c: r = await c.request(method, f"""{p["url"]}{path}""", headers=_head(p), json=body)
     except httpx.HTTPError as e: _lost(p, e, "cannot be reached")
-    if r.status_code != 200: _fail(p, f"""{method} {path} answered {r.status_code}: {r.text[:400]}""")
+    if r.status_code != 200: _fail(p, f"""{method} {path} answered {r.status_code}: {r.text}""")
     return r.json()
 
 async def machine(p: dict, method: str, path: str, body: dict = None, timeout: float = 60.0):
@@ -161,7 +161,7 @@ async def machine_lines(p: dict, path: str, body: dict):
     try:
         async with _client(p, None, 60.0) as c:
             async with c.stream("POST", p["url"] + path, headers=_head(p), json=body) as r:
-                if r.status_code != 200: _fail(p, f"""POST {path} answered {r.status_code}: {(await r.aread()).decode(errors="replace")[:400]}""")
+                if r.status_code != 200: _fail(p, f"""POST {path} answered {r.status_code}: {(await r.aread()).decode(errors="replace")}""")
                 async for line in r.aiter_lines():
                     if line.strip(): yield json.loads(line)
     except httpx.HTTPError as e: _lost(p, e, f"lost during {path}")
@@ -180,7 +180,7 @@ async def run(p: dict, capability: str, body: dict, rid: str = "", on_event=None
     try:
         async with _client(p, HEARD_S, 60.0) as c:
             async with c.stream("POST", f"""{p["url"]}/run/{capability}?shape=events""", headers={**_head(p), **({"X-Request-Id": rid} if rid else {})}, json=body) as r:
-                if r.status_code != 200: _fail(p, f"""refused {capability} with {r.status_code}: {(await r.aread()).decode(errors="replace")[:400]}""")
+                if r.status_code != 200: _fail(p, f"""refused {capability} with {r.status_code}: {(await r.aread()).decode(errors="replace")}""")
                 async for line in r.aiter_lines():
                     if not line.strip(): continue
                     ev = json.loads(line)
@@ -214,11 +214,11 @@ async def _tr_run(p: dict, tr: dict, capability: str, body: dict, out: dict, on_
             if not w.get("stream"):
                 path, method = re.sub(r"\{(\w+)\}", lambda m: urllib.parse.quote(str(req.get(m.group(1), "")), safe=""), w["path"]), w.get("method", "POST").upper()
                 r = await c.request(method, p["url"] + path, headers=_head(p), **({} if method == "GET" else {"json": _fill(w.get("body") or {}, req)}))
-                if r.status_code != 200: _fail(p, f"""{capability}: {w["path"]} answered {r.status_code}: {r.text[:300]}""")
+                if r.status_code != 200: _fail(p, f"""{capability}: {w["path"]} answered {r.status_code}: {r.text}""")
                 piece(r.json())
             else:
                 async with c.stream("POST", p["url"] + w["path"], headers=_head(p), json=_fill(w["body"], req)) as r:
-                    if r.status_code != 200: _fail(p, f"""{capability}: {w["path"]} answered {r.status_code}: {(await r.aread()).decode(errors="replace")[:300]}""")
+                    if r.status_code != 200: _fail(p, f"""{capability}: {w["path"]} answered {r.status_code}: {(await r.aread()).decode(errors="replace")}""")
                     async for line in r.aiter_lines():
                         if line.strip(): piece(json.loads(line))
     except httpx.HTTPError as e: _lost(p, e, f"lost during {capability}")
@@ -245,7 +245,7 @@ async def run_detached(p: dict, capability: str, body: dict, rid: str) -> dict:
     try:
         async with _client(p, 90.0, 60.0) as c:
             r = await c.post(f"""{p["url"]}/run/{capability}?background=1""", headers={**_head(p), "X-Request-Id": rid}, json=body)
-            if r.status_code != 200: _fail(p, f"refused {capability} with {r.status_code}: {r.text[:400]}")
+            if r.status_code != 200: _fail(p, f"refused {capability} with {r.status_code}: {r.text}")
             jid = r.json()["job"]
             try:
                 while (d := (await c.get(f"""{p["url"]}/jobs/{jid}?wait=30""", headers=_head(p))).json()).get("phase") != "done":

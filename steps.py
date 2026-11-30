@@ -59,7 +59,7 @@ async def capability(config: dict, inputs: dict, ctx) -> dict:
                 if tries == 3 or not isinstance(body.get("messages"), list) or len(body["messages"]) < 2 or not too_long(str(e)): raise
                 win = window_of(str(e)) or int((body.get("options") or {}).get("num_ctx") or 0)
                 body = {**body, "messages": fitted(body["messages"], int((win - min(win // 4, 4096)) * 2.5) if win else sum(len(str(m.get("content", ""))) for m in body["messages"]) * 2 // 3)}
-                ctx.run.note("fit", step=ctx.step["id"], window=win, messages=len(body["messages"]), said=str(e)[:300])
+                ctx.run.note("fit", step=ctx.step["id"], window=win, messages=len(body["messages"]), said=str(e))
         out.update(seconds=round(time.time() - t0, 3), provider=p["id"], asset=b.get("asset", ""))   # where it was done: a result kept on that machine (an encoding) names it
         ctx.run.note("work", step=ctx.step["id"], role=config["role"], capability=config["capability"], provider=p["id"], asset=b.get("asset", ""), usage=out.get("usage") or {})   # where the work was done and what the provider reported of it, kept with the run whatever the plan gives or keeps: the source of measure.py's rows
         return out
@@ -78,7 +78,7 @@ async def _warm(config: dict, inputs: dict, ctx, b: dict) -> dict:
     if config["role"] in (ctx.run.meta.get("warm_roles") or [config["role"]]) and config["role"] not in ctx.run.meta.setdefault("warmed", {}):
         p, t0 = ctx.director.aviary.lib.get("provider", b["provider"]), time.time()
         try: said = await providers.warm(p, config["capability"], b.get("asset", ""), _body(b, config, inputs))
-        except providers.ProviderError as e: said = {"error": str(e)[:400]}
+        except providers.ProviderError as e: said = {"error": str(e)}
         ctx.run.meta["warmed"][config["role"]] = {**said, "provider": p["id"], "asset": b.get("asset", ""), "capability": config["capability"], "seconds": round(time.time() - t0, 2)}
         ctx.run.note("warmed", step=ctx.step["id"], role=config["role"], **ctx.run.meta["warmed"][config["role"]])
     return {name: None for name in config.get("give") or {"text": "text"}}
