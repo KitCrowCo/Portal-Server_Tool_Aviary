@@ -333,6 +333,26 @@ register_toolset("files", SpacesFiles, lambda cfg: cfg.get("files"))
 register_toolset("pipelines", PipelineTools, lambda cfg: cfg.get("tools"))
 register_toolset("known blocks", KnownTools, lambda cfg: cfg.get("known"))
 
+def _open_sets(cfg: dict, ctx, me, sid: str) -> tuple:
+    """(toolsets, {label: why}): each toolset the config switches on, made on its own. One that cannot be made (a permission it lacks, a module missing) is left out of this run with a note, and the agent is told what is missing - the rest of the work goes on."""
+    out, left = [], {}
+    for t in TOOLSETS:
+        if not t["active"](cfg): continue
+        try: out.append(t["cls"](cfg, ctx))
+        except Exception as e: left[t["label"]] = f"{type(e).__name__}: {e}"; me.note("agent", step=sid, said=f"""toolset "{t['label']}" left out: {left[t['label']]}""")
+    return out, left
+
+async def _said(ts, left: dict, me, sid: str) -> str:
+    """A toolset's opening text; one whose opening fails is left out the same way (its label added to left). The core tools (finish, notes) are never left out: without them the loop cannot end."""
+    if isinstance(ts, CoreTools): return await ts.open()
+    try: return await ts.open()
+    except Exception as e:
+        left[_label(ts)] = f"{type(e).__name__}: {e}"
+        me.note("agent", step=sid, said=f"""toolset "{_label(ts)}" left out: {left[_label(ts)]}""")
+        return ""
+
+def _left_out_text(left: dict) -> str: return "Not available in this run (say so if the work needs them): " + "; ".join(f"{k} ({v})" for k, v in left.items()) if left else ""
+
 def _label(ts) -> str: return next((t["label"] for t in TOOLSETS if isinstance(ts, t["cls"])), "core" if isinstance(ts, CoreTools) else type(ts).__name__)
 
 async def _route(toolsets: list, cfg: dict) -> tuple:
@@ -526,14 +546,16 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
     b, p = steps._bound(ctx, cfg["role"])
     if me.meta.get("warm"): return await steps._warm({"role": cfg["role"], "capability": "chat", "body": config.get("body") or {}, "give": config.get("give") or {"text": "text"}}, inputs, ctx, b)   # a warm run loads the model with this step's options; its tools are not opened (opening may change things), so its standing prompt is read with the first round
     core = CoreTools(cfg, ctx)
-    toolsets = [t["cls"](cfg, ctx) for t in TOOLSETS if t["active"](cfg)] + [core]   # the work's own tools first, finish and notes last
+    toolsets, left_out = _open_sets(cfg, ctx, me, sid)
+    toolsets += [core]   # the work's own tools first, finish and notes last
     kept = me.dir / "agent" / f"{sid}.json"
     state = json.loads(kept.read_text()) if kept.exists() else None
     out, most = {"status": "rounds", "text": ""}, int(cfg.get("rounds") or 40)
     win, cpt, overflows = int(cfg.get("num_ctx") or 32768), 3.0, 0   # win: the context window in tokens (the setting, lowered when the program says its own is smaller); cpt: characters per token, learned from the program's own counts
     budget = lambda: int((win - min(win // 4, 8192)) * cpt)   # in characters; a quarter of the window (at most 8192 tokens) left for the reply
     try:
-        context = "\n\n".join(c for c in [await ts.open() for ts in toolsets] if c)
+        context = "\n\n".join(c for c in [*[await _said(ts, left_out, me, sid) for ts in list(toolsets)], _left_out_text(left_out)] if c)
+        toolsets = [ts for ts in toolsets if _label(ts) not in left_out]
         offered, owner, twice = await _route(toolsets, cfg)
         if twice: me.note("agent", step=sid, said="offered once though served twice: " + "; ".join(twice))
         if (cfg.get("check") or {}).get("tool") and cfg["check"]["tool"] not in owner: raise RuntimeError(f"""agent: the check tool {cfg["check"]["tool"]} is not served by any toolset""")
