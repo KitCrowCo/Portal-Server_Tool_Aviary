@@ -226,10 +226,11 @@
   },
   "loras": {
    "label": "LoRAs applied",
-   "many": true,
+   "type": "list",
+   "items": "text",
    "default": [],
    "advanced": true,
-   "hint": "Adapter files (in the machine's loras place) the answering model is started with; a stream gets its identity's. A different set restarts the model with them. Machines that cannot take adapters ignore this."
+   "hint": "Adapter files (in the machine's loras place) the answering model is started with; a stream gets its identity's. A different set restarts the model with them. Machines that cannot take adapters ignore this. One file name per line."
   },
   "draft": {
    "label": "Draft model",
