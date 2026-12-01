@@ -2,7 +2,7 @@
 What fills a role is a list of candidates, in order of preference: [{"asset", "provider", "when": expression, "body": {request defaults}, "streams": n, "note"}]. A candidate may name a "pool" (access.py) instead of an asset: any member of that set that fits, so the choice among machines and models is made when the work starts, from what is free. "also": further candidates used together with it, for a role that takes several assets at once. "when" says the cases a candidate is for, over the role's facts and the caller's own (the run's "case": speed wanted, how private, ...); none = always. One role can so be a small quick model by default, a larger one for a long prompt and another when images come with it.
 Candidates come from profiles (library kind "bindings": {"id", "inherits", "roles": {role: [candidates] or one candidate}}); a later profile's list for a role replaces an earlier one's. A pin ({role: candidate}, from the run) stands above all of it: it is used or the run is not placed, nothing is switched.
 Without a pin the first candidate whose case holds, which a provider offers and which fits there (the provider's own plan) is taken, and the ones passed over are recorded with the reason. Nothing is guessed: a role with nothing said and several possible assets is refused with the choices."""
-import asyncio
+import re, asyncio
 from . import providers, access
 
 _SAFE = {"len": len, "str": str, "int": int, "float": float, "bool": bool, "min": min, "max": max, "sum": sum, "any": any, "all": all, "isinstance": isinstance}
@@ -61,12 +61,17 @@ def _not_here(caps: list, per: list, names: list, kept: list, c: dict, pool, own
     if kept and not names and pool is ANY: return f"""its {len(kept)} are kept by a pool's users from {owner or "work without an owner"}"""
     return f"""none of its {len(able)} is in the pool {pool.get("name") or pool["id"]}"""
 
+def _own(lib, assets: list) -> list:
+    """What a machine offers as its own: a model it only passes on from another machine of this portal (its "remote" program, named <that machine>/<model>) is that machine's own and offered there, so it is not counted again here - a route would add a hop through this machine and hide which machine does the work (as in Corvid's choices)."""
+    routed = {re.sub(r"[^A-Za-z0-9_-]", "_", q["id"])[:40] for q in lib.list("provider")}
+    return [a for a in assets if not (a.get("adapter") == "remote" and str(a.get("name", "")).split("/", 1)[0] in routed)]
+
 async def _fit(lib, caps: list, c: dict, owner: str = "") -> dict:
     """One candidate completed (provider decided, the provider's plan, its lane), or ValueError with why not. A candidate names an asset, or a pool whose members it may be any of. Assets a pool keeps from the run's owner are passed over as if not offered, and said when one was asked for by name."""
     found, plans, pool, why = [], [], ANY if c.get("pool") == "*" else lib.get("pool", c["pool"]) if c.get("pool") else None, []   # found: (provider, asset names it offers for every capability the role needs); why: what each machine that did not count said
     for p in ([lib.get("provider", c["provider"])] if c.get("provider") else lib.list("provider")):
         pn = p.get("name") or p["id"]
-        try: per = [{a["name"] for a in await providers.assets(p, cap)} for cap in caps]
+        try: per = [{a["name"] for a in _own(lib, await providers.assets(p, cap))} for cap in caps]
         except providers.ProviderError as e:
             if c.get("provider"): raise ValueError(str(e))
             why.append(f"{pn}: not reached ({e})")
@@ -77,7 +82,7 @@ async def _fit(lib, caps: list, c: dict, owner: str = "") -> dict:
         names = [n for n in names if n not in kept and (not pool or access.holds(pool, p["id"], n))]
         if (c.get("asset") in names) if c.get("asset") else names: found.append((p, names))
         else: why.append(f"{pn}: {_not_here(caps, per, names, kept, c, pool, owner)}")
-    if not found: raise ValueError(f"""nothing offers {c.get("asset") or ("a member of the pool " + (pool.get("name") or pool["id"]) if pool is not ANY and pool else "a model")} for {", ".join(caps)}: """ + ("; ".join(why) or "no machines are set up (Settings > Machines)"))
+    if not found: raise ValueError(f"""nothing offers {c.get("asset") or ("a member of the pool " + (pool.get("name") or pool["id"]) if pool is not ANY and pool else "a model")} for {", ".join(caps)}: """ + ("; ".join(why) or "no machines are set up (Settings > Machines)") + (" - where every machine offers nothing, either no machine has the program for it installed and active, or the program finds no model file it can use (Settings > Machines > What each machine runs: the program and what it says it looks for)" if why and all("offers nothing" in w for w in why) else ""))
     if pool and not c.get("asset"): return await _from_pool(lib, caps, c, pool, found)
     if not c.get("asset") and (len(found) > 1 or len(found[0][1]) > 1): return await _from_pool(lib, caps, c, ANY, found)   # nothing chosen: as "anything that fits" - every offer is weighed, none has to be set up first
     asset = c.get("asset") or found[0][1][0]
