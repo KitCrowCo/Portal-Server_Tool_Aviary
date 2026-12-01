@@ -126,11 +126,31 @@ async def texts(config: dict, inputs: dict, ctx) -> dict:
 
 LEVELS = {"system": "with the standing instructions, every turn", "start": "at the start of the conversation (its first message), dropped first when the window is tight", "latest": "with the latest message, every turn", "known": "not sent: named to the model, which reads it when it needs it (read_block)"}   # where a context block goes in what a model is sent; the level belongs to the use of a block, not to the block
 
-def arrange(lib, blocks, standing: str, messages: list) -> tuple:
-    """(standing, messages, known) with context blocks placed by their level: [{"kind": prompt | context | skill, "id", "level": one of LEVELS, "order": a number within the level}]. The same block may be system-level in one set and latest-level in another. known: [{"kind", "id", "name", "about"}] for the model to read on asking. A block the library does not hold stops the work: an instruction is never left out silently."""
-    blocks = sorted((b for b in (blocks or []) if b.get("id")), key=lambda b: (float(b.get("order") or 0), b["id"]))
+FILL = re.compile(r"\{\{\s*([^{}\s][^{}]*?)\s*\}\}")   # a key in a block's text: {{Name}}
+
+def filled(text: str, values: dict) -> str:
+    """A block's text with its {{keys}} replaced by the values given; a key without a value stays as written, so a template reads as one."""
+    return FILL.sub(lambda m: str(values[m.group(1)]) if m.group(1) in values else m.group(0), str(text))
+
+def expand(lib, blocks, fill: dict = None, inside: tuple = ()) -> list:
+    """The blocks with each assembly (kind "assembly": a named, ordered set of blocks kept in the library, with default values for their {{keys}}) replaced by its own blocks, recursively, in their order at the assembly's place. Each block carries the values that hold for it ("fill"): the assembly's defaults, then the caller's (the conversation's), then those of the entry that names it - the nearest wins. A block inside an assembly keeps its own level; the assembly entry's level is for those that name none. An assembly that holds itself, or one the library does not hold, stops the work."""
+    out, fill = [], fill or {}
+    for b in sorted((b for b in (blocks or []) if b.get("id")), key=lambda b: (float(b.get("order") or 0), b["id"])):
+        if b.get("kind") != "assembly":
+            out.append({**b, "fill": {**fill, **(b.get("fill") or {})}})
+            continue
+        if b["id"] in inside: raise ValueError(f"""assembly {b["id"]} holds itself (through {" > ".join(inside)})""")
+        if not lib.has("assembly", b["id"]): raise ValueError(f"""the library holds no assembly {b["id"]}""")
+        a = lib.get("assembly", b["id"])
+        inner = [{**x, "order": float(b.get("order") or 0) + (i + 1) / 1000, **({} if x.get("level") or not b.get("level") else {"level": b["level"]})} for i, x in enumerate(sorted((x for x in a.get("blocks") or [] if x.get("id")), key=lambda x: (float(x.get("order") or 0), x["id"])))]
+        out += expand(lib, inner, {**(a.get("fill") or {}), **fill, **(b.get("fill") or {})}, (*inside, b["id"]))
+    return out
+
+def arrange(lib, blocks, standing: str, messages: list, fill: dict = None) -> tuple:
+    """(standing, messages, known) with context blocks placed by their level: [{"kind": prompt | context | skill | assembly, "id", "level": one of LEVELS, "order": a number within the level, "fill": values for {{keys}}}]. Assemblies are opened first (expand); fill: the caller's values for {{keys}}. The same block may be system-level in one set and latest-level in another. known: [{"kind", "id", "name", "about"}] for the model to read on asking (read whole, keys unfilled). A block the library does not hold stops the work: an instruction is never left out silently."""
+    blocks = sorted(expand(lib, blocks, fill), key=lambda b: float(b.get("order") or 0))
     if missing := [f"""{b.get("kind", "context")} {b["id"]}""" for b in blocks if not lib.has(b.get("kind", "context"), b["id"])]: raise ValueError(f"""the library holds no {", ".join(missing)}""")
-    text = lambda lv: "\n\n".join(str(lib.get(b.get("kind", "context"), b["id"]).get("text", "")) for b in blocks if b.get("level", "system") == lv)
+    text = lambda lv: "\n\n".join(filled(lib.get(b.get("kind", "context"), b["id"]).get("text", ""), b.get("fill") or {}) for b in blocks if b.get("level", "system") == lv)
     first, last = next((i for i, m in enumerate(messages) if m.get("role") == "user"), None), next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), None)
     msgs = [dict(m) for m in messages]
     for i, lv in ((first, "start"), (last, "latest")):
@@ -139,8 +159,8 @@ def arrange(lib, blocks, standing: str, messages: list) -> tuple:
     return "\n\n".join(x for x in (standing, text("system")) if x), msgs, known
 
 async def blocks(config: dict, inputs: dict, ctx) -> dict:
-    """Context blocks placed by their level (arrange): config {"blocks": template (the list), "standing": input name, "talk": input name, "give": {"standing", "talk", "known"}: names}. No blocks: the standing instructions and the talk as they came."""
-    st, talk, known = arrange(ctx.director.aviary.lib, P.render(config.get("blocks"), inputs) or [], str(inputs.get(config["standing"]) or ""), list(inputs.get(config["talk"]) or []))
+    """Context blocks placed by their level (arrange): config {"blocks": template (the list), "fill": template (values for {{keys}}), "standing": input name, "talk": input name, "give": {"standing", "talk", "known"}: names}. No blocks: the standing instructions and the talk as they came."""
+    st, talk, known = arrange(ctx.director.aviary.lib, P.render(config.get("blocks"), inputs) or [], str(inputs.get(config["standing"]) or ""), list(inputs.get(config["talk"]) or []), P.render(config.get("fill"), inputs) or {})
     g = config.get("give") or {}
     return {g.get("standing", "standing"): st, g.get("talk", "talk"): talk, g.get("known", "known"): known}
 

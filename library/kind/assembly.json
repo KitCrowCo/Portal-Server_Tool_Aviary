@@ -1,0 +1,30 @@
+{
+ "name": "Assemblies",
+ "about": "A named, ordered set of blocks (contexts, prompts, skills, other assemblies), each with its level, kept to be used whole wherever blocks are chosen - a system prompt made of pieces, a user prompt, a knowledge group's context. Texts may hold keys like {{Name}}; the assembly gives their default values, the conversation or the entry that uses it may give others.",
+ "fields": {
+  "name": {
+   "label": "Name"
+  },
+  "about": {
+   "label": "What it is for",
+   "hint": "One line, shown where it is chosen."
+  },
+  "blocks": {
+   "label": "Its blocks",
+   "type": "object",
+   "default": [],
+   "hint": "[{\"kind\": context | prompt | skill | assembly, \"id\", \"level\": system | start | latest | known (empty: the level of the entry that uses this assembly), \"order\", \"fill\": {key: value}}] in order."
+  },
+  "fill": {
+   "label": "Default values for {{keys}}",
+   "type": "object",
+   "default": {},
+   "hint": "{\"Name\": \"Tessa\", ...}: used where the conversation and the entry give none."
+  },
+  "tags": {
+   "label": "Tags",
+   "type": "list",
+   "default": []
+  }
+ }
+}

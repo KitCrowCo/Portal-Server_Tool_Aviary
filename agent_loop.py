@@ -541,7 +541,7 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
     cfg["mode"] = cfg.get("mode") or ("task" if cfg.get("task") else "answer")
     for f in PREPARE: cfg = f(cfg, ctx)
     first = list(cfg["messages"]) if cfg["mode"] == "answer" else [{"role": "user", "content": str(cfg.get("task", ""))}]
-    placed, first, known = steps.arrange(ctx.director.aviary.lib, cfg.get("blocks"), "", first)   # the step's own context blocks (an AI member's): system-level ones join its instructions, start and latest ones its first messages, known ones are read on asking
+    placed, first, known = steps.arrange(ctx.director.aviary.lib, cfg.get("blocks"), "", first, cfg.get("fill"))   # the step's own context blocks (an AI member's): system-level ones join its instructions, start and latest ones its first messages, known ones are read on asking
     cfg["known"] = [*(cfg.get("known") or []), *known]
     b, p = steps._bound(ctx, cfg["role"])
     if me.meta.get("warm"): return await steps._warm({"role": cfg["role"], "capability": "chat", "body": config.get("body") or {}, "give": config.get("give") or {"text": "text"}}, inputs, ctx, b)   # a warm run loads the model with this step's options; its tools are not opened (opening may change things), so its standing prompt is read with the first round

@@ -106,17 +106,19 @@
    "hint": "How precisely the model's context memory (the KV cache) is kept: lower precision holds a longer context in the same memory, with some loss of quality. Set: used exactly, the machine plans everything else around it (it needs flash attention, which the machine turns on). Some GPUs give wrong output with q4 types (the machine's own rules say which); empty lets the machine choose. Takes effect when the model is next loaded."
   },
   "prompt": {
-   "label": "System prompt, part 1: a kept prompt",
+   "label": "Kept prompt (older form)",
    "pick": "prompt",
    "default": "",
-   "hint": "The system prompt is the one message (role \"system\") the model is sent first with every turn, before the conversation; it is not a message of the conversation and is sent again each turn. It is made of three parts, in this order: 1. this prompt, kept in the library (Prompts); 2. the contexts; 3. the instructions below. What the model was actually sent: the button What the model was sent last, below these settings."
+   "hint": "The older way to begin the system prompt: one prompt from the library, sent before the contexts and the standing instructions. The system prompt is now the blocks placed at the system level (Context blocks); Context blocks for the conversation offers to move this and the contexts into blocks.",
+   "advanced": true
   },
   "contexts": {
-   "label": "System prompt, part 2: contexts",
+   "label": "Contexts (older form)",
    "pick": "context",
    "many": true,
    "default": [],
-   "hint": "Background texts kept in the library (Contexts), added to the system prompt after the kept prompt, one after another. Elsewhere these are often called a system message, a persona, or context."
+   "hint": "The older way to add background texts to the system prompt, after the kept prompt. Blocks at the system level do the same and can be ordered, grouped (assemblies) and filled ({{keys}}).",
+   "advanced": true
   },
   "system": {
    "label": "System prompt, part 3: this conversation's instructions",
@@ -217,12 +219,18 @@
    "hint": "how: cut (its start, saying how much was left out), whole (never), or pipeline (a library pipeline given text, chars and tool, whose text is used - for example a small model rewriting it); chars: the length a result may have; pipeline: its id."
   },
   "blocks": {
-   "label": "Context blocks",
+   "label": "System prompt and context: blocks",
    "type": "object",
    "default": [],
-   "advanced": true,
-   "hint": "Library texts (contexts, prompts, skills) placed by level: [{\"kind\", \"id\", \"level\": system | start | latest | known, \"order\"}]. system: with the standing instructions every turn; start: at the start of the conversation; latest: with the latest message; known: named only, read when needed. Set from a conversation's Context blocks panel rather than typed. known needs tools to be read (a reach, or a pipeline that gives tools); in a plain answer it is not sent.",
+   "hint": "Library texts (contexts, prompts, skills, assemblies) placed by level: [{\"kind\", \"id\", \"level\": system | start | latest | known, \"order\", \"fill\"}]. system: the system prompt, with the standing instructions, every turn; start: at the start of the conversation; latest: with the latest message; known: named to the model, read when it asks. An assembly is opened into its own blocks. Edited in the conversation's Context blocks panel.",
    "internal": true
+  },
+  "fill": {
+   "label": "Values for {{keys}} in blocks",
+   "type": "object",
+   "default": {},
+   "advanced": true,
+   "hint": "{\"Name\": \"Tessa\", ...}: fills {{Name}} wherever a block's text has it, above an assembly's own defaults; an entry's own values stand above these."
   },
   "loras": {
    "label": "LoRAs applied",
@@ -398,7 +406,8 @@
    "needs": [
     "talk",
     "standing",
-    "blocks"
+    "blocks",
+    "fill"
    ],
    "gives": [
     "talk_set",
@@ -413,7 +422,8 @@
      "talk": "talk_set",
      "standing": "standing_set",
      "known": "known"
-    }
+    },
+    "fill": "{fill}"
    }
   },
   {
