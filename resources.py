@@ -187,14 +187,29 @@ class Resources:
             if "Not Found" in str(e): raise providers.ProviderError(f"""{p.get("name") or p["id"]} runs a Magpie older than /api/model/where: update it (Settings, Machines, Update) to move, remove or rename its models""")
             raise
 
+    async def reach(self, a: dict, b: dict) -> dict:
+        """The address a should use to send to b: {"url", "via", "mb_s"}. Of the networks the two share (lanes), the one measured fastest from a to b (Test on either machine); unmeasured lanes after measured ones, b's own url first among those. b's own url as this portal knows it is used only when no lane is found and it does not name this portal's own machine (localhost, 127.x): that address would reach a itself."""
+        loop = (urllib.parse.urlsplit(b["url"]).hostname or "") in ("localhost", "::1") or (urllib.parse.urlsplit(b["url"]).hostname or "").startswith("127.")
+        try: lanes = await self.lanes(a, b)
+        except providers.ProviderError: lanes = []
+        figs = self.figures(f"""{a["id"]}~{b["id"]}@""", prefix=True)
+        speed = lambda ln: ((figs.get(f"""{a["id"]}~{b["id"]}@{ln["a_if"]}-{ln["b_if"]}""") or {}).get("to_mb_s") or {}).get("best")
+        lanes = [ln for ln in lanes if speed(ln) is not None or not ln["b_addr"].startswith("169.254.")]   # a link-local address (an unaddressed cable) is used only once a test went through it: with two such cables the system may send by the other one
+        if lanes and (best := max(lanes, key=lambda ln: (speed(ln) is not None, speed(ln) or 0, not loop and ln["url"].split("//")[1].split(":")[0] == urllib.parse.urlsplit(b["url"]).hostname))): return {"url": best["url"], "via": f"""{best["a_if"]} -> {best["b_if"]}""", "mb_s": speed(best)}
+        if loop: raise providers.ProviderError(f"""{b.get("name") or b["id"]} is known here as {b["url"]} (this portal's own machine), and no network it shares with {a.get("name") or a["id"]} was found to send over: Test on both machines lists their networks""")
+        return {"url": b["url"], "via": "its address as this portal knows it", "mb_s": None}
+
     async def copy(self, mid: str, src: dict, name: str, dst: dict, note=lambda s: None) -> dict:
         """A copy of the model on dst, sent by src straight to dst (dst makes a ticket for each folder, so neither holds the other's key). Each file lands where the program reading it on dst looks: the same place and path as on src (places are named alike on every machine: text_models/gguf_local/...), unless src's program keeps it otherwise (an Ollama store's blob becomes text_models/gguf_local/<name>.gguf). Checked by size and header once there."""
         if not (w := await self.where(src, name)): raise providers.ProviderError(f"""{src.get("name") or src["id"]} cannot say where {name}'s files are, so it cannot be copied from there (a model an outside server keeps is copied by that server)""")
+        way = await self.reach(src, dst)
+        fast = f"""{way["mb_s"]:.1f} MB/s measured""" if way["mb_s"] else "not measured yet"
+        note(f"""{src.get("name") or src["id"]} sends to {way["url"]} ({way["via"]}, {fast})""")
         for f in w["files"]:
             to = f["to"]
             t = await providers.machine(dst, "POST", "/files/ticket", {"location": to["location"], "under": to["path"].rsplit("/", 1)[0] if "/" in to["path"] else to["path"], "seconds": 6 * 3600}, timeout=10.0)
             note(f"""sending {f["path"].rsplit("/", 1)[-1]} ({f["size"] / 1e9:.1f} GB) to {to["location"]}/{to["path"]}""")
-            try: await providers.machine(src, "POST", "/files/send", {"from": {"location": f["location"], "path": f["path"]}, "to": {"url": dst["url"], "ticket": t["ticket"], "location": to["location"], "path": to["path"]}}, timeout=24 * 3600.0)
+            try: await providers.machine(src, "POST", "/files/send", {"from": {"location": f["location"], "path": f["path"]}, "to": {"url": way["url"], "ticket": t["ticket"], "location": to["location"], "path": to["path"]}}, timeout=24 * 3600.0)
             except providers.ProviderError as e:
                 if f is w["files"][0] or "exists" not in str(e): raise
                 note(f"""{to["path"]} is there already: kept as it is (a file the model shares, such as a vision projector another quantization of it brought)""")   # nothing is replaced
@@ -380,13 +395,15 @@ class Resources:
         """The other machines a path test from p goes to: every provider that speaks the node contract, but p."""
         return [q for q in self.lib.list("provider") if not q.get("speaks") and q["id"] != p["id"]]
 
-    async def characterize(self, p: dict, models: list, note=lambda s: None, among: list = None) -> dict:
+    async def characterize(self, p: dict, models: list, note=lambda s: None, among: list = None, system: bool = True) -> dict:
         """The tests in order: the machine, the path to it from this portal, the paths to the other machines and each lane to them (each network they share; only those in among, provider ids, when given), then each model named ([(name, id)]). Each result is kept as it comes, so a stop keeps what was done; a path a machine cannot test (an older node, one that is off) is noted and passed."""
-        out = {"machine": await self.test_machine(p)}
-        note("machine tested")
-        out["link"] = await self.test_link(p)
-        note("path from this portal tested")
-        for q in [q for q in self.others(p) if among is None or q["id"] in among]:
+        out = {}
+        if system:   # system False: only the models (the machine and its paths were measured on their own)
+            out["machine"] = await self.test_machine(p)
+            note("machine tested")
+            out["link"] = await self.test_link(p)
+            note("path from this portal tested")
+        for q in [q for q in self.others(p) if system and (among is None or q["id"] in among)]:
             try: out[f"""link~{q["id"]}"""] = await self.test_link_between(p, q)
             except providers.ProviderError as e: out[f"""link~{q["id"]}"""] = {"error": str(e)}
             try: out[f"""lanes~{q["id"]}"""] = await self.test_lanes(p, q)
