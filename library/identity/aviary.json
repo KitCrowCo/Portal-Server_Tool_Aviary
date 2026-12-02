@@ -1,9 +1,11 @@
 {
  "name": "Aviary",
- "about": "The engine's own account: operations (where work runs, requests at once, priorities) and the work other identities ask it to do for them, within what the owner grants it. Always present; not a conversation partner.",
+ "about": "An AI user for the engine's own work (placing work, requests at once, priorities), given those triggers like any user would be, within what the owner grants it. Not a conversation partner.",
  "account": "aviary",
  "mode": "",
  "memory": "",
  "loras": [],
- "notes": ""
+ "notes": "",
+ "voice": "",
+ "voice_about": ""
 }

@@ -1,9 +1,11 @@
 {
  "name": "Your AI",
- "about": "The portal's primary AI as one entity: the one you work with in its face (Collab). Name it, and give it an account of its own (Settings > Users and scopes > Make the account), in Who it is.",
+ "about": "The portal's primary AI as one entity: the one you work with in its face (Collab). Name it, and give it an account of its own, in Who it is.",
  "account": "",
  "mode": "",
  "memory": "",
  "loras": [],
- "notes": ""
+ "notes": "",
+ "voice": "",
+ "voice_about": ""
 }

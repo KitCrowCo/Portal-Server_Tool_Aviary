@@ -7,10 +7,10 @@ from . import agent_loop as AL
 
 PRIMARY = os.getenv("AI_USER", "aviary")   # the portal's AI account, as the core makes it at start
 PARTS = {   # where each category's reach comes from, in the order a person reads them
-    "portal": ("As a portal user", "What the portal gives this account like any of its users: the portal's own shared stores and the pipelines it may call. Narrowed here, never widened: the portal's rights for the account stay above it."),
+    "portal": ("As a portal user", "What the portal gives this account like any of its users, person or AI: the portal's own shared stores and the pipelines it may call. Narrowed here, never widened: the account's own portal rights stay the ceiling."),
     "own": ("Of its own", "Its own folder, written without asking."),
     "shared": ("What you share with it", "From your own files and projects, as you would share them with another person: it reads them, and every change it makes waits for review (a proposal) unless a project's mask lets it write directly."),
-    "operations": ("Work it starts (operations)", "Sub-agents and tasks of its own: work the engine runs for it. Granted here for now; planned: asked of Aviary, the engine's own account, which decides within what you grant it.")}
+    "operations": ("Work it starts (operations)", "Sub-agents and tasks of its own: triggers any user could be given, the same mechanisms a person uses, offered to it through tools. Granted here for now; planned: asked of another AI user given these triggers (aviary), which decides within what you grant it.")}
 CATEGORIES = {
     "common": {"label": "The portal's shared files", "about": "Library spaces in the portal's own stores (data/_common, made media ...): what every user of the portal may have. Read, and changed by proposal.", "cfg": "files", "part": "portal"},
     "tools": {"label": "Tools (pipelines)", "about": "Library pipelines it may call as tools, by group or one by one. Turn pipelines (those answering a conversation) are not tools.", "cfg": "tools", "part": "portal"},

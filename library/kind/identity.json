@@ -1,6 +1,6 @@
 {
  "name": "Identities",
- "about": "Who an AI on this portal is over time - one entity, not what answers one request. Each identity has its own portal account (one stream per account, never switched; its own space; what it may reach), its way of answering, its long-term memory and the LoRAs that grow with it, and its own context blocks (placed in every use of it, before the blocks a use adds: Collab > the blocks panel, \"Its own, in every use\"). How much of the stream a window shows or a turn is given, the context window, requests at once, context memory precision and thinking are not who it is: they are set where it is used (the stream panel and How it answers now) and decided by operations when each turn runs. The shipped identity \"aviary\" is the engine's own account (operations); \"primary\" is the portal's main AI until you name it.",
+ "about": "Who an AI on this portal is over time - one entity, not what answers one request. An AI is a user like a person, trusted by degrees: each identity has its own portal account (its own trust signifiers, never anyone else's password; one stream per account; its own space; what it may reach, as any user's scope allows), its way of answering, its own context blocks (placed in every use of it, before the blocks a use adds), its long-term memory, its LoRAs and its own voice. Tools it may use are not who it is: eyes or ears of a model that is not its own are another AI's output it reads, skills are reference guides, a voice it puts on in one conversation is an imitation. How much of the stream a window shows or a turn is given, and how a turn runs (context window, requests at once, precision, thinking, which machine) are set where it is used and decided when each turn runs. Shipped: \"aviary\" (an AI user for the engine's work, given triggers like any user) and \"primary\" (the portal's main AI until you name it).",
  "fields": {
   "name": {
    "label": "Name",
@@ -11,15 +11,24 @@
    "type": "long"
   },
   "account": {
-   "label": "Its account (a portal account of kind ai)",
+   "label": "Its account (a portal user of its own)",
    "pick_ai": true,
-   "empty": "(aviary: the engine's own account)",
-   "hint": "One account per identity: its stream, its own space and what it may reach belong to it. A new one is made in Settings > Users and scopes > Who may do what - people and AI alike > Make the account (no password: the portal acts as it, nobody logs in as it). An account made in User Management is marked ai in the same panel (kind). Changing the account starts a new stream for the new account; the old stream file is kept."
+   "empty": "(aviary)",
+   "hint": "One account per identity, its own: its stream, its own space and what it may reach belong to it, scoped like any user's. Made in User Management or in Settings > Users and scopes > Who may do what - people and AI alike > Make the account (a password of its own if it should ever log in; never the password of a person). A primary user's account is not offered: an AI does not act as its owner. Changing the account starts a new stream for the new account; the old stream file is kept."
   },
   "mode": {
    "label": "Its way of answering (a mode)",
    "pick": "mode",
    "hint": "A mode keeps the pipeline and the model in each role. Empty: the face's own pipeline (Chat turn: tools, blocks and its memory)."
+  },
+  "voice": {
+   "label": "Its own voice",
+   "hint": "The voice that is its own, by the name Lyrebird lists (clone:<name>, a trained voice ...). Every conversation of it speaks with it unless that conversation puts on another; which machine speaks is chosen there (where), not here. A voice per language: \"lang_voices\" under Advanced ({\"zh\": \"...\"})."
+  },
+  "voice_about": {
+   "label": "How its voice is made (tool, reference, settings)",
+   "type": "long",
+   "hint": "What makes it sound like itself while the voice is still being shaped: the program, the reference recording or training, the settings used. Kept so it can be made again on another machine or improved without losing it."
   },
   "memory": {
    "label": "Its long-term memory (a knowledge group)",
