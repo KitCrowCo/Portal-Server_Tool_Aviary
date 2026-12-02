@@ -22,6 +22,14 @@
    ],
    "about": "reads pictures attached to a message (text verbatim, a translation, what is shown) so the model that answers gets them as text. Any model that can see; it may be the same as the one that answers.",
    "optional": true
+  },
+  "library": {
+   "needs": [
+    "knowledge_query"
+   ],
+   "about": "its long-term memory: the knowledge group whose passages on the latest message are placed after the standing instructions. Filled only when pinned (a stream's identity names its memory, or a conversation pins one); otherwise left empty and nothing is looked up.",
+   "optional": true,
+   "pinned_only": true
   }
  },
  "params": {
@@ -30,17 +38,18 @@
    "type": "list"
   },
   "num_ctx": {
-   "label": "Context window (tokens)",
+   "label": "Context window: at least (tokens)",
    "type": "integer",
    "default": "",
-   "hint": "How much of the conversation the model holds, per request. Empty: the machine's own plan for the model (with several requests at once, each gets a share of its window, so it can be small). Set (e.g. 32768): exactly this window - the machine plans everything else around it and starts the model with it even when its estimate says it does not fit (the run then shows that, and the load decides). The oldest turns are left out, with a note, once the conversation is longer."
+   "hint": "The least the model holds per request. Empty: the machine plans it from the model and what else runs there. Set: the window each request gets at least; the machine may give more when it fits, and with several requests at once each still gets this much.",
+   "section": "Operations: starting points and bounds (decided when each turn runs)"
   },
   "at_once": {
-   "label": "Requests at once on its server",
+   "label": "Requests at once on its server: at most",
    "type": "integer",
    "default": "",
-   "advanced": true,
-   "hint": "With a context window set: how many requests the model's server takes at once, each with that window (empty: 1, so this conversation has the server to itself). Without one, the machine's own setting (llama.parallel) holds."
+   "hint": "The most requests the model's server takes at once, each with the window above. Empty: as many as fit (the machine searches down from the most wanted for the model, a pool's number or llama.parallel).",
+   "section": "Operations: starting points and bounds (decided when each turn runs)"
   },
   "prefer": {
    "label": "What to favour when the model is loaded",
@@ -63,10 +72,11 @@
     ]
    ],
    "default": "",
-   "hint": "How the machine trades context size, context-memory precision and speed when it loads the model for this conversation. It takes effect when the model is next loaded (a model already loaded for other work is used as it is)."
+   "hint": "How the machine trades context size, context-memory precision and speed when it loads the model for this conversation. It takes effect when the model is next loaded (a model already loaded for other work is used as it is).",
+   "section": "Operations: starting points and bounds (decided when each turn runs)"
   },
   "kv_type": {
-   "label": "Context memory precision (KV cache)",
+   "label": "Context memory precision (KV cache): preferred",
    "pick_from": [
     [
      "",
@@ -102,23 +112,8 @@
     ]
    ],
    "default": "",
-   "advanced": true,
-   "hint": "How precisely the model's context memory (the KV cache) is kept: lower precision holds a longer context in the same memory, with some loss of quality. Set: used exactly, the machine plans everything else around it (it needs flash attention, which the machine turns on). Some GPUs give wrong output with q4 types (the machine's own rules say which); empty lets the machine choose. Takes effect when the model is next loaded."
-  },
-  "prompt": {
-   "label": "Kept prompt (older form)",
-   "pick": "prompt",
-   "default": "",
-   "hint": "The older way to begin the system prompt: one prompt from the library, sent before the contexts and the standing instructions. The system prompt is now the blocks placed at the system level (Context blocks); Context blocks for the conversation offers to move this and the contexts into blocks.",
-   "advanced": true
-  },
-  "contexts": {
-   "label": "Contexts (older form)",
-   "pick": "context",
-   "many": true,
-   "default": [],
-   "hint": "The older way to add background texts to the system prompt, after the kept prompt. Blocks at the system level do the same and can be ordered, grouped (assemblies) and filled ({{keys}}).",
-   "advanced": true
+   "hint": "How precisely the context memory is kept: lower holds a longer context in the same memory, with some loss of quality. Set: preferred, the machine may change it when the window would not fit otherwise (llama.parallel_kv_floor is the lowest it goes for requests at once). Empty: the machine's choice by what to favour.",
+   "section": "Operations: starting points and bounds (decided when each turn runs)"
   },
   "system": {
    "label": "System prompt, part 3: this conversation's instructions",
@@ -130,7 +125,8 @@
    "label": "Thinking",
    "type": "boolean",
    "default": true,
-   "hint": "Lets a model that can reason do so before it answers (Qwen3, DeepSeek, gpt-oss, Inkling ...: its template's thinking switch); the reasoning is shown folded above the answer and is not part of what later turns are sent. Off: the model answers at once (quicker, often less careful). A model that cannot reason ignores it. The chat's Think box shows and changes this for each message."
+   "hint": "Lets a model that can reason do so before it answers (Qwen3, DeepSeek, gpt-oss, Inkling ...: its template's thinking switch); the reasoning is shown folded above the answer and is not part of what later turns are sent. Off: the model answers at once (quicker, often less careful). A model that cannot reason ignores it. The chat's Think box shows and changes this for each message.",
+   "section": "Operations: starting points and bounds (decided when each turn runs)"
   },
   "effort": {
    "label": "Reasoning effort",
@@ -169,7 +165,8 @@
      "max",
      "max (some templates)"
     ]
-   ]
+   ],
+   "section": "Operations: starting points and bounds (decided when each turn runs)"
   },
   "session": {
    "label": "Cache session",
@@ -199,7 +196,7 @@
    "label": "Tools and files: whose reach",
    "default": "",
    "advanced": true,
-   "hint": "An AI account: the answer may use what that account may reach (files, tools, its own space, projects, sub-agents - Settings > Users and scopes > What AI may reach). Empty: a plain answer, except in an AI's stream (Tessa), which uses its own account. none: a plain answer everywhere."
+   "hint": "An AI account: the answer may use what that account may reach (Settings > Users and scopes > What AI may reach; an identity's in its face: What it may reach). Empty: a plain answer, except in an AI's stream, which answers with its own account's. none: a plain answer there too."
   },
   "rounds": {
    "label": "Most rounds with tools",
@@ -222,7 +219,7 @@
    "label": "System prompt and context: blocks",
    "type": "object",
    "default": [],
-   "hint": "Library texts (contexts, prompts, skills, assemblies) placed by level: [{\"kind\", \"id\", \"level\": system | start | latest | known, \"order\", \"fill\"}]. system: the system prompt, with the standing instructions, every turn; start: at the start of the conversation; latest: with the latest message; known: named to the model, read when it asks. An assembly is opened into its own blocks. Edited in the conversation's Context blocks panel.",
+   "hint": "Library texts (contexts, prompts, skills, assemblies) placed by level: [{\"kind\", \"id\", \"level\": system | start | latest | known, \"order\", \"fill\"}]. system: the system prompt, with this conversation's instructions (part 3) after it. In a stream, the identity's own blocks come first, then these.",
    "internal": true
   },
   "fill": {
@@ -238,13 +235,13 @@
    "items": "text",
    "default": [],
    "advanced": true,
-   "hint": "Adapter files (in the machine's loras place) the answering model is started with; a stream gets its identity's. A different set restarts the model with them. Machines that cannot take adapters ignore this. One file name per line."
+   "hint": "Adapter files (in the machine's loras place; .gguf may be left off) the answering model is started with; a stream gets its identity's, those a machine holds. A different set restarts the model with them. A file the answering machine lacks is left out (said in its log), not a failed answer."
   },
   "draft": {
    "label": "Draft model",
    "default": "",
-   "advanced": true,
-   "hint": "A small model of the same family (same vocabulary) that guesses ahead so the answering model checks several tokens at once (speculative decoding): a file in the machine's text models, by name. Empty: none. A stream gets its identity's."
+   "hint": "A small model of the same family (same vocabulary) that guesses ahead so the answering model checks several tokens at once (speculative decoding): a file in the machine's text models, by name. Empty: none. An operational choice: it changes speed, not who answers.",
+   "section": "Operations: starting points and bounds (decided when each turn runs)"
   }
  },
  "steps": [
@@ -367,36 +364,54 @@
    }
   },
   {
-   "id": "know",
-   "type": "texts",
+   "id": "last",
+   "type": "expr",
    "needs": [
-    "contexts",
-    "system"
+    "talk"
    ],
    "gives": [
-    "background"
+    "question"
    ],
    "config": {
-    "kind": "context",
-    "ids": "{contexts}",
-    "after": "{system}",
-    "give": "background"
+    "expr": "str(talk[-1]['content']) if talk else ''",
+    "give": "question"
+   }
+  },
+  {
+   "id": "recall",
+   "type": "capability",
+   "needs": [
+    "question"
+   ],
+   "gives": [
+    "found"
+   ],
+   "config": {
+    "role": "library",
+    "capability": "knowledge_query",
+    "body": {
+     "query": "{question}",
+     "options": {
+      "only_need_context": true
+     }
+    },
+    "give": {
+     "found": "text"
+    }
    }
   },
   {
    "id": "stand",
-   "type": "texts",
+   "type": "expr",
    "needs": [
-    "prompt",
-    "background"
+    "system",
+    "found"
    ],
    "gives": [
     "standing"
    ],
    "config": {
-    "kind": "prompt",
-    "ids": "{prompt}",
-    "after": "{background}",
+    "expr": "'\\n\\n'.join(x for x in (str(system or '').strip(), ('What your memory holds on this:\\n' + str(found).strip()) if found else '') if x)",
     "give": "standing"
    }
   },
@@ -482,10 +497,6 @@
     "body": {
      "messages": "{framed}",
      "think": "{think}",
-     "firm": [
-      "num_ctx",
-      "kv_cache_type"
-     ],
      "reasoning_effort": "{effort}",
      "options": {
       "cache_session": "{session}",
@@ -536,10 +547,6 @@
     "fit": "{fit}",
     "body": {
      "think": "{think}",
-     "firm": [
-      "num_ctx",
-      "kv_cache_type"
-     ],
      "reasoning_effort": "{effort}",
      "options": {
       "cache_session": "{session}",

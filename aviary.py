@@ -35,13 +35,13 @@ class Aviary:
     def _lane(self, run, step: dict): return ((run.meta.get("bound") or {}).get((step.get("config") or {}).get("role")) or {}).get("lane")
 
     async def bind(self, run, todo: set):
-        """Decides who fills the roles in todo, now (when a step first uses them): a pin if the run has one, else placement over what the profiles allow, as things stand. A role marked "optional" with neither stays empty (None): its steps give nothing and the rest goes on.
+        """Decides who fills the roles in todo, now (when a step first uses them): a pin if the run has one, else placement over what the profiles allow, as things stand. A role marked "optional" with neither stays empty (None): its steps give nothing and the rest goes on; one also marked "pinned_only" stays empty unless pinned.
         Every go forgets what was decided (go), since what is free and what fits changes; a branch the run does not take never places its roles."""
         start, bound = {k: run.data[k] for k in P.given(run.plan) if k in run.data}, run.meta.setdefault("bound", {})
         for role in sorted(todo):
             need = run.plan["roles"][role]
             cands, pin = roles.candidates(self.lib, role, run.meta.get("profiles", [])), (run.meta.get("pins") or {}).get(role)
-            if need.get("optional") and not cands and not pin: bound[role] = None
+            if need.get("optional") and not pin and (not cands or need.get("pinned_only")): bound[role] = None   # "pinned_only": filled only when pinned (an identity's memory), never by placement
             else: bound[role] = await roles.place(self.lib, role, need, cands, pin, roles.facts(need, start, run.meta.get("case")), owner=run.meta.get("owner", ""))
             self.director.caps.update({x["lane"]: await self._streams(x) for x in ((bound[role], *bound[role].get("also", [])) if bound[role] else ())})
             if bound[role]: run.note("placed", role=role, provider=bound[role]["provider"], asset=bound[role]["asset"], fits=bound[role]["fits"], will=bound[role].get("will", ""), need_gb=bound[role].get("need_gb"), pinned=bound[role].get("pinned", False))   # what was chosen for the role and what its machine said it would take, shown beside the run

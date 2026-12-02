@@ -1,54 +1,37 @@
 {
  "name": "Identities",
- "about": "Who an AI on this portal is over time, not what answers one request: the account it acts as (one stream per account, never switched), the model it is built on, how it answers (a mode: pipeline, values, roles), how much of its stream a turn is given, the LoRAs and memory that grow with it. Tessa > Collab answers as the identity its stream panel names; changing the identity changes Tessa everywhere it is used.",
+ "about": "Who an AI on this portal is over time - one entity, not what answers one request. Each identity has its own portal account (one stream per account, never switched; its own space; what it may reach), its way of answering, its long-term memory and the LoRAs that grow with it, and its own context blocks (placed in every use of it, before the blocks a use adds: Collab > the blocks panel, \"Its own, in every use\"). How much of the stream a window shows or a turn is given, the context window, requests at once, context memory precision and thinking are not who it is: they are set where it is used (the stream panel and How it answers now) and decided by operations when each turn runs. The shipped identity \"aviary\" is the engine's own account (operations); \"primary\" is the portal's main AI until you name it.",
  "fields": {
   "name": {
-   "label": "Name"
+   "label": "Name",
+   "hint": "Its name, shown wherever it answers; a face named by it (the primary AI's face) shows this name in place of its own."
   },
   "about": {
    "label": "Who this is (shown where it answers)",
    "type": "long"
   },
   "account": {
-   "label": "Its account (the AI user it acts as)",
-   "hint": "The portal account this identity is: its one stream, what it may see and do (Settings > Users and scopes), and who may talk with it (the grant use on ai:<account>). Empty: the portal's AI account (AI_USER in .env, else aviary)."
+   "label": "Its account (a portal account of kind ai)",
+   "pick_ai": true,
+   "empty": "(aviary: the engine's own account)",
+   "hint": "One account per identity: its stream, its own space and what it may reach belong to it. A new one is made in Settings > Users and scopes > Who may do what - people and AI alike > Make the account (no password: the portal acts as it, nobody logs in as it). An account made in User Management is marked ai in the same panel (kind). Changing the account starts a new stream for the new account; the old stream file is kept."
   },
   "mode": {
-   "label": "How it answers",
+   "label": "Its way of answering (a mode)",
    "pick": "mode",
-   "hint": "A mode keeps the pipeline, its values (prompt, context window, contexts) and the model in each role. Make one from a Chat conversation (Save as a mode) and pick it here. Empty: the face's own pipeline and values."
-  },
-  "recall_last": {
-   "label": "Messages of its stream given each turn",
-   "type": "integer",
-   "default": 0,
-   "hint": "Only that many of the latest messages; 0: all, fitted to the context window by the pipeline. The stream itself keeps everything."
-  },
-  "recall_within_partner": {
-   "label": "With others, recall only what was said with them",
-   "type": "boolean",
-   "default": true,
-   "hint": "On: talking with someone who is not a primary user, it is given only that person's part of its stream. Off: it is given all of it and decides itself what to share, as any user would."
-  },
-  "show_last": {
-   "label": "Messages of its stream shown on the page",
-   "type": "integer",
-   "default": 200,
-   "hint": "Only the drawing: the stream keeps everything, and what a turn is given is set above."
+   "hint": "A mode keeps the pipeline and the model in each role. Empty: the face's own pipeline (Chat turn: tools, blocks and its memory)."
   },
   "memory": {
-   "label": "Its long-term memory (knowledge group)",
-   "hint": "The knowledge group that holds what it keeps between conversations. Its stream reads it when the identity's mode answers with Chat with knowledge and pins the library role to this group (Tessa > Tessa: make that mode once, then pick it under How it answers)."
+   "label": "Its long-term memory (a knowledge group)",
+   "pick_offered": "knowledge_query",
+   "hint": "The knowledge group it remembers with: each turn of its stream is given what the group holds on the latest message. Groups are made in Kimi > Groups. A name not made yet is kept: its stream answers without it and says so above the stream until the group exists."
   },
   "loras": {
-   "label": "LoRAs built for it",
+   "label": "LoRAs built for it (file names, one a line)",
    "type": "list",
+   "pick_offered": "lora",
    "default": [],
-   "hint": "Adapter files trained for this identity, by file name in the machines' loras place. Every turn of its stream is answered with them (Chat turn, Chat with knowledge); a machine without the file says so."
-  },
-  "draft_model": {
-   "label": "Draft model",
-   "hint": "A small model of the same family as the one it answers with (same vocabulary), by file name: every turn of its stream is drafted by it (speculative decoding), so answers come faster. Empty: none."
+   "hint": "Adapter files trained for it, by file name in the machines' loras place (.gguf may be left off). Every turn of its stream is answered with them. A name no machine holds yet is kept: its stream answers without it and says so above the stream; a machine that lacks the file leaves it out rather than failing."
   },
   "notes": {
    "label": "Notes (why this model, what changed)",
