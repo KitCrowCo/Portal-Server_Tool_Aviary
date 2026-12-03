@@ -233,6 +233,13 @@
    "default": "",
    "hint": "A small model of the same family (same vocabulary) that guesses ahead so the answering model checks several tokens at once (speculative decoding): a file in the machine's text models, by name. Empty: none. An operational choice: it changes speed, not who answers.",
    "section": "Operations: starting points and bounds (decided when each turn runs)"
+  },
+  "recall_min": {
+   "type": "integer",
+   "default": 12,
+   "internal": true,
+   "label": "Memory: shortest question asked of it (characters)",
+   "hint": "What memory is asked with: the latest message, joined with the ones before it (up to 4) until it is at least twice this long; shorter than this in all (a greeting): memory is not asked that turn."
   }
  },
  "steps": [
@@ -345,13 +352,14 @@
    "id": "last",
    "type": "expr",
    "needs": [
-    "talk"
+    "talk",
+    "recall_min"
    ],
    "gives": [
     "question"
    ],
    "config": {
-    "expr": "str(talk[-1]['content']) if talk else ''",
+    "expr": "(lambda us, n0: next((q for q in (' '.join(us[-n:]) for n in range(1, len(us) + 1)) if len(q) >= 2 * n0), ' '.join(us)) if len(' '.join(us)) >= n0 else '')([str(m['content']) for m in talk if m.get('role') == 'user' and str(m.get('content') or '').strip()][-4:], int(recall_min or 0))",
     "give": "question"
    }
   },
@@ -375,7 +383,9 @@
     },
     "give": {
      "found": "text"
-    }
+    },
+    "when": "question",
+    "severable": true
    }
   },
   {

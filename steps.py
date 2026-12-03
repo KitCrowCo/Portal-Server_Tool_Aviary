@@ -40,8 +40,14 @@ def fitted(messages: list, keep_chars: int) -> list:
 async def capability(config: dict, inputs: dict, ctx) -> dict:
     """Any capability, through a role. config: {"role", "capability", "body": the request ({key} filled from inputs), "give": {name: part of the answer}}.
     Parts: text, thinking, tool_calls, result (and result.<field>), usage (and usage.<field>), seconds, job, provider and asset (where it was done). "all": true - where the role holds several assets (its binding's "also"), every one is asked and the answers are joined. While it works, what the provider reports is passed to whoever watches the run (ctx.run.emit). The binding's own body values come first, the step's over them ("options" joined key by key, so a binding's context size and a step's cache session both hold); the asset is the binding's.
-    "detached": true - the work goes on at the provider even if Aviary stops, and a run picked up later joins it there instead of asking twice. For long work; a short answer someone is waiting on does not need it."""
-    if _empty(ctx, config): return {name: None for name in config.get("give") or {"text": "text"}}
+    "detached": true - the work goes on at the provider even if Aviary stops, and a run picked up later joins it there instead of asking twice. For long work; a short answer someone is waiting on does not need it.
+    "when": <input> - asked only when that input has a value (an empty one gives nothing). "severable": true - a failure of this step is noted on the run and gives nothing, and the run goes on (a part that helps an answer, such as recalling memory, never stops it)."""
+    if _empty(ctx, config) or (config.get("when") and not inputs.get(config["when"])): return {name: None for name in config.get("give") or {"text": "text"}}
+    if config.get("severable"):
+        try: return await capability({**config, "severable": False}, inputs, ctx)
+        except Exception as e:
+            ctx.run.note("left out", step=ctx.step["id"], said=f"{type(e).__name__}: {e}")
+            return {name: None for name in config.get("give") or {"text": "text"}}
     first, lib = ctx.run.meta["bound"][config["role"]], ctx.director.aviary.lib
     if ctx.run.meta.get("warm"): return await _warm(config, inputs, ctx, first)
     async def one(b: dict, n: int) -> dict:
