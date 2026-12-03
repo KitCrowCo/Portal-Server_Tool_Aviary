@@ -35,17 +35,28 @@ class Aviary:
     def _lane(self, run, step: dict): return ((run.meta.get("bound") or {}).get((step.get("config") or {}).get("role")) or {}).get("lane")
 
     async def bind(self, run, todo: set):
-        """Decides who fills the roles in todo, now (when a step first uses them): a pin if the run has one, else placement over what the profiles allow, as things stand. A role marked "optional" with neither stays empty (None): its steps give nothing and the rest goes on; one also marked "pinned_only" stays empty unless pinned.
+        """Decides who fills the roles in todo, now (when a step first uses them): a pin if the run has one, else placement over what the profiles allow, as things stand. A role marked "optional" with neither stays empty (None): its steps give nothing and the rest goes on; one also marked "pinned_only" stays empty unless pinned; one marked "own_first": <role> is that role's own model when it can, else whatever can (_own_first).
         Every go forgets what was decided (go), since what is free and what fits changes; a branch the run does not take never places its roles."""
         start, bound = {k: run.data[k] for k in P.given(run.plan) if k in run.data}, run.meta.setdefault("bound", {})
         for role in sorted(todo):
             need = run.plan["roles"][role]
             cands, pin = roles.candidates(self.lib, role, run.meta.get("profiles", [])), (run.meta.get("pins") or {}).get(role)
-            if need.get("optional") and not pin and (not cands or need.get("pinned_only")): bound[role] = None   # "pinned_only": filled only when pinned (an identity's memory), never by placement
+            if need.get("optional") and not pin and (not cands or need.get("pinned_only")) and not need.get("own_first"): bound[role] = None   # "pinned_only": filled only when pinned (an identity's memory), never by placement
+            elif need.get("own_first") and not pin: bound[role] = await self._own_first(run, role, need, cands, start)
             else: bound[role] = await roles.place(self.lib, role, need, cands, pin, roles.facts(need, start, run.meta.get("case")), owner=run.meta.get("owner", ""))
             self.director.caps.update({x["lane"]: await self._streams(x) for x in ((bound[role], *bound[role].get("also", [])) if bound[role] else ())})
             if bound[role]: run.note("placed", role=role, provider=bound[role]["provider"], asset=bound[role]["asset"], fits=bound[role]["fits"], will=bound[role].get("will", ""), need_gb=bound[role].get("need_gb"), pinned=bound[role].get("pinned", False))   # what was chosen for the role and what its machine said it would take, shown beside the run
         run.meta["bound"] = bound
+
+    async def _own_first(self, run, role: str, need: dict, cands: list, start: dict):
+        """A role filled by another role's own model when that model can do it ("own_first": the role whose model is tried - eyes: the answering model, when it can see), else by placement over everything that can (another model, used as a tool), else left empty when nothing can (the step that needs it gives nothing)."""
+        o, bound = need["own_first"], run.meta.setdefault("bound", {})
+        if o not in bound: await self.bind(run, {o})
+        if (b := bound.get(o)):
+            try: return {**await roles._fit_all(self.lib, need.get("needs") or [], {"provider": b["provider"], "asset": b["asset"]}, run.meta.get("owner", "")), "pinned": False, "passed": [], "own": o}
+            except ValueError: pass
+        try: return await roles.place(self.lib, role, need, cands, None, roles.facts(need, start, run.meta.get("case")), owner=run.meta.get("owner", ""))
+        except ValueError: return None
 
     async def _streams(self, x: dict) -> int:
         """How many steps a bound asset takes at once (its lane's cap): the candidate's own "streams", else what its machine lists as the requests it serves at once ("slots"; a node's pool: all its members'), else 1."""
@@ -78,6 +89,7 @@ class Aviary:
     async def sub(self, parent, rid: str, plan: dict, inputs: dict, roles: dict = None) -> str:
         """A run made by a step of another run, under a name that step can find again: started, or - when it exists from before a stop - gone on with from what it kept. Answers its state once it rests.
         It belongs to the parent's owner, uses the parent's profiles and pins, and reports to whoever watches the parent. roles: {its role: the parent's role that fills it}, where the names differ."""
+        if roles and (todo := {m for m in roles.values() if m in (parent.plan.get("roles") or {}) and m not in (parent.meta.get("bound") or {})}): await self.bind(parent, todo)   # the parent's roles that fill the child's are decided first (eyes: the answering model's own, when it can see)
         if rid not in self.director.runs: self._made(parent, rid, plan, inputs, roles, parent=parent.id)
         child = self.director.runs[rid]
         if parent.emit not in child.watchers: child.watchers.append(parent.emit)
@@ -87,7 +99,7 @@ class Aviary:
     def _made(self, by, rid: str, plan: dict, inputs: dict, roles: dict = None, **meta):
         """A run made for another run (by): its owner and priority, profiles, pins (and the bindings of the roles it fills, roles: {its role: the parent's role}), what it may, its case."""
         self.director.create(plan, inputs, by.meta.get("owner", ""), by.meta.get("priority", 0), rid=rid)
-        same = {r: {k: by.meta["bound"][mine][k] for k in ("provider", "asset", "also") if k in by.meta["bound"][mine]} for r, mine in (roles or {}).items() if mine in (by.meta.get("bound") or {})}
+        same = {r: {k: by.meta["bound"][mine][k] for k in ("provider", "asset", "also") if k in by.meta["bound"][mine]} for r, mine in (roles or {}).items() if (by.meta.get("bound") or {}).get(mine)}
         self.director.runs[rid].meta.update(profiles=by.meta.get("profiles", []), pins={**by.meta.get("pins", {}), **same}, may=by.meta.get("may", []), case=by.meta.get("case", {}), **meta)
 
     async def beside(self, parent, rid: str, plan: dict, inputs: dict, roles: dict = None, label: str = "") -> str:

@@ -1,5 +1,5 @@
 """reach.py - what an AI account may reach, top down or bottom up per category, and the agent step's config filled from it; an AI member's profile narrows it as a mask.
-An AI account's reach is one record (<data>/reach/<account>.json). Each category is set one of two ways, chosen per category and mixable: "open" (everything of it, less what "except" names) or "closed" (nothing of it, but what "only" names). A category the record does not name follows "*", and with no record at all the portal's own AI account (AI_USER, else aviary) is open everywhere and any other account closed everywhere: Tessa starts able to do everything, anything new starts able to do nothing, and either is narrowed or widened from there.
+An AI account's reach is one record (<data>/reach/<account>.json). Each category is set one of two ways, chosen per category and mixable: "open" (everything of it, less what "except" names) or "closed" (nothing of it, but what "only" names). A category the record does not name follows "*" when the record has one (older records), else its own default (CATEGORIES "default"): what any user of the portal has (its shared stores, tools) and its own space open; what the owner shares (his files, his projects) and work it starts closed until given. The portal's own AI account (AI_USER, else aviary) with no record is open everywhere. Either is narrowed or widened from there.
 Categories are by what things do, grouped by where the reach comes from (PARTS): as a portal user - common (spaces in the portal's own stores), tools (library pipelines as tools; except / only take pipeline ids or "group:<group>"); of its own - own_space (its own notes, written directly); what the owner shares - shared (spaces from the owner's files), projects (Muninn, through their masks); operations - delegate (sub-agents), background (tasks it starts and does not wait for). common and shared both give its files (read, changed by proposal).
 This is the Corvid side of reach (what is opened to AI). It never adds to what the portal's own rights allow where those are enforced (the review store's owners, project masks)."""
 import json, os
@@ -12,22 +12,22 @@ PARTS = {   # where each category's reach comes from, in the order a person read
     "shared": ("What you share with it", "From your own files and projects, as you would share them with another person: it reads them, and every change it makes waits for review (a proposal) unless a project's mask lets it write directly."),
     "operations": ("Work it starts (operations)", "Sub-agents and tasks of its own: triggers any user could be given, the same mechanisms a person uses, offered to it through tools. Granted here for now; planned: asked of another AI user given these triggers (aviary), which decides within what you grant it.")}
 CATEGORIES = {
-    "common": {"label": "The portal's shared files", "about": "Library spaces in the portal's own stores (data/_common, made media ...): what every user of the portal may have. Read, and changed by proposal.", "cfg": "files", "part": "portal"},
-    "tools": {"label": "Tools (pipelines)", "about": "Library pipelines it may call as tools, by group or one by one. Turn pipelines (those answering a conversation) are not tools.", "cfg": "tools", "part": "portal"},
-    "own_space": {"label": "Its own space", "about": "Its own folder in the users' store (data/_users/<account>) for notes, drafts and plans, written without asking. A sub-agent's is under it (_sub/), kept until someone decides otherwise.", "cfg": "space", "part": "own"},
-    "shared": {"label": "Your files", "about": "Library spaces from your own files (My files, folders of yours made spaces in Designer > Parts): read, and changed only by proposal - each change waits for your review.", "cfg": "files", "part": "shared"},
-    "projects": {"label": "Projects", "about": "Muninn projects, worked through their masks: what a mask lets it write directly, the rest proposed. Open: every project its masks let it into; closed: only the projects named (their slugs).", "cfg": "projects", "part": "shared"},
-    "delegate": {"label": "Sub-agents", "about": "Handing a task to a sub-agent that works as it, with a part of its reach and never more.", "cfg": "delegate", "part": "operations"},
-    "background": {"label": "Tasks it starts", "about": "Starting its tools as tasks of their own that go on while it answers, checking on them and stopping them.", "cfg": "background", "part": "operations"}}
+    "common": {"default": "open", "label": "The portal's shared files", "about": "Library spaces in the portal's own stores (data/_common, made media ...): what every user of the portal may have. Read, and changed by proposal.", "cfg": "files", "part": "portal"},
+    "tools": {"default": "open", "label": "Tools (pipelines)", "about": "Library pipelines it may call as tools, by group or one by one. Turn pipelines (those answering a conversation) are not tools.", "cfg": "tools", "part": "portal"},
+    "own_space": {"default": "open", "label": "Its own space", "about": "Its own folder in the users' store (data/_users/<account>) for notes, drafts and plans, written without asking. A sub-agent's is under it (_sub/), kept until someone decides otherwise.", "cfg": "space", "part": "own"},
+    "shared": {"default": "closed", "label": "Your files", "about": "Library spaces from your own files (My files, folders of yours made spaces in Designer > Parts): read, and changed only by proposal - each change waits for your review.", "cfg": "files", "part": "shared"},
+    "projects": {"default": "closed", "label": "Projects", "about": "Muninn projects, worked through their masks: what a mask lets it write directly, the rest proposed. Open: every project its masks let it into; closed: only the projects named (their slugs).", "cfg": "projects", "part": "shared"},
+    "delegate": {"default": "closed", "label": "Sub-agents", "about": "Handing a task to a sub-agent that works as it, with a part of its reach and never more.", "cfg": "delegate", "part": "operations"},
+    "background": {"default": "closed", "label": "Tasks it starts", "about": "Starting its tools as tasks of their own that go on while it answers, checking on them and stopping them.", "cfg": "background", "part": "operations"}}
 LIMITS = {"delegate": {"most": 3, "rounds": 30}, "background": {"most": 3}}   # how much a category opens with, until the record says otherwise
 
 def _file(aviary, account: str): return aviary.data / "reach" / f"{account}.json"
-def record(aviary, account: str) -> dict: return json.loads(f.read_text()) if (f := _file(aviary, account)).is_file() else {"*": "open" if account == PRIMARY else "closed"}
+def record(aviary, account: str) -> dict: return json.loads(f.read_text()) if (f := _file(aviary, account)).is_file() else {"*": "open"} if account == PRIMARY else {}   # an account with no record: each category's own default (CATEGORIES "default")
 def save(aviary, account: str, rec: dict):
     _file(aviary, account).parent.mkdir(exist_ok=True)
     _file(aviary, account).write_text(json.dumps(rec, indent=1, ensure_ascii=False))
 
-def setting(rec: dict, cat: str) -> dict: return {"how": rec.get("*", "closed"), **(rec.get(cat) or (rec.get("files") if cat in ("common", "shared") else None) or {})}   # a record saved before files were split into the portal's and yours: its "files" holds for both until saved again   # {"how": "open" | "closed", "except": [...], "only": [...], and a category's own numbers}
+def setting(rec: dict, cat: str) -> dict: return {"how": rec.get("*") or CATEGORIES[cat]["default"], **(rec.get(cat) or (rec.get("files") if cat in ("common", "shared") else None) or {})}   # a record saved before files were split into the portal's and yours: its "files" holds for both until saved again   # {"how": "open" | "closed", "except": [...], "only": [...], and a category's own numbers}
 
 def masked(aviary, have: dict, mask: dict) -> dict:
     """What a mask (an AI member's "reach", the same shape as an account's record) leaves of what its account has (effective): open - all of it less except; closed - only what it names. A mask can only take away. A category the mask does not name follows its "*", and a mask with no "*" is closed: something new starts able to do nothing."""
@@ -48,12 +48,12 @@ def items(aviary, cat: str) -> list:
     """(id, label, group) of everything a category can hold on this portal."""
     lib = aviary.lib
     if cat in ("common", "shared"): return [(s["id"], s.get("name") or s["id"], "") for s in lib.list("space") if s["id"] != "agent_spaces" and part_of(s) == CATEGORIES[cat]["part"]]   # the AI spaces are reached through own_space
-    if cat == "tools": return [(p["id"], p.get("name") or p["id"], p.get("group") or "other") for p in lib.list("pipeline") if "messages" not in (p.get("params") or {})]
+    if cat == "tools": return [(p["id"], p.get("name") or p["id"], f"""{"yours" if lib.origin("pipeline", p["id"]) == "mine" else "common"} / {p.get("group") or "other"}""") for p in lib.list("pipeline") if "messages" not in (p.get("params") or {})]   # grouped top-down: yours (made or changed here) or common (shipped), then the pipeline's group
     return []
 
 def _picked(s: dict, all_: list) -> list:
     """The ids a setting lets through: open - all less except; closed - only. An entry "group:<g>" stands for every item of that group."""
-    hit = lambda names, x: x[0] in names or f"group:{x[2]}" in names
+    hit = lambda names, x: x[0] in names or f"group:{x[2]}" in names or f"""group:{x[2].split(" / ", 1)[-1]}""" in names   # a group named whole (common / web) or by its own name (web)
     return [x[0] for x in all_ if not hit(s.get("except") or [], x)] if s["how"] == "open" else [x[0] for x in all_ if hit(s.get("only") or [], x)]
 
 def effective(aviary, account: str) -> dict:

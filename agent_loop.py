@@ -320,8 +320,23 @@ class KnownTools:
     async def call(self, name, args):
         b = self.known.get(str(args.get("id", "")))
         if not b: raise ToolError(f"""no block {args.get("id")!r} - the blocks: {", ".join(self.known)}""")
-        return True, str(self.lib.get(b["kind"], b["id"]).get("text", ""))
+        return True, str(b["text"]) if "text" in b else str(self.lib.get(b["kind"], b["id"]).get("text", ""))   # as arranged (keys filled; a block written in place has its own text)
     async def close(self, status) -> dict: return {}
+
+CUT: dict = {}   # run id -> {key: a tool result too long to give whole}: read on with read_more while the run lasts
+
+class MoreTools:
+    """read_more: the rest of a tool result cut to fit, from any point and as much as the model asks. The cut length is only a default: the model decides how much of a long result it reads."""
+    def __init__(self, cfg, ctx): self.rid = ctx.run.id
+    async def open(self) -> str: return ""
+    async def tools(self) -> list: return [_tool("read_more", "Read more of a tool result that was cut to fit: from any character position, as many characters as you judge you need.", {"key": _p("string", "the key the cut result names"), "start": _p("integer", "character position to start from"), "chars": _p("integer", f"""how many characters (default {FIT["chars"]})""")}, ["key", "start"], read_only=True)]
+    async def call(self, name, args):
+        if (t := CUT.get(self.rid, {}).get(str(args.get("key", "")))) is None: raise ToolError(f"""no cut result {args.get("key")!r} in this run""")
+        a, n = max(0, int(args.get("start") or 0)), int(args.get("chars") or FIT["chars"])
+        return True, f"""{t[a:a + n]}\n[{max(0, len(t) - a - n)} more chars after this]"""
+    async def close(self, status) -> dict:
+        CUT.pop(self.rid, None)
+        return {}
 
 TOOLSETS: list = []   # {"label", "cls", "active": fn(cfg) -> bool}: anything can add a toolset (register_toolset); the step's config switches it on
 PREPARE: list = []   # fn(cfg, ctx) -> cfg: applied to every agent step's config before its toolsets open (agents.py: a profile's grants)
@@ -332,6 +347,7 @@ register_toolset("own space", SpaceTools, lambda cfg: cfg.get("space"))
 register_toolset("files", SpacesFiles, lambda cfg: cfg.get("files"))
 register_toolset("pipelines", PipelineTools, lambda cfg: cfg.get("tools"))
 register_toolset("known blocks", KnownTools, lambda cfg: cfg.get("known"))
+register_toolset("more of a result", MoreTools, lambda cfg: (cfg.get("fit") or {}).get("how", "cut") != "whole")
 
 def _open_sets(cfg: dict, ctx, me, sid: str) -> tuple:
     """(toolsets, {label: why}): each toolset the config switches on, made on its own. One that cannot be made (a permission it lacks, a module missing) is left out of this run with a note, and the agent is told what is missing - the rest of the work goes on."""
@@ -489,14 +505,16 @@ def _compact(messages: list, budget: int, fixed: int = 0) -> int:
             n += 1
     return n
 
-FIT = {"how": "cut", "chars": 12000}   # how a tool result longer than "chars" is fitted to the model's context, unless the step says ("fit")
+FIT = {"how": "cut", "chars": 12000}   # how a tool result longer than "chars" is fitted to the model's context, unless the step says ("fit"): a default, the model reads on with read_more
 
 async def _fit(cfg: dict, ctx, name: str, res: str) -> str:
     """A tool result fitted to the model's context as the step's "fit" says: {"how": "cut" (the start, with how much was left out - the default), "whole" (never fitted), "pipeline" (a library pipeline given text, chars and tool; its "text" is used - a small model rewriting it, a tweak that keeps what matters), "chars": the length a result may have (default 12000, or the older "result_chars"), "pipeline": its id}. A pipeline that fails falls back to cut, and says so."""
     f = {**FIT, **({"chars": cfg["result_chars"]} if cfg.get("result_chars") else {}), **(cfg.get("fit") or {})}
     n = int(f.get("chars") or 0)
     if f["how"] == "whole" or not n or len(res) <= n: return res
-    cut = lambda why="": f"{res[:n]}\n[... {len(res) - n} more chars cut{why} - narrow the request]"
+    key = f"""r{len(CUT.setdefault(ctx.run.id, {})) + 1}"""
+    CUT[ctx.run.id][key] = res   # kept whole while the run lasts: the model reads on as far as it judges useful
+    cut = lambda why="": f"""{res[:n]}\n[... {len(res) - n} more chars cut{why}: read_more(key="{key}", start={n}) gives the rest, as much as you ask]"""
     if f["how"] != "pipeline": return cut()
     me = ctx.run
     rid = f"""{me.id}~{ctx.step["id"]}~fit{len([k for k in ctx.director.runs if k.startswith(f"{me.id}~{ctx.step['id']}~fit")])}"""

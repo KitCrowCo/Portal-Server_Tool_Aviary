@@ -1,6 +1,6 @@
 {
  "name": "Skills",
- "about": "How to do one kind of thing well: the steps, the tools to use and how, what to check before calling it done. Written for a model, readable by a person.",
+ "about": "A context block for one kind of work: the steps, the tools to use and how, what to check. Usually kept on hand (read when the work comes up), often beside the tool it explains; tags sort the pool.",
  "fields": {
   "name": {
    "label": "Name"
@@ -17,7 +17,8 @@
   "tags": {
    "label": "Tags",
    "type": "list",
-   "default": []
+   "default": [],
+   "hint": "Words to sort the pool by (one a line); shown as groups where blocks are added."
   }
  },
  "text": "text"

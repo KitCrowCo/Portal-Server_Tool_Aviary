@@ -1,0 +1,16 @@
+{
+ "name": "Setting sets",
+ "about": "A settings window as data: what a part of the portal is for, then its areas, each with the fundamentals first and Tuning and Advanced after; each item says where its value lives (speech.<key>, pin.<role>, input.<key>, pipeline), its type (pick, choice, toggle, number, text, per_language), where its choices come from (source), its filters (facets) and what it depends on (when). Drawn by a face panel {\"panel\": \"settings\", \"set\": <id>}; checked the same way however its values arrive (the window, As JSON, an AI). Design: SETTINGS_APPROACH.",
+ "fields": {
+  "name": {
+   "label": "Name"
+  },
+  "about": {
+   "label": "What it is for",
+   "type": "long"
+  },
+  "purpose": {
+   "label": "Purpose (one line)"
+  }
+ }
+}

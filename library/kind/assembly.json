@@ -1,6 +1,6 @@
 {
  "name": "Assemblies",
- "about": "A named, ordered set of blocks (contexts, prompts, skills, other assemblies), each with its level, kept to be used whole wherever blocks are chosen - a system prompt made of pieces, a user prompt, a knowledge group's context. Texts may hold keys like {{Name}}; the assembly gives their default values, the conversation or the entry that uses it may give others.",
+ "about": "A named, ordered set of context blocks (any of these kinds, other assemblies, or text written in place), each with its group, and default values for their {{keys}}: used whole wherever blocks are chosen - a system prompt made of pieces, an opening, a set of references. Tags sort the pool.",
  "fields": {
   "name": {
    "label": "Name"
@@ -24,7 +24,8 @@
   "tags": {
    "label": "Tags",
    "type": "list",
-   "default": []
+   "default": [],
+   "hint": "Words to sort the pool by (one a line); shown as groups where blocks are added."
   }
  }
 }

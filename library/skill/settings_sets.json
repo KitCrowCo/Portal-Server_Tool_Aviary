@@ -1,0 +1,9 @@
+{
+ "name": "Setting sets: reading and changing a settings window",
+ "about": "How a portal settings window is defined and how to change its values as JSON: keys, where each value lives, checks.",
+ "tags": [
+  "settings",
+  "portal"
+ ],
+ "text": "A settings window in this portal is a setting set (library kind settings). It names its purpose and areas; each area has items (the fundamentals), then tuning and advanced. Every item has a key, a label, where its value lives (at: speech.<k>, pin.<role>, input.<k>, pipeline), a type, and for a pick the catalogue its choices come from.\n\nTo change values, give one JSON object of key: value, using the item keys shown under the window's As JSON (the window shows the current values in the same form). Types:\n- toggle: true or false\n- number: a number inside the item's min and max\n- choice: one of the item's options (its value, not its label)\n- pick: one value the catalogue offers now (a voice id such as kokoro:af_sky or clone:Sylus; a model as <machine id>|<model>, a pool as ~pool|<pool>); \"\" for the default\n- per_language: {\"zh\": <voice id>, ...}\n- text: a string\n\nEvery value is checked the same way as a choice made in the window: keys that are not the set's are refused, values outside their range or not offered are refused (an admin may keep a value not offered, said as a warning), and what is refused is reported while the rest is applied. An item with \"when\" applies only while what it depends on holds (wake word settings only when listening for a wake word).\n\nPrefer the smallest change that does what was asked; say which keys you changed and why; leave the rest as it is."
+}

@@ -124,7 +124,7 @@ async def texts(config: dict, inputs: dict, ctx) -> dict:
     parts = [str(P.render(config.get("before", ""), inputs) or ""), *(str(lib.get(config["kind"], i).get(config.get("field", "text"), "")) for i in ids), str(P.render(config.get("after", ""), inputs) or "")]
     return {config.get("give", "text"): config.get("join", "\n\n").join(p for p in parts if p.strip())}
 
-LEVELS = {"system": "with the standing instructions, every turn", "start": "at the start of the conversation (its first message), dropped first when the window is tight", "latest": "with the latest message, every turn", "known": "not sent: named to the model, which reads it when it needs it (read_block)"}   # where a context block goes in what a model is sent; the level belongs to the use of a block, not to the block
+LEVELS = {"system": "System prompt: goes with the model every turn, not part of the conversation", "start": "Opening (user prompt): placed with the conversation's first message - a warm-up, a starting template, a specialist's brief", "known": "On hand: named to the model, read whole when it needs it (read_block) - a skill's reference, condensed background", "latest": "With the latest message, every turn"}   # where a context block goes in what a model is sent (its group); the group belongs to the use of a block, not to the block. The first three are the groups people set; "latest" stays for uses that need it
 
 FILL = re.compile(r"\{\{\s*([^{}\s][^{}]*?)\s*\}\}")   # a key in a block's text: {{Name}}
 
@@ -132,10 +132,13 @@ def filled(text: str, values: dict) -> str:
     """A block's text with its {{keys}} replaced by the values given; a key without a value stays as written, so a template reads as one."""
     return FILL.sub(lambda m: str(values[m.group(1)]) if m.group(1) in values else m.group(0), str(text))
 
+def _iid(b: dict, n: int) -> str: return b.get("id") or f"""here-{hashlib.sha1(str(b["text"]).encode()).hexdigest()[:6]}"""   # a block written in place (its "text" in the entry, not in the library) is named by its text, the same wherever it is placed
+def _text(lib, b: dict) -> str: return str(b["text"]) if "text" in b else str(lib.get(b.get("kind", "context"), b["id"]).get("text", ""))   # a block's own text: written in place, else the library's
+
 def expand(lib, blocks, fill: dict = None, inside: tuple = ()) -> list:
-    """The blocks with each assembly (kind "assembly": a named, ordered set of blocks kept in the library, with default values for their {{keys}}) replaced by its own blocks, recursively, in their order at the assembly's place. Each block carries the values that hold for it ("fill"): the assembly's defaults, then the caller's (the conversation's), then those of the entry that names it - the nearest wins. A block inside an assembly keeps its own level; the assembly entry's level is for those that name none. An assembly that holds itself, or one the library does not hold, stops the work."""
+    """Entries written in place ({"text", "name", "level", "order"}: not in the library, kept where they are used) are blocks like any other. The blocks with each assembly (kind "assembly": a named, ordered set of blocks kept in the library, with default values for their {{keys}}) replaced by its own blocks, recursively, in their order at the assembly's place. Each block carries the values that hold for it ("fill"): the assembly's defaults, then the caller's (the conversation's), then those of the entry that names it - the nearest wins. A block inside an assembly keeps its own level; the assembly entry's level is for those that name none. An assembly that holds itself, or one the library does not hold, stops the work."""
     out, fill = [], fill or {}
-    for b in sorted((b for b in (blocks or []) if b.get("id")), key=lambda b: (float(b.get("order") or 0), b["id"])):
+    for b in sorted(({**b, "id": _iid(b, n)} for n, b in enumerate(blocks or []) if b.get("id") or "text" in b), key=lambda b: (float(b.get("order") or 0), b["id"])):
         if b.get("kind") != "assembly":
             out.append({**b, "fill": {**fill, **(b.get("fill") or {})}})
             continue
@@ -147,15 +150,15 @@ def expand(lib, blocks, fill: dict = None, inside: tuple = ()) -> list:
     return out
 
 def arrange(lib, blocks, standing: str, messages: list, fill: dict = None) -> tuple:
-    """(standing, messages, known) with context blocks placed by their level: [{"kind": prompt | context | skill | assembly, "id", "level": one of LEVELS, "order": a number within the level, "fill": values for {{keys}}}]. Assemblies are opened first (expand); fill: the caller's values for {{keys}}. The same block may be system-level in one set and latest-level in another. known: [{"kind", "id", "name", "about"}] for the model to read on asking (read whole, keys unfilled). A block the library does not hold stops the work: an instruction is never left out silently."""
+    """(standing, messages, known) with context blocks placed by their level: [{"kind": prompt | context | skill | assembly, "id", "level": one of LEVELS, "order": a number within the level, "fill": values for {{keys}}}]. Assemblies are opened first (expand); fill: the caller's values for {{keys}}. The same block may be system-level in one set and latest-level in another. known: [{"kind", "id", "name", "about", "text"}] for the model to read on asking (read whole, keys filled). A block the library does not hold stops the work: an instruction is never left out silently."""
     blocks = sorted(expand(lib, blocks, fill), key=lambda b: float(b.get("order") or 0))
-    if missing := [f"""{b.get("kind", "context")} {b["id"]}""" for b in blocks if not lib.has(b.get("kind", "context"), b["id"])]: raise ValueError(f"""the library holds no {", ".join(missing)}""")
-    text = lambda lv: "\n\n".join(filled(lib.get(b.get("kind", "context"), b["id"]).get("text", ""), b.get("fill") or {}) for b in blocks if b.get("level", "system") == lv)
+    if missing := [f"""{b.get("kind", "context")} {b["id"]}""" for b in blocks if "text" not in b and not lib.has(b.get("kind", "context"), b["id"])]: raise ValueError(f"""the library holds no {", ".join(missing)}""")
+    text = lambda lv: "\n\n".join(filled(_text(lib, b), b.get("fill") or {}) for b in blocks if b.get("level", "system") == lv)
     first, last = next((i for i, m in enumerate(messages) if m.get("role") == "user"), None), next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), None)
     msgs = [dict(m) for m in messages]
     for i, lv in ((first, "start"), (last, "latest")):
         if i is not None and (t := text(lv)): msgs[i]["content"] = f"""{t}\n\n{msgs[i]["content"]}"""
-    known = [{"kind": b.get("kind", "context"), "id": b["id"], "name": (o := lib.get(b.get("kind", "context"), b["id"])).get("name") or b["id"], "about": o.get("about", "")} for b in blocks if b.get("level") == "known"]
+    known = [{"kind": b.get("kind", "context"), "id": b["id"], "name": (o := b if "text" in b else lib.get(b.get("kind", "context"), b["id"])).get("name") or b["id"], "about": o.get("about", ""), "text": filled(_text(lib, b), b.get("fill") or {})} for b in blocks if b.get("level") == "known"]   # read whole when asked, its {{keys}} filled
     return "\n\n".join(x for x in (standing, text("system")) if x), msgs, known
 
 async def blocks(config: dict, inputs: dict, ctx) -> dict:

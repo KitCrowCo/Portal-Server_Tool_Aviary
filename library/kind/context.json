@@ -1,6 +1,6 @@
 {
  "name": "Contexts",
- "about": "Things a model should know while it works: a project's rules, a glossary, the layout of a code base, a house style. A pipeline that offers contexts adds the ticked ones after the prompt.",
+ "about": "A context block: text a model is given besides the conversation - a project's rules, a glossary, background, a reference. Where it goes is decided where it is used: in the system prompt, the opening (with the first message) or on hand (read when needed). Tags sort the pool.",
  "fields": {
   "name": {
    "label": "Name"
@@ -17,7 +17,8 @@
   "tags": {
    "label": "Tags",
    "type": "list",
-   "default": []
+   "default": [],
+   "hint": "Words to sort the pool by (one a line); shown as groups where blocks are added."
   }
  },
  "text": "text"

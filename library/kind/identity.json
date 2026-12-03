@@ -16,6 +16,10 @@
    "empty": "(aviary)",
    "hint": "One account per identity, its own: its stream, its own space and what it may reach belong to it, scoped like any user's. Made in User Management or in Settings > Users and scopes > Who may do what - people and AI alike > Make the account (a password of its own if it should ever log in; never the password of a person). A primary user's account is not offered: an AI does not act as its owner. Changing the account starts a new stream for the new account; the old stream file is kept."
   },
+  "model": {
+   "label": "The model it thinks with (or a pool)",
+   "hint": "As the setting window writes it: <machine id>|<model>, or ~pool|<pool> (a pool of its own keeps the model and where it runs in one place). Its stream answers with it unless that stream pins another (an override for that stream). Set in its face: Who it is."
+  },
   "mode": {
    "label": "Its way of answering (a mode)",
    "pick": "mode",

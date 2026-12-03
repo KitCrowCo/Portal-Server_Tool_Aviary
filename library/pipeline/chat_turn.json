@@ -20,8 +20,9 @@
    "needs": [
     "vision"
    ],
-   "about": "reads pictures attached to a message (text verbatim, a translation, what is shown) so the model that answers gets them as text. Any model that can see; it may be the same as the one that answers.",
-   "optional": true
+   "about": "reads pictures attached to a message: the answering model itself when it can see, otherwise another model that can, used as a tool. Nothing to choose: decided when a picture comes.",
+   "optional": true,
+   "own_first": "main"
   },
   "library": {
    "needs": [
@@ -116,10 +117,11 @@
    "section": "Operations: starting points and bounds (decided when each turn runs)"
   },
   "system": {
-   "label": "System prompt, part 3: this conversation's instructions",
+   "label": "Written instructions (older field)",
    "default": "",
    "type": "long",
-   "hint": "Written here, added at the end of the system prompt. Elsewhere called the system prompt or custom instructions. The conversation itself (your messages, role \"user\"; the answers, role \"assistant\") follows the system prompt."
+   "hint": "Free text put with the system prompt. Faces with a blocks panel keep it there, as a block written here in the System prompt group; a face or mode that still sets it gets it placed the same way.",
+   "internal": true
   },
   "think": {
    "label": "Thinking",
@@ -131,11 +133,19 @@
   "effort": {
    "label": "Reasoning effort",
    "default": "",
-   "hint": "For models whose chat template takes a level (gpt-oss: low, medium, high; Inkling 2 and others name their own): how much the model reasons before answering. A level a template does not know is ignored by most templates. Sent beside Thinking.",
+   "hint": "The portal's levels, the same for every model: each model is given its own word for the nearest level its chat template knows (the machine reads the template; a model's own words can be set on the machine: llama.models.<model>.effort, e.g. {\"high\": \"deep\"}). A model whose template takes no level is sent none; Thinking still switches reasoning on or off.",
    "pick_from": [
     [
      "",
-     "the model's own (its template's default)"
+     "the model's own default"
+    ],
+    [
+     "none",
+     "none"
+    ],
+    [
+     "minimal",
+     "minimal"
     ],
     [
      "low",
@@ -150,20 +160,12 @@
      "high"
     ],
     [
-     "none",
-     "none (some templates)"
-    ],
-    [
-     "minimal",
-     "minimal (some templates)"
-    ],
-    [
      "xhigh",
-     "extra high (some templates)"
+     "extra high"
     ],
     [
      "max",
-     "max (some templates)"
+     "max"
     ]
    ],
    "section": "Operations: starting points and bounds (decided when each turn runs)"
@@ -179,63 +181,52 @@
    "type": "list",
    "default": [],
    "internal": true,
-   "hint": "Images (base64, as Ollama's messages carry them) attached to the message being answered. Each is read by the eyes role first; the model that answers gets what was read as text, so it needs no vision of its own."
-  },
-  "look": {
-   "label": "How a picture is read",
-   "type": "long",
-   "advanced": true,
-   "default": "Read this picture exactly. First write out all text in it, verbatim and in its original language, keeping its layout as text (lists, tables, arrows, what is grouped together). If any of the text is not in the language named at the end, then give a translation of it into that language. Then say briefly what is drawn or shown that the text does not say. Do not guess at text you cannot read; mark it [unreadable]."
-  },
-  "language": {
-   "label": "Language to translate pictures' text into",
-   "default": "English",
-   "advanced": true
+   "hint": "Images attached to the message being answered. The answering model reads them itself when it can see; otherwise another model that can is used as its eyes (a tool), and what it read is passed on as text."
   },
   "reach": {
    "label": "Tools and files: whose reach",
    "default": "",
-   "advanced": true,
-   "hint": "An AI account: the answer may use what that account may reach (Settings > Users and scopes > What AI may reach; an identity's in its face: What it may reach). Empty: a plain answer, except in an AI's stream, which answers with its own account's. none: a plain answer there too."
+   "hint": "The account whose reach the answer may use (its tools and files, as that user's scope allows). An AI's stream answers with its own account's, always; other faces may set one in their own values. none: a plain answer.",
+   "internal": true
   },
   "rounds": {
-   "label": "Most rounds with tools",
+   "label": "Rounds with tools: safety cap",
    "type": "integer",
-   "default": 40,
-   "advanced": true,
-   "hint": "With a reach: one round is one answer of the model with the tool uses it asks for. When they run out, what it has so far is the answer."
+   "default": 1000,
+   "hint": "Only a safety cap against a loop that never ends, set far above what work needs: the model goes on while it judges it is progressing, and hands long work to tasks it can check on and stop. How much of the machines it may use is a matter of priority, not of rounds.",
+   "internal": true
   },
   "fit": {
-   "label": "How a long tool result is fitted",
+   "label": "Long tool results: default length",
    "type": "object",
    "default": {
     "how": "cut",
     "chars": 12000
    },
-   "advanced": true,
-   "hint": "how: cut (its start, saying how much was left out), whole (never), or pipeline (a library pipeline given text, chars and tool, whose text is used - for example a small model rewriting it); chars: the length a result may have; pipeline: its id."
+   "hint": "A default: a result longer than chars is cut there and the model reads on with read_more, as far as it judges useful. how: cut (default), whole, or pipeline (a library pipeline that rewrites it).",
+   "internal": true
   },
   "blocks": {
    "label": "System prompt and context: blocks",
    "type": "object",
    "default": [],
-   "hint": "Library texts (contexts, prompts, skills, assemblies) placed by level: [{\"kind\", \"id\", \"level\": system | start | latest | known, \"order\", \"fill\"}]. system: the system prompt, with this conversation's instructions (part 3) after it. In a stream, the identity's own blocks come first, then these.",
+   "hint": "Context blocks by group: [{\"kind\", \"id\", \"level\": system (system prompt) | start (opening, with the first message) | known (on hand, read when needed) | latest, \"order\", \"fill\"}], or one written in place ({\"text\", \"name\", \"level\", \"order\"}). In a stream the identity's own come first, then these. Set in the blocks panel.",
    "internal": true
   },
   "fill": {
    "label": "Values for {{keys}} in blocks",
    "type": "object",
    "default": {},
-   "advanced": true,
-   "hint": "{\"Name\": \"Tessa\", ...}: fills {{Name}} wherever a block's text has it, above an assembly's own defaults; an entry's own values stand above these."
+   "hint": "Values for {{keys}} in the blocks: set in the blocks panel (Context blocks), above an assembly's own defaults; an entry's own values stand above these.",
+   "internal": true
   },
   "loras": {
    "label": "LoRAs applied",
    "type": "list",
    "items": "text",
    "default": [],
-   "advanced": true,
-   "hint": "Adapter files (in the machine's loras place; .gguf may be left off) the answering model is started with; a stream gets its identity's, those a machine holds. A different set restarts the model with them. A file the answering machine lacks is left out (said in its log), not a failed answer."
+   "hint": "Adapter files the answering model is started with. A stream gets its identity's own (Who it is); a machine without the file leaves it out.",
+   "internal": true
   },
   "draft": {
    "label": "Draft model",
@@ -246,27 +237,10 @@
  },
  "steps": [
   {
-   "id": "ask_look",
-   "type": "shape",
-   "needs": [
-    "look",
-    "language"
-   ],
-   "gives": [
-    "look_ask"
-   ],
-   "config": {
-    "set": {
-     "look_ask": "{look}\n\nLanguage to translate into: {language}"
-    }
-   }
-  },
-  {
    "id": "look",
    "type": "pipeline",
    "needs": [
-    "pictures",
-    "look_ask"
+    "pictures"
    ],
    "gives": [
     "seen"
@@ -279,7 +253,8 @@
        "needs": [
         "vision"
        ],
-       "about": "reads attached pictures for the model that answers"
+       "about": "reads one picture: the eyes the answering run decided on",
+       "optional": true
       }
      },
      "keep": true,
@@ -326,10 +301,13 @@
     "each": "pictures",
     "inputs": {
      "picture": "{item}",
-     "ask": "{look_ask}"
+     "ask": "Read this picture for the conversation it was attached to: all text in it as written (in its own language and layout), then what it shows that the text does not say. Give your best reading of everything, and mark the parts you are less sure of with how sure you are."
     },
     "give": {
      "seen": "seen"
+    },
+    "roles": {
+     "eyes": "eyes"
     }
    }
   },
@@ -344,7 +322,7 @@
     "seen_text"
    ],
    "config": {
-    "expr": "'\\n\\n'.join('[Picture ' + str(i + 1) + ' attached, as read by the eyes role:]\\n' + str(s) for i, s in enumerate(seen) if s)",
+    "expr": "'\\n\\n'.join('[Picture ' + str(i + 1) + ' attached, as read:]\\n' + str(s) for i, s in enumerate(seen) if s)",
     "give": "seen_text"
    }
   },
@@ -404,14 +382,13 @@
    "id": "stand",
    "type": "expr",
    "needs": [
-    "system",
-    "found"
+    "system"
    ],
    "gives": [
     "standing"
    ],
    "config": {
-    "expr": "'\\n\\n'.join(x for x in (str(system or '').strip(), ('What your memory holds on this:\\n' + str(found).strip()) if found else '') if x)",
+    "expr": "str(system or '').strip()",
     "give": "standing"
    }
   },
@@ -442,17 +419,32 @@
    }
   },
   {
+   "id": "remember",
+   "type": "expr",
+   "needs": [
+    "standing_set",
+    "found"
+   ],
+   "gives": [
+    "standing_all"
+   ],
+   "config": {
+    "expr": "'\\n\\n'.join(x for x in (str(standing_set or ''), ('What your memory holds on this:\\n' + str(found).strip()) if found else '') if x)",
+    "give": "standing_all"
+   }
+  },
+  {
    "id": "frame",
    "type": "expr",
    "needs": [
     "talk_set",
-    "standing_set"
+    "standing_all"
    ],
    "gives": [
     "framed"
    ],
    "config": {
-    "expr": "([{'role': 'system', 'content': standing_set}] if standing_set else []) + talk_set",
+    "expr": "([{'role': 'system', 'content': standing_all}] if standing_all else []) + talk_set",
     "give": "framed"
    }
   },
@@ -460,14 +452,15 @@
    "id": "way",
    "type": "expr",
    "needs": [
-    "reach"
+    "reach",
+    "known"
    ],
    "gives": [
     "plain",
     "reaching"
    ],
    "config": {
-    "expr": "'reach' if reach and reach != 'none' else 'plain'",
+    "expr": "'reach' if (reach and reach != 'none') or known else 'plain'",
     "routes": {
      "plain": "plain",
      "reach": "reaching"
@@ -521,7 +514,7 @@
    "needs": [
     "reaching",
     "talk_set",
-    "standing_set",
+    "standing_all",
     "session",
     "num_ctx",
     "prefer",
@@ -540,7 +533,7 @@
     "role": "main",
     "mode": "answer",
     "messages": "{talk_set}",
-    "system": "{standing_set}",
+    "system": "{standing_all}",
     "reach": "{reach}",
     "rounds": "{rounds}",
     "num_ctx": "{num_ctx}",
