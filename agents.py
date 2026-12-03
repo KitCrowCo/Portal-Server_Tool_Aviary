@@ -65,9 +65,15 @@ def prepare(cfg: dict, ctx) -> dict:
     out["_profile"] = {"id": aid, **pr}
     return out
 
+def _self(cfg: dict) -> dict:
+    """The profile a run works as: its AI member's, or for an AI account working with its own reach (no member named) one made from the account, its grants being what the reach gave the step."""
+    if cfg.get("_profile"): return {**cfg["_profile"], "grants": grants(cfg["_profile"])}
+    acct = str(cfg.get("as") or "ai").partition(":")[2] or str(cfg.get("as") or "ai")
+    return {"id": acct, "name": acct, "grants": {k: cfg[k] for k in GRANTS if cfg.get(k)}}
+
 class AgentTools:
-    """What the AI has, said at the start and on asking (my_grants); delegate when it may hand work on. Served when the step names a profile."""
-    def __init__(self, cfg, ctx): self.cfg, self.ctx, self.pr, self.given, self.binding = cfg, ctx, {**cfg["_profile"], "grants": grants(cfg["_profile"])}, 0, asyncio.Lock()   # binding: sub-agents asked together place the helper role once
+    """What the AI has, said at the start and on asking (my_grants); delegate and background tasks when it may. Served when the step names a profile, or when its reach gives sub-agents or tasks (an AI account working as itself)."""
+    def __init__(self, cfg, ctx): self.cfg, self.ctx, self.pr, self.given, self.binding = cfg, ctx, _self(cfg), 0, asyncio.Lock()   # binding: sub-agents asked together place the helper role once
     def _have(self) -> dict: return {"you": self.cfg["as"], "name": self.pr.get("name") or self.pr["id"], "working for": self.ctx.run.meta.get("owner") or "nobody", **{k: self.cfg.get(k) for k in GRANTS if self.cfg.get(k)}}
     async def open(self) -> str:
         first = "\n\n".join(self._read_first())
@@ -132,4 +138,4 @@ How changes work here: your own space is yours (write freely: notes, plans, what
     async def close(self, status) -> dict: return {"delegated": self.given}
 
 AL.PREPARE.append(prepare)
-AL.register_toolset("agent", AgentTools, lambda cfg: cfg.get("_profile"))
+AL.register_toolset("agent", AgentTools, lambda cfg: cfg.get("_profile") or cfg.get("delegate") or cfg.get("background"))
