@@ -240,6 +240,85 @@
    "internal": true,
    "label": "Memory: shortest question asked of it (characters)",
    "hint": "What memory is asked with: the latest message, joined with the ones before it (up to 4) until it is at least twice this long; shorter than this in all (a greeting): memory is not asked that turn."
+  },
+  "temperature": {
+   "type": "number",
+   "default": "",
+   "label": "Temperature",
+   "hint": "How free the choice of each next word is: 0 always takes the likeliest (repeatable, flat); about 0.7 the usual balance; above 1 more surprising and more often wrong. Translated to each engine's own name (llama.cpp temp, Ollama temperature).",
+   "section": "Sampling: how each next word is chosen (empty: the model's own)",
+   "min": 0,
+   "max": 2
+  },
+  "top_p": {
+   "type": "number",
+   "default": "",
+   "label": "Top-p (nucleus)",
+   "hint": "Only the likeliest words that together make up this share of the chance are considered (0.9: the top 90 %). Lower: safer, narrower. Overlaps with temperature and min-p: usually set one of them, not all.",
+   "section": "Sampling: how each next word is chosen (empty: the model's own)",
+   "min": 0,
+   "max": 1
+  },
+  "min_p": {
+   "type": "number",
+   "default": "",
+   "label": "Min-p",
+   "hint": "Words less likely than this share of the likeliest word are left out (0.05). Keeps answers coherent at higher temperatures; an alternative to top-p.",
+   "section": "Sampling: how each next word is chosen (empty: the model's own)",
+   "min": 0,
+   "max": 1
+  },
+  "top_k": {
+   "type": "integer",
+   "default": "",
+   "label": "Top-k",
+   "hint": "Only the k likeliest words are considered (40). 0: no limit.",
+   "section": "Sampling: how each next word is chosen (empty: the model's own)",
+   "min": 0,
+   "max": 1000
+  },
+  "repeat_penalty": {
+   "type": "number",
+   "default": "",
+   "label": "Repeat penalty",
+   "hint": "Above 1 makes words already used less likely (1.1); 1 is off. Too high bends wording and code.",
+   "section": "Sampling: how each next word is chosen (empty: the model's own)",
+   "min": 0.5,
+   "max": 2
+  },
+  "presence_penalty": {
+   "type": "number",
+   "default": "",
+   "label": "Presence penalty",
+   "hint": "Makes any word already used less likely once, by this much (0 off, up to 2): new topics over repeating.",
+   "section": "Sampling: how each next word is chosen (empty: the model's own)",
+   "min": -2,
+   "max": 2
+  },
+  "frequency_penalty": {
+   "type": "number",
+   "default": "",
+   "label": "Frequency penalty",
+   "hint": "Makes a word less likely the more often it was used (0 off, up to 2): less repetition of the same words.",
+   "section": "Sampling: how each next word is chosen (empty: the model's own)",
+   "min": -2,
+   "max": 2
+  },
+  "seed": {
+   "type": "integer",
+   "default": "",
+   "label": "Seed",
+   "hint": "A fixed number gives the same answer to the same question with the same settings (for tests); empty: different each time.",
+   "section": "Sampling: how each next word is chosen (empty: the model's own)",
+   "min": 0
+  },
+  "max_tokens": {
+   "type": "integer",
+   "default": "",
+   "label": "Longest answer (tokens)",
+   "hint": "The answer stops after this many tokens (thinking included where the model thinks). Empty: until the model ends it or the window is full.",
+   "section": "Sampling: how each next word is chosen (empty: the model's own)",
+   "min": 1
   }
  },
  "steps": [
@@ -508,7 +587,16 @@
       "parallel": "{at_once}",
       "kv_cache_type": "{kv_type}",
       "lora_paths": "{loras}",
-      "draft_model": "{draft}"
+      "draft_model": "{draft}",
+      "temperature": "{temperature}",
+      "top_p": "{top_p}",
+      "min_p": "{min_p}",
+      "top_k": "{top_k}",
+      "repeat_penalty": "{repeat_penalty}",
+      "presence_penalty": "{presence_penalty}",
+      "frequency_penalty": "{frequency_penalty}",
+      "seed": "{seed}",
+      "num_predict": "{max_tokens}"
      }
     },
     "give": {
@@ -558,7 +646,16 @@
       "parallel": "{at_once}",
       "kv_cache_type": "{kv_type}",
       "lora_paths": "{loras}",
-      "draft_model": "{draft}"
+      "draft_model": "{draft}",
+      "temperature": "{temperature}",
+      "top_p": "{top_p}",
+      "min_p": "{min_p}",
+      "top_k": "{top_k}",
+      "repeat_penalty": "{repeat_penalty}",
+      "presence_penalty": "{presence_penalty}",
+      "frequency_penalty": "{frequency_penalty}",
+      "seed": "{seed}",
+      "num_predict": "{max_tokens}"
      }
     },
     "give": {

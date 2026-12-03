@@ -562,7 +562,7 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
     placed, first, known = steps.arrange(ctx.director.aviary.lib, cfg.get("blocks"), "", first, cfg.get("fill"))   # the step's own context blocks (an AI member's): system-level ones join its instructions, start and latest ones its first messages, known ones are read on asking
     cfg["known"] = [*(cfg.get("known") or []), *known]
     b, p = steps._bound(ctx, cfg["role"])
-    if me.meta.get("warm"): return await steps._warm({"role": cfg["role"], "capability": "chat", "body": config.get("body") or {}, "give": config.get("give") or {"text": "text"}}, inputs, ctx, b)   # a warm run loads the model with this step's options; its tools are not opened (opening may change things), so its standing prompt is read with the first round
+    if me.meta.get("warm"): return await steps._warm({"role": cfg["role"], "capability": "chat", "body": {**(cfg.get("body") or {}), "messages": [*([{"role": "system", "content": x}] if (x := "\n\n".join(y for y in (str(cfg.get("system") or ""), placed) if y)) else []), *first], **({"cache_session": cs} if (cs := ((cfg.get("body") or {}).get("options") or {}).get("cache_session")) else {})}, "give": config.get("give") or {"text": "text"}}, inputs, ctx, b)   # a warm run loads the model with this step's options; its tools are not opened (opening may change things), so its standing prompt is read with the first round
     core = CoreTools(cfg, ctx)
     toolsets, left_out = _open_sets(cfg, ctx, me, sid)
     toolsets += [core]   # the work's own tools first, finish and notes last

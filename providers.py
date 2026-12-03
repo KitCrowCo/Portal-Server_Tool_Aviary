@@ -225,11 +225,11 @@ async def _tr_run(p: dict, tr: dict, capability: str, body: dict, out: dict, on_
     out["reason"] = "stop"
     return out
 
-async def warm(p: dict, capability: str, model: str, body: dict) -> dict:
+async def warm(p: dict, capability: str, model: str, body: dict, hold: dict = None) -> dict:
     """What a request would use, up ahead of it: {"seconds", "read_ahead"?, "why"?, "how"}. A node loads it through its scheduler (POST /warm). Where that is not offered (a provider behind a translator, an older node), a chat with messages is asked for one token instead - that loads the model and reads the standing start the same way - and anything else says it cannot be warmed from here."""
     t0, body = time.monotonic(), _defaults(p, {**body, "model": model})
     if not p.get("speaks"):
-        try: return {**await _foreign(p, "POST", "/warm", {"capability": capability, "model": model, "body": body}, timeout=900.0), "how": "the node's own warm"}
+        try: return {"how": "the node's own warm", **await _foreign(p, "POST", "/warm", {"capability": capability, "model": model, "body": body, **({"hold": hold} if hold else {})}, timeout=900.0)}   # hold: {"by"} - kept as that person's main focus until let go
         except ProviderError as e:
             if "answered 404" not in str(e) or "nothing active here" in str(e): raise
     if capability != "chat" or not body.get("messages"): _fail(p, f"""it offers no warm (an older Magpie, or not Magpie): {capability} loads with its first request""")

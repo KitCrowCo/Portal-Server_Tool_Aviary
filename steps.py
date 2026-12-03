@@ -83,7 +83,7 @@ async def _warm(config: dict, inputs: dict, ctx, b: dict) -> dict:
     """A warm run (Aviary.warm): what this step would use is brought up on the machine its role was placed on, and how that went is noted on the run, per role; the step gives nothing (None under each name), so what follows is walked through the same way."""
     if config["role"] in (ctx.run.meta.get("warm_roles") or [config["role"]]) and config["role"] not in ctx.run.meta.setdefault("warmed", {}):
         p, t0 = ctx.director.aviary.lib.get("provider", b["provider"]), time.time()
-        try: said = await providers.warm(p, config["capability"], b.get("asset", ""), _body(b, config, inputs))
+        try: said = await providers.warm(p, config["capability"], b.get("asset", ""), _body(b, config, inputs), ctx.run.meta.get("warm_hold"))
         except providers.ProviderError as e: said = {"error": str(e)}
         ctx.run.meta["warmed"][config["role"]] = {**said, "provider": p["id"], "asset": b.get("asset", ""), "capability": config["capability"], "seconds": round(time.time() - t0, 2)}
         ctx.run.note("warmed", step=ctx.step["id"], role=config["role"], **ctx.run.meta["warmed"][config["role"]])
@@ -479,4 +479,4 @@ async def turns(config: dict, inputs: dict, ctx) -> dict:
     return {give["transcript"]: log, give["notes"]: notes, give["ended"]: "judge" if over() else "rounds"}
 
 TYPES = {**{f.__name__: f for f in poses.STEPS}, "turns": turns, "draw": draw, "json_read": json_read, "carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "blocks": blocks, "lib_get": lib_get, "lib_put": lib_put, "kept_encoding": kept, "lib_note": lib_note, "file_uri": file_uri}   # "agent" is agent_loop.agent, added by Aviary (it imports this file)
-for _f in (*poses.STEPS, capability, describe, fill, digest, shape, expr, regex, chunk, file_read, file_list, texts, lib_get, kept, file_uri, json_read, draw): _f.warm = True   # run in a warm run as in any other (director.py): they only read, or warm instead of working (capability)
+for _f in (*poses.STEPS, capability, describe, fill, digest, shape, expr, regex, chunk, file_read, file_list, texts, blocks, lib_get, kept, file_uri, json_read, draw): _f.warm = True   # run in a warm run as in any other (director.py): they only read, or warm instead of working (capability)

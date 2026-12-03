@@ -72,12 +72,12 @@ class Aviary:
         await self.go(rid)
         return rid
 
-    async def warm(self, plan, inputs: dict = None, owner: str = "", profiles: list = (), pins: dict = None, roles: list = (), may: list = (), case: dict = None) -> dict:
+    async def warm(self, plan, inputs: dict = None, owner: str = "", profiles: list = (), pins: dict = None, roles: list = (), may: list = (), case: dict = None, hold: bool = False) -> dict:
         """What a run of this plan with these inputs would use, brought up now where placement puts it - the plan walked without doing it (director.py), so a branch the inputs do not take warms nothing - and how that went, per role: {role: {"provider", "asset", "capability", "seconds", "read_ahead"?, "how", "error"?}}, plus "_unplaced": why, when a role could not be placed.
         roles: only these are warmed (the walk still places the others it reaches). The walk is a run like any other while it goes (it is listed), and is removed once it rests."""
         rid = self.director.create(self.lib.get("pipeline", plan) if isinstance(plan, str) else plan, inputs, owner)
         run = self.director.runs[rid]
-        run.meta.update(profiles=list(profiles), pins=pins or {}, may=list(may), case=case or {}, warm=True, warm_roles=list(roles))
+        run.meta.update(profiles=list(profiles), pins=pins or {}, may=list(may), case=case or {}, warm=True, warm_roles=list(roles), **({"warm_hold": {"by": owner}} if hold else {}))   # hold: what it brings up is kept as the owner's main focus until let go
         try:
             await self.go(rid)
             await self.director.wait(rid)
