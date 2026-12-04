@@ -1,23 +1,23 @@
 {
  "name": "Change a picture (whole, or a painted area)",
  "group": "images",
- "objective": "A picture changed by the prompt: all of it, or only an area painted over it (inpaint). Strength says how much of what is there is kept.",
  "about": [
   "prompt_text",
   "picked"
  ],
+ "objective": "A picture changed by the prompt: all of it, or only an area painted over it (inpaint).",
  "roles": {
   "encoder": {
    "needs": [
     "text_encode"
    ],
-   "about": "the encoder model and the machine that encodes - only when the prompt has no encoding yet for this text and length (step kept). A run that finds one never places or loads it."
+   "about": "the encoder model and machine - only placed when no kept encoding matches"
   },
   "painter": {
    "needs": [
     "image_generate"
    ],
-   "about": "the image model and the machine that paints"
+   "about": "the image model and machine that paints"
   }
  },
  "params": {
@@ -33,8 +33,7 @@
      "only the area painted on it"
     ]
    ],
-   "default": "whole",
-   "hint": "The whole picture: repainted from the prompt at the strength below (a mask drawn is ignored). Only the painted area: draw over the picture; the rest stays as it is."
+   "default": "whole"
   },
   "saved": {
    "label": "Kept prompt",
@@ -57,8 +56,7 @@
   "strength": {
    "label": "How far from the picture, inside the painted area (0 to 1)",
    "type": "number",
-   "default": 1.0,
-   "hint": "1: the picture (or the painted area) is made anew from the prompt. Lower keeps more of what is there: 0.6 changes it noticeably, 0.3 only a little. Only this share of the steps is run."
+   "default": 1.0
   },
   "steps": {
    "label": "Steps",
@@ -99,15 +97,14 @@
    "label": "What to paint again",
    "type": "mask",
    "over": "picked",
-   "default": "",
-   "hint": "Paint over the part to change. White is painted again; the rest is kept. Used only when \"What is changed\" is the painted area."
+   "default": ""
   },
   "loras": {
    "label": "LoRAs, each at its own strength",
    "pick_assets": "image_lora",
    "strengths": true,
    "default": {},
-   "hint": "A strength beside each LoRA the machines offer (the files in a machine's image models, lora/flux2): empty or 0 leaves it out, 1 is its full effect. At most three are used at once."
+   "hint": "A strength beside each LoRA the machines offer (lora/flux2): empty or 0 leaves it out, 1 is full effect. At most three at once."
   },
   "guidance": {
    "label": "Guidance",
@@ -136,7 +133,7 @@
     ]
    ],
    "default": "none",
-   "hint": "What the painter keeps on the graphics side while it works. When a run ends with \"out of memory\", take the next heavier one."
+   "hint": "What the painter keeps on the graphics side while it works."
   },
   "vae_tiling": {
    "label": "Decode in tiles",
@@ -146,195 +143,34 @@
  },
  "steps": [
   {
-   "id": "words",
-   "type": "texts",
+   "id": "prep",
+   "type": "sub",
+   "pipeline": "image_prepare_prompt",
    "needs": [
     "saved",
-    "prompt"
-   ],
-   "gives": [
-    "prompt_text"
-   ],
-   "config": {
-    "kind": "image_prompt",
-    "ids": "{saved}",
-    "after": "{prompt}",
-    "join": "\n",
-    "give": "prompt_text"
-   }
-  },
-  {
-   "id": "kept",
-   "type": "kept_encoding",
-   "needs": [
-    "saved",
-    "prompt_text",
-    "max_len"
-   ],
-   "gives": [
-    "kept_embed",
-    "kept_at"
-   ],
-   "config": {
-    "kind": "image_prompt",
-    "id": "{saved}",
-    "text": "{prompt_text}",
-    "max_len": "{max_len}",
-    "give": {
-     "kept_embed": "embed",
-     "kept_at": "at"
-    }
-   }
-  },
-  {
-   "id": "choose",
-   "type": "expr",
-   "needs": [
-    "kept_embed"
-   ],
-   "gives": [
-    "go_kept",
-    "go_new"
-   ],
-   "config": {
-    "expr": "'kept' if kept_embed else 'new'",
-    "routes": {
-     "kept": "go_kept",
-     "new": "go_new"
-    }
-   }
-  },
-  {
-   "id": "use",
-   "type": "expr",
-   "needs": [
-    "go_kept",
-    "kept_embed"
-   ],
-   "gives": [
-    "embed"
-   ],
-   "config": {
-    "expr": "kept_embed",
-    "give": "embed"
-   }
-  },
-  {
-   "id": "use_at",
-   "type": "expr",
-   "needs": [
-    "go_kept",
-    "kept_at"
-   ],
-   "gives": [
-    "embed_at"
-   ],
-   "config": {
-    "expr": "kept_at",
-    "give": "embed_at"
-   }
-  },
-  {
-   "id": "encode",
-   "type": "capability",
-   "needs": [
-    "go_new",
-    "prompt_text",
+    "prompt",
     "max_len",
     "truncate"
    ],
    "gives": [
-    "embed",
-    "encoded",
-    "embed_at",
-    "encoder"
-   ],
-   "config": {
-    "role": "encoder",
-    "capability": "text_encode",
-    "body": {
-     "prompt": "{prompt_text}",
-     "max_sequence_length": "{max_len}",
-     "hard_truncate": "{truncate}"
-    },
-    "give": {
-     "embed": "result.job_id",
-     "encoded": "result.meta",
-     "embed_at": "provider",
-     "encoder": "asset"
-    }
-   }
-  },
-  {
-   "id": "record",
-   "type": "expr",
-   "needs": [
-    "encoded",
-    "saved",
-    "prompt"
-   ],
-   "gives": [
-    "record"
-   ],
-   "config": {
-    "expr": "bool(saved) and not str(prompt or '').strip()",
-    "give": "record"
-   }
-  },
-  {
-   "id": "note",
-   "type": "lib_note",
-   "needs": [
-    "record",
-    "embed",
-    "embed_at",
-    "encoder",
-    "encoded",
-    "max_len",
     "prompt_text",
-    "saved"
-   ],
-   "gives": [
-    "noted"
-   ],
-   "config": {
-    "kind": "image_prompt",
-    "id": "{saved}",
-    "field": "encodings",
-    "when": "record",
-    "same": [
-     "at",
-     "encoder",
-     "max_len",
-     "text"
-    ],
-    "record": {
-     "embed": "{embed}",
-     "at": "{embed_at}",
-     "encoder": "{encoder}",
-     "max_len": "{max_len}",
-     "tokens": "{encoded}",
-     "text": "{prompt_text}"
-    },
-    "give": "noted"
-   }
-  },
-  {
-   "id": "carry",
-   "type": "carry",
-   "needs": [
     "embed",
-    "embed_at"
-   ],
-   "gives": [
     "carried"
    ],
-   "config": {
-    "from_at": "{embed_at}",
-    "to": "painter",
-    "location": "vault",
-    "path": "jobs/{embed}",
-    "give": "carried"
+   "in": {
+    "saved": "saved",
+    "prompt": "prompt",
+    "max_len": "max_len",
+    "truncate": "truncate"
+   },
+   "out": {
+    "prompt_text": "prompt_text",
+    "embed": "embed",
+    "carried": "carried"
+   },
+   "roles": {
+    "encoder": "encoder",
+    "painter": "painter"
    }
   },
   {

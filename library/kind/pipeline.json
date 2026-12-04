@@ -1,6 +1,6 @@
 {
  "name": "Pipelines",
- "about": "A plan of work: its inputs, the roles it needs filled, and its steps, wired by the names they need and give. Aviary's director enacts it.",
+ "about": "A general sDAG plan of work: its inputs, roles, tunable keys, and steps wired by the keys they need and give. Nested sub-pipelines (type \"sub\") expand inline and can be substituted without changing outer keys.",
  "fields": {
   "name": {
    "label": "Name"
@@ -42,6 +42,13 @@
    "type": "object",
    "default": {},
    "hint": "{name: {label, type, default, hint, pick, ...}}"
+  },
+  "tunable": {
+   "label": "Tunable keys (mid-run tweaks)",
+   "type": "object",
+   "default": {},
+   "advanced": true,
+   "hint": "{key: {writers: [...], range: [lo, hi], choices: [...], read_at: \"step\"}}"
   },
   "steps": {
    "label": "Steps",

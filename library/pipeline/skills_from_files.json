@@ -1,18 +1,20 @@
 {
  "name": "Skills and contexts from files",
  "group": "knowledge",
- "objective": "Brings skills (how to do one kind of thing) or contexts (knowledge for one purpose) into the library from Markdown files - written by hand, or exported from another AI system with the porting guide. Each file is one object: a header between --- lines (name, about, tags, optional id), then its text. An object the library already holds the same is left; a different one under the same name is kept beside it as name-2 unless Replace is ticked (and a replaced one stays as an earlier version).",
  "roles": {},
  "keep": true,
+ "objective": "Brings skills, contexts, or prompts into the library from Markdown files.",
  "params": {
   "space": {
    "label": "Space",
-   "pick": "space"
+   "pick": "space",
+   "default": "common"
   },
   "picked": {
    "label": "Files and folders",
    "type": "items",
-   "of": "space",
+   "space_from": "space",
+   "default": [],
    "hint": "A folder stands for every .md and .txt file in it."
   },
   "kind": {
