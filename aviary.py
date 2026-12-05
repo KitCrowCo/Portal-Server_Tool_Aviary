@@ -9,6 +9,7 @@ from .director import Director
 from .measure import Measure
 from .schedule import Schedule
 from .resources import Resources
+from .executive import Executive, register as _register_exec
 
 TOOL_META = {"label": "Aviary", "icon": "&#x2699;", "description": "Carries out sDAG pipelines: general plans as data, roles bound to providers, resumable runs"}
 AVIARY = None
@@ -28,6 +29,8 @@ class Aviary:
         self.resources = Resources(Path(data) / "resources.db", self.lib)
         roles.SPEED = self.resources.speed
         self.measure = Measure(Path(data) / "measure.db", self.director)
+        self.executive = Executive(self, Path(data))
+        _register_exec()
 
     def status(self, kind: str, oid: str) -> str: return self.schedule.status(oid) if kind == "schedule" else ""
     def _lane(self, run, step: dict): return ((run.meta.get("bound") or {}).get((step.get("config") or {}).get("role")) or {}).get("lane")
@@ -58,9 +61,9 @@ class Aviary:
         try: return int(next((a.get("slots") or 1 for a in await providers.assets(self.lib.get("provider", x["provider"])) if a["name"] == x["asset"]), 1))
         except providers.ProviderError: return 1
 
-    async def start(self, plan, inputs: dict = None, owner: str = "", profiles: list = (), pins: dict = None, priority: int = 0, watch=None, may: list = (), case: dict = None, overrides: dict = None) -> str:
+    async def start(self, plan, inputs: dict = None, owner: str = "", profiles: list = (), pins: dict = None, priority: int = 0, watch=None, may: list = (), case: dict = None, overrides: dict = None, notify_cid: str = "") -> str:
         rid = self.director.create(self.lib.get("pipeline", plan) if isinstance(plan, str) else plan, inputs, owner, priority, overrides=overrides)
-        self.director.runs[rid].meta.update(profiles=list(profiles), pins=pins or {}, may=list(may), case=case or {})
+        self.director.runs[rid].meta.update(profiles=list(profiles), pins=pins or {}, may=list(may), case=case or {}, **({"notify_cid": notify_cid} if notify_cid else {}))
         if watch: self.director.runs[rid].watchers.append(watch)
         await self.go(rid)
         return rid
@@ -81,21 +84,22 @@ class Aviary:
             if run.meta["state"] in ("running", "stopping"): self.director.stop(rid, now=True)
             if run.meta["state"] not in ("running", "stopping"): self.director.remove(rid)
 
-    async def sub(self, parent, rid: str, plan: dict, inputs: dict, roles: dict = None) -> str:
+    async def sub(self, parent, rid: str, plan: dict, inputs: dict, roles: dict = None, priority: int = None) -> str:
         if roles and (todo := {m for m in roles.values() if m in (parent.plan.get("roles") or {}) and m not in (parent.meta.get("bound") or {})}): await self.bind(parent, todo)
-        if rid not in self.director.runs: self._made(parent, rid, plan, inputs, roles, parent=parent.id)
+        if rid not in self.director.runs: self._made(parent, rid, plan, inputs, roles, priority=priority, parent=parent.id)
         child = self.director.runs[rid]
         if parent.emit not in child.watchers: child.watchers.append(parent.emit)
         if child.meta["state"] != "done": await self.go(rid)
         return await self.director.wait(rid)
 
-    def _made(self, by, rid: str, plan: dict, inputs: dict, roles: dict = None, **meta):
-        self.director.create(plan, inputs, by.meta.get("owner", ""), by.meta.get("priority", 0), rid=rid)
+    def _made(self, by, rid: str, plan: dict, inputs: dict, roles: dict = None, priority: int = None, **meta):
+        prio = by.meta.get("priority", 0) if priority is None else int(priority)
+        self.director.create(plan, inputs, by.meta.get("owner", ""), prio, rid=rid)
         same = {r: {k: by.meta["bound"][mine][k] for k in ("provider", "asset", "also") if k in by.meta["bound"][mine]} for r, mine in (roles or {}).items() if (by.meta.get("bound") or {}).get(mine)}
-        self.director.runs[rid].meta.update(profiles=by.meta.get("profiles", []), pins={**by.meta.get("pins", {}), **same}, may=by.meta.get("may", []), case=by.meta.get("case", {}), **meta)
+        self.director.runs[rid].meta.update(profiles=by.meta.get("profiles", []), pins={**by.meta.get("pins", {}), **same}, may=by.meta.get("may", []), case=by.meta.get("case", {}), **({"notify_cid": by.meta["notify_cid"]} if by.meta.get("notify_cid") else {}), **meta)
 
-    async def beside(self, parent, rid: str, plan: dict, inputs: dict, roles: dict = None, label: str = "") -> str:
-        self._made(parent, rid, plan, inputs, roles, started_by=parent.id, label=label)
+    async def beside(self, parent, rid: str, plan: dict, inputs: dict, roles: dict = None, label: str = "", priority: int = None) -> str:
+        self._made(parent, rid, plan, inputs, roles, priority=priority, started_by=parent.id, label=label)
         await self.go(rid)
         return self.director.runs[rid].meta["state"]
 
@@ -148,5 +152,6 @@ def init_module(env):
     AVIARY.bi = env["tools"]["built_ins"]
     env["register_startup"](AVIARY.open)
     env["register_startup"](AVIARY.schedule.loop)
+    env["register_startup"](AVIARY.executive.loop)
     print(f"""[aviary] ready | shipped pipelines: {sorted(f.stem for f in (Path(__file__).parent / "library" / "pipeline").glob("*.json")) or "NONE"}""")
     for f in AVIARY.lib.stale(): print(f"--- aviary: {f} is retired (no longer shipped) and ignored; it can be deleted ---")

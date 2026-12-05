@@ -72,7 +72,9 @@ class AgentTools:
     async def open(self) -> str:
         first = "\n\n".join(self._read_first())
         d = self.cfg.get("delegate")
-        del_note = f""" You may hand a task to a sub-agent (delegate, at most {d.get("most", 3)} per run): it works as you with only the subset of your grants you give it, and its proposals wait for review like yours. Set background=true on delegate to run it asynchronously so this conversation stays free while it works; check it with task_status, stop it with stop_task, or restart it with resume_task.""" if d else ""
+        del_cap = int(d.get("most") or 0) if d else 0
+        del_lim = f"at most {del_cap} per run" if del_cap > 0 else f"""priority <= {int(d.get("priority_max", -1))} (uncapped count)"""
+        del_note = f""" You may hand a task to a sub-agent (delegate, {del_lim}): it works as you with only the subset of your grants you give it, and its proposals wait for review like yours. Set background=true on delegate to run it asynchronously so this conversation stays free while it works; check it with task_status, stop it with stop_task, or restart it with resume_task.""" if d else ""
         bg_note = " You may start your tools as tasks that go on without you (start_task), check on them (task_status), stop them (stop_task), and resume stopped ones (resume_task); tell the person which tasks you started and what each is for." if self.cfg.get("background") else ""
         return f"""You are {self.pr.get("name") or self.pr["id"]} ({self.cfg["as"]}), a member of this household's system working for {self.ctx.run.meta.get("owner") or "nobody"}. What you have (my_grants repeats it): {json.dumps(self._have(), ensure_ascii=False)}.
 How changes work here: your own space is yours (write freely: notes, plans, what you think matters). Everything else you change by proposal - project files beyond what your mask lets you write, code files, shared preferences and skills - and a person accepts or declines each one. Say why in each proposal. Nothing is lost: earlier versions are kept.{del_note}{bg_note}""" + (f"\n\nShared with the person (read at every start; propose changes to them like any file):\n{first}" if first else "")
@@ -113,12 +115,14 @@ How changes work here: your own space is yours (write freely: notes, plans, what
             await self.ctx.director.aviary.go(r.id)
             return r.meta["state"] not in ("failed", "unplaced"), json.dumps(self._task(r), ensure_ascii=False, default=str)
         going = [r for r in self._mine() if r.meta["state"] in ("new", "running", "stopping", "held")]
-        if len(going) >= int(self.cfg["background"].get("most", 1)): return False, f"""{len(going)} of your tasks are going, your most: wait for one (task_status) or stop one"""
+        bg_cap = int(self.cfg["background"].get("most") or 0)
+        if bg_cap > 0 and len(going) >= bg_cap: return False, f"""{len(going)} of your tasks are going, your most ({bg_cap}): wait for one (task_status) or stop one"""
         tools = {t["name"]: t for t in (steps._tool(self.ctx.director.aviary, x) for x in self.cfg.get("tools") or [])}
         if a.get("tool") not in tools: return False, f"""start_task runs one of your tools: {", ".join(tools) or "you have none"} - not {a.get("tool")!r}"""
         t, me = tools[a["tool"]], self.ctx.run
+        prio = min(int(me.meta.get("priority", 0)), int(self.cfg["background"].get("priority_max", -1)))
         rid = f"""task-{self.pr["id"]}-{int(time.time() * 1000) % 10**10}"""
-        st = await self.ctx.director.aviary.beside(me, rid, t["plan"], {**{k: v for k, v in (a.get("arguments") or {}).items() if k in (t["plan"].get("params") or {})}, **t["fixed"]}, self.cfg.get("roles"), label=str(a.get("label") or a["tool"]))
+        st = await self.ctx.director.aviary.beside(me, rid, t["plan"], {**{k: v for k, v in (a.get("arguments") or {}).items() if k in (t["plan"].get("params") or {})}, **t["fixed"]}, self.cfg.get("roles"), label=str(a.get("label") or a["tool"]), priority=prio)
         self.ctx.director.runs[rid].meta.update(by=self.cfg["as"], tool=a["tool"])
         return st not in ("failed", "unplaced"), json.dumps(self._task(self.ctx.director.runs[rid]), ensure_ascii=False, default=str)
 
@@ -147,10 +151,12 @@ How changes work here: your own space is yours (write freely: notes, plans, what
         if name == "my_grants": return True, json.dumps(self._have(), ensure_ascii=False)
         if name in ("start_task", "task_status", "stop_task", "resume_task"): return await self._background(name, a)
         d = self.cfg["delegate"]
-        if self.given >= int(d.get("most", 3)): return False, f"""this run has handed on {self.given} tasks, its most ({d.get("most", 3)}): do the rest yourself or finish"""
+        del_cap = int(d.get("most") or 0)
+        if del_cap > 0 and self.given >= del_cap: return False, f"""this run has handed on {self.given} tasks, its most ({del_cap}): do the rest yourself or finish"""
         if a.get("background") and self.cfg.get("background"):
             going = [r for r in self._mine() if r.meta["state"] in ("new", "running", "stopping", "held")]
-            if len(going) >= int(self.cfg["background"].get("most", 1)): return False, f"""{len(going)} of your background tasks are going, your most: wait for one (task_status) or stop one"""
+            bg_cap = int(self.cfg["background"].get("most") or 0)
+            if bg_cap > 0 and len(going) >= bg_cap: return False, f"""{len(going)} of your background tasks are going, your most ({bg_cap}): wait for one (task_status) or stop one"""
         self.given += 1
         n = self.given
         sub = {"role": "main", "task": str(a["task"]), "mode": "task", "as": self.cfg["as"], "author": self.cfg.get("author"), "rounds": int(d.get("rounds", 30)),
@@ -168,13 +174,14 @@ How changes work here: your own space is yours (write freely: notes, plans, what
             if role not in (me.meta.get("bound") or {}): await self.ctx.director.aviary.bind(me, {role})
         if not me.meta["bound"].get(role): role = "main"
         plan = {"name": "Delegated task", "roles": {"main": {"needs": ["chat"], "about": "the sub-agent's model"}}, "params": {}, "steps": [{"id": "work", "type": "agent", "keep": True, "needs": [], "gives": ["summary", "status", "proposed"], "config": sub}]}
+        prio = min(int(me.meta.get("priority", 0)), int(d.get("priority_max", -1)))
         if a.get("background"):
             rid = f"""sub-{self.pr["id"]}-{int(time.time() * 1000) % 10**10}"""
-            st = await self.ctx.director.aviary.beside(me, rid, plan, {}, {"main": role}, label=str(a.get("label") or a["task"][:60]))
+            st = await self.ctx.director.aviary.beside(me, rid, plan, {}, {"main": role}, label=str(a.get("label") or a["task"][:60]), priority=prio)
             self.ctx.director.runs[rid].meta.update(by=self.cfg["as"], tool="delegate")
             return st not in ("failed", "unplaced"), json.dumps(self._task(self.ctx.director.runs[rid]), ensure_ascii=False, default=str)
         rid = f"{me.id}~{sid}~d{n}"
-        st = await self.ctx.director.lend(me, self.ctx.step, self.ctx.director.aviary.sub(me, rid, plan, {}, {"main": role}))
+        st = await self.ctx.director.lend(me, self.ctx.step, self.ctx.director.aviary.sub(me, rid, plan, {}, {"main": role}, priority=prio))
         r = self.ctx.director.runs[rid]
         return st == "done", json.dumps({"status": r.data.get("status", st), "summary": r.data.get("summary") or r.meta.get("error", ""), "proposed": r.data.get("proposed"), "run": rid}, ensure_ascii=False, default=str)
 

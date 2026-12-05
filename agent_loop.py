@@ -589,6 +589,12 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
             if state["round"] >= most: out["status"] = "rounds"; break
             if me.meta.get("state") == "stopping": out["status"] = "stopped"; state["stopped"] = True; break
             n, t0 = state["round"], time.time()
+            if (steers := me.live.get("steer")):
+                me.keep_live("steer", [])
+                note = "\n\n".join(s.get("block", "") for s in steers if s.get("block"))
+                if note:
+                    messages.append({"role": "user", "content": note})
+                    me.note("steered", step=sid, round=n, count=len(steers))
             if _compact(messages, int(budget() * tight), fixed + len(system)): me.note("agent", step=sid, said="older tool results removed to fit the context window")
             sent = ([{"role": "system", "content": core.pinned(system)}] if system or core.notes else []) + [{k: v for k, v in m.items() if not k.startswith("_")} for m in messages]
             options = {k: v for k, v in {**(b.get("body", {}).get("options") or {}), **(cfg["body"].get("options") or {}), **({"num_ctx": int(cfg["num_ctx"])} if cfg.get("num_ctx") else {})}.items() if v not in ("", None, []) and not (k == "num_predict" and int(v or 0) <= 0)}   # the window asked of the program: a machine plans the model's context for it (each of its parallel slots gets this much); an option left empty is the machine's own

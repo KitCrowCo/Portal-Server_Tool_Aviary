@@ -14,7 +14,7 @@ class Run:
         self.dir, self.id, self.plan, self.meta = folder, folder.name, json.loads((folder / "plan.json").read_text()), json.loads((folder / "run.json").read_text())
         self.data, self.busy = {unquote(f.stem): json.loads(f.read_text()) for f in (folder / "kept").glob("*.json")}, {}
         self.live = {unquote(f.stem): json.loads(f.read_text()) for f in (folder / "live").glob("*.json")}
-        self.watchers, self.rest = [], asyncio.Event()
+        self.watchers, self.state_listeners, self.rest = [], [], asyncio.Event()
         if self.meta["state"] not in LIVE: self.rest.set()
 
     def note(self, what: str, **more):
@@ -28,6 +28,9 @@ class Run:
         self.rest.clear() if state in LIVE else self.rest.set()
         (self.dir / "run.json").write_text(json.dumps(self.meta, indent=1))
         self.note("state", state=state, **more)
+        for fn in list(self.state_listeners):
+            try: fn(self, state)
+            except Exception as e: print(f"[director] state listener error: {e}", flush=True)
 
     def keep(self, values: dict):
         for k, v in values.items():
@@ -51,7 +54,7 @@ def _named(plan: dict, k: str) -> str: return f"""{(plan.get("params") or {}).ge
 class Director:
     def __init__(self, root: Path, types: dict, lane=None, caps: dict = None, on_restart: str = "ask", place=None, resolve=None):
         self.root, self.types, self.lane, self.caps, self.runs, self.held = Path(root), types, lane or (lambda run, step: None), caps or {}, {}, {}
-        self.place, self.placing, self.resolve = place, set(), resolve
+        self.place, self.placing, self.resolve, self.on_state = place, set(), resolve, []
         self.on_restart = on_restart   # "ask" | "go" | "continue"
         self.root.mkdir(parents=True, exist_ok=True)
 
@@ -70,6 +73,7 @@ class Director:
         (folder / "plan.json").write_text(json.dumps(plan, indent=1))
         (folder / "run.json").write_text(json.dumps({"state": "new", "owner": owner, "priority": int(priority), "created": time.time()}, indent=1))
         self.runs[folder.name] = run = Run(folder)
+        run.state_listeners.extend(self.on_state)
         run.keep(inputs)
         run.data.update(inputs)
         run.note("created", owner=owner, plan=plan.get("id", ""))
@@ -80,6 +84,7 @@ class Director:
         on = []
         for folder in sorted(d for d in self.root.iterdir() if (d / "run.json").exists()):
             self.runs[folder.name] = run = Run(folder)
+            run.state_listeners.extend(self.on_state)
             if run.meta["state"] not in LIVE: continue
             run.state("interrupted")
             if run.plan.get("on_restart", self.on_restart) in ("go", "continue") and not run.meta.get("parent"): on.append(run.id)
