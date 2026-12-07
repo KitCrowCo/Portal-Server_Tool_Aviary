@@ -1,13 +1,13 @@
 {
  "name": "Executive function tick (time-aware supervision & interjection)",
  "group": "tools",
- "objective": "One short, recycled-KV executive cycle pinned to slot 1: reads deterministic clock/run telemetry, recycled self-note, and any immediate user interjection; inspects, steers, tweaks, wakes main stream, replies, or stops drifting runs, then writes the next recycled self-note.",
+ "objective": "One short, recycled-KV executive cycle pinned to Slot 0: reads deterministic clock/run telemetry, recycled self-note, and any immediate user interjection; inspects, steers, tweaks, wakes Slot 1 primary stream, replies, or stops drifting runs, then writes the next recycled self-note.",
  "roles": {
   "main": {
    "needs": [
     "chat"
    ],
-   "about": "executive function model (same identity/model as Tessa, pinned to slot 1)"
+   "about": "Executive function model (pinned to Slot 0)"
   }
  },
  "params": {
@@ -38,7 +38,7 @@
   "id_slot": {
    "label": "Pinned slot",
    "type": "integer",
-   "default": 1,
+   "default": 0,
    "internal": true
   },
   "target_user": {

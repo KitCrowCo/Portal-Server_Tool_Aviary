@@ -16,7 +16,7 @@ DEFAULTS = {
     "enabled": True,
     "lifecycle": "background",   # "focused" (Prepare) | "background" (Let go) | "off" (Offload)
     "idle_cycle_s": 900.0,       # 15-minute lazy backlog/self-organization check when background & idle
-    "id_slot": 1,                # pinned to llama-server slot 1 so Slot 0 stays dedicated to Primary Stream
+    "id_slot": 0,                # pinned to llama-server Slot 0 (Executive Function; Slot 1 = Primary Stream, Slot 2+ = Branches)
     "account": "tessa",
     "role_pin": {},           # optional {"provider": ..., "asset": ...} or {"pool": "Tessa"}; empty = auto / identity model
     "max_read_tokens": 3000,  # fixed prefix + recycled self-note + telemetry + optional tail
@@ -333,7 +333,7 @@ class Executive:
                 "target_user": target_user,
                 "target_cid": target_cid,
                 "session": f"""exec-{cfg.get("account", "tessa")}""",
-                "id_slot": int(cfg.get("id_slot", 1)),
+                "id_slot": int(cfg.get("id_slot", 0)),
             }
             pins = {"main": cfg["role_pin"]} if cfg.get("role_pin") else self._identity_pin()
             prio = 2 if interjections else int(cfg.get("priority", -1))

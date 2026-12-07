@@ -66,9 +66,9 @@
    "internal": true
   },
   "kv_clone_from": {
-   "label": "Clone KV from slot before running (-1: none)",
+   "label": "Clone KV from slot before running (default 1 = Primary Stream; -1 = none)",
    "type": "integer",
-   "default": 0,
+   "default": 1,
    "internal": true
   },
   "session": {

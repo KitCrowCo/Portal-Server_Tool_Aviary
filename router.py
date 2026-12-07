@@ -1,13 +1,21 @@
-"""router.py - sDAG-native 4-question Pre-Router & parallel branch launcher for a continuing AI entity (`tessa_turn.json`).
-Step types registered into Aviary:
-  - `ingress_route`: evaluates incoming message against the 4 questions (<3s, never streamed to chat):
-      1. has_attachment / has_image -> emits `image_payload` ONLY when an image is attached.
-      2. interject -> flags if active streams need an interjection.
-      3. needs_task -> emits `task_payload` ONLY when a task/tool loop is needed.
-      4. needs_reasoning -> emits `task_payload` (with deep reasoning) ONLY when deep reasoning is needed.
-    Always emits `interactive_system` so the Primary Interaction Stream replies immediately on Slot 0 (`think: false`, no inline tools).
-  - `spawn_branch`: triggered strictly by `task_payload` in the sDAG. Launches `tessa_branch` asynchronously on Slot >= 2 (KV-cloned from Slot 0, `think: true`, full granted tools + `delegate` + `notify_main`)."""
+"""router.py - sDAG-native 4-question Pre-Router & parallel branch launcher for an AI-as-User entity (`ai_user_turn.json`).
+Slot layout:
+  - Slot 0: Executive Function Loop (independent timed loop)
+  - Slot 1: Primary Interaction Stream (interactive, non-thinking, no inline tools, static prefix for 100% KV reuse)
+  - Slot 2+: Parallel Task / Reasoning Branches (thinking enabled, full granted tools, KV-cloned from Slot 1)
+
+Ingress latency design (<3 s guaranteed):
+  1. Sub-millisecond deterministic check catches obvious chat, attachments, interjections, and task/reasoning intents.
+  2. For ambiguous longer messages, queries a dedicated `decide` / System One model (e.g. Kev-4B / Kev-9B on N0) if configured (single forward pass, ~15-100 ms, strict 2.2 s timeout). Never blocks Slot 1 on a heavy 26B prefill.
+  3. `interactive_system` is kept 100% STATIC across turns so Slot 1's KV prefix is never invalidated; any per-turn dynamic notice is emitted as `turn_note` and appended after `talk`."""
 import re, json, time, asyncio
+
+STATIC_INTERACTIVE_ROLE = (
+    "[Stream role: PRIMARY INTERACTIVE STREAM (Slot 1, non-thinking, no inline tools). "
+    "You are the live human-paced interaction stream (text and voice). Stay concise, direct, and responsive. "
+    "When a `[Turn note]` says a parallel task/reasoning branch has been launched, acknowledge naturally in 1-2 sentences without simulating tool calls or fabricating file contents. "
+    "When a `[Turn note]` reports a completed background task or progress ping, summarize the real result concisely for the user.]"
+)
 
 _TASK_RE = re.compile(
     r"\b("
@@ -44,7 +52,7 @@ _BRANCH_SEQ = [0]
 
 def _next_branch_slot() -> int:
     _BRANCH_SEQ[0] += 1
-    return 2 + ((_BRANCH_SEQ[0] - 1) % 6)   # slots 2..7 (Slot 0 = Primary Stream, Slot 1 = Executive/Ingress)
+    return 2 + ((_BRANCH_SEQ[0] - 1) % 6)   # slots 2..7 (Slot 0 = Executive, Slot 1 = Primary Stream)
 
 
 def classify_fast(content: str, files: list = None, main_busy: bool = False, active_branches: int = 0) -> dict:
@@ -79,39 +87,38 @@ def classify_fast(content: str, files: list = None, main_busy: bool = False, act
     }
 
 
-async def route_message(aviary, content: str, files: list = None, main_busy: bool = False, active_branches: int = 0, use_model: bool = True, timeout_s: float = 2.8, main_binding: dict = None) -> dict:
+async def route_message(aviary, content: str, files: list = None, main_busy: bool = False, active_branches: int = 0, use_model: bool = True, timeout_s: float = 2.2) -> dict:
     """Runs the 4-question Pre-Router (<3 s guaranteed, never streamed to chat).
-    1. Runs <1 ms deterministic checks first.
-    2. For ambiguous longer messages (neither clearly trivial nor already matched), asks the entity's own model on Slot 1 (non-thinking, reasoning_budget=0, max_tokens=48) or a fast `decide` model within timeout_s."""
+    1. <1 ms deterministic checks first.
+    2. For ambiguous longer messages, queries a dedicated `decide` / System One model (e.g. Kev-4B / Kev-9B on N0) if configured. Never stalls Slot 1 by running a blocking prefill on the main 26B model."""
     base = classify_fast(content, files=files, main_busy=main_busy, active_branches=active_branches)
     txt = str(content or "").strip()
     if not use_model or base["needs_task"] or base["needs_reasoning"] or len(txt) < 35:
         return base
     t0 = time.perf_counter()
     try:
-        from . import providers
-        if main_binding and aviary.lib.has("provider", main_binding.get("provider", "")):
-            p = aviary.lib.get("provider", main_binding["provider"])
-            res = await asyncio.wait_for(
-                providers.run(p, "chat", {
-                    "model": main_binding["asset"],
-                    "stream": False,
-                    "think": False,
-                    "options": {"id_slot": 1, "num_predict": 48, "temperature": 0.0, "reasoning_budget": 0},
-                    "messages": [
-                        {"role": "system", "content": "Reply ONLY with JSON: {\"task\": bool, \"reason\": bool, \"interject\": bool}. task=true if the user asks to check/read/write/create/edit/propose files, projects, memory, status, or run tools. reason=true if deep analysis/math/architecture is needed. Otherwise false."},
-                        {"role": "user", "content": f"Active branches: {active_branches}. Message: {txt[:600]}"},
-                    ],
-                }),
-                timeout=timeout_s,
-            )
-            raw = str(res.get("text") or "").strip()
-            if (m := re.search(r"\{[^{}]*\}", raw)):
-                d = json.loads(m.group(0))
-                if d.get("task"): base.update(needs_task=True, reason="core ingress: task")
-                if d.get("reason"): base.update(needs_reasoning=True, reason="core ingress: reasoning")
-                if d.get("interject"): base["interject"] = True
-                base["ms"] = round((time.perf_counter() - t0) * 1000, 2)
+        from . import roles, providers
+        cands = roles.candidates(aviary.lib, "judge", ["default"]) or roles.candidates(aviary.lib, "decide", ["default"])
+        if not cands:
+            return base
+        b = await asyncio.wait_for(
+            roles.place(aviary.lib, "judge", {"needs": ["decide"]}, cands, None, {}, ""),
+            timeout=min(0.8, timeout_s),
+        )
+        p = aviary.lib.get("provider", b["provider"])
+        res = await asyncio.wait_for(
+            providers.run(p, "decide", {
+                "model": b["asset"],
+                "system": "Classify this user message for a continuing AI assistant. Choose 'task' if it requires reading/writing/proposing files, projects, memory, checking status, or using tools; 'reason' if it requires deep analysis/math/architecture; 'chat' for normal conversation.",
+                "input": f"Active branches: {active_branches}. Message: {txt[:600]}",
+                "choices": ["chat", "task", "reason"],
+            }),
+            timeout=max(0.5, timeout_s - (time.perf_counter() - t0)),
+        )
+        choice = str((res.get("result") or {}).get("choice") or "").strip().lower()
+        if choice == "task": base.update(needs_task=True, reason="decide(system-one): task")
+        elif choice == "reason": base.update(needs_reasoning=True, reason="decide(system-one): reasoning")
+        base["ms"] = round((time.perf_counter() - t0) * 1000, 2)
     except Exception:
         pass
     return base
@@ -120,43 +127,44 @@ async def route_message(aviary, content: str, files: list = None, main_busy: boo
 # --- sDAG Step Types (data-wired ordering; omitted keys leave downstream nodes unreached!) ---
 
 async def step_ingress_route(config: dict, inputs: dict, ctx) -> dict:
-    """sDAG ingress node: evaluates the latest user message and emits ONLY the keys that should trigger downstream nodes.
-    - Reads `talk` (from arrange) OR `messages` (fallback).
-    - Always emits `route` and `interactive_system` (so the primary interaction stream responds immediately on Slot 0).
-    - Emits `image_payload` ONLY when pictures are attached.
-    - Emits `task_payload` ONLY when a task/tool loop or deep reasoning branch is needed."""
+    """sDAG ingress node: evaluates the latest user message and emits ONLY the active downstream keys.
+    - `interactive_system` is ALWAYS static (`standing + STATIC_INTERACTIVE_ROLE`) so Slot 1's KV prefix stays 100% warm!
+    - `turn_note` carries any dynamic per-turn notice (appended AFTER `talk` so KV prefix never invalidates).
+    - `image_payload` emitted ONLY when pictures are attached.
+    - `task_payload` emitted ONLY when a task/tool loop or deep reasoning branch is needed."""
     msgs = list(inputs.get("talk") or inputs.get("messages") or [])
     pics = list(inputs.get("pictures") or [])
     standing = str(inputs.get("standing") or "")
     last_user = next((str(m.get("content") or "") for m in reversed(msgs) if m.get("role") == "user"), "")
+    static_sys = f"{standing}\n\n{STATIC_INTERACTIVE_ROLE}".strip()
+
     av = ctx.director.aviary
     cid = ctx.run.meta.get("notify_cid") or ""
-    # Guard against infinite wake loops: background task updates / progress pings are strictly for Slot 0 to summarize to the user, NEVER to spawn another branch!
+
+    # Background task updates / progress pings NEVER spawn another branch
     is_bg_wake = last_user.lstrip().startswith("[Background task update") or last_user.lstrip().startswith("[Progress from ")
     if is_bg_wake:
         route = {"has_attachment": False, "has_image": False, "interject": False, "needs_task": False, "needs_reasoning": False, "reason": "background task update (reply only)", "ms": 0.0}
         ctx.run.note("ingress_route", step=ctx.step["id"], **route)
-        note = "[Stream role: PRIMARY INTERACTIVE STREAM (Slot 0, non-thinking, no inline tools). A background branch or sub-agent just reported its result/progress in the latest message. Summarize it clearly and concisely for the user (including any files created/proposed and next-step questions). Do NOT re-run or re-verify the task.]"
-        return {"route": route, "interactive_system": f"{standing}\n\n{note}".strip()}
+        return {
+            "route": route,
+            "interactive_system": static_sys,
+            "turn_note": "[Turn note: A parallel branch or sub-agent just reported its result/progress above. Summarize it clearly and concisely for the user (including exact files created/proposed and open questions). Do not re-run the task.]",
+        }
 
     active_branches = sum(1 for r in av.director.runs.values() if r.meta.get("state") in ("running", "stopping") and r.meta.get("notify_cid") == cid and r.plan.get("id") in ("ai_user_branch", "tessa_branch"))
-    main_binding = (ctx.run.meta.get("bound") or {}).get("main")
-    route = await route_message(av, last_user, files=pics, main_busy=False, active_branches=active_branches, use_model=bool(config.get("use_model", True)), main_binding=main_binding)
+    route = await route_message(av, last_user, files=pics, main_busy=False, active_branches=active_branches, use_model=bool(config.get("use_model", True)))
     ctx.run.note("ingress_route", step=ctx.step["id"], **route)
 
+    turn_note = ""
     if route["needs_task"] or route["needs_reasoning"]:
         kind = "task+reasoning" if route["needs_task"] and route["needs_reasoning"] else ("task/tool" if route["needs_task"] else "deep reasoning")
-        note = (
-            f"[Stream role: PRIMARY INTERACTIVE STREAM (Slot 0, non-thinking, no inline tools). "
-            f"The sDAG has ALREADY launched a parallel {kind} branch with full tool access (projects, files, own space, knowledge, delegate) to actually execute this request right now. "
-            f"Do NOT draft, simulate, or fabricate file contents/tool results here — reply in 1-2 natural, concise sentences acknowledging that you started it on the parallel {kind} stream and will report back as soon as it finishes.]"
-        )
-    else:
-        note = "[Stream role: PRIMARY INTERACTIVE STREAM (Slot 0, non-thinking, no inline tools). Respond naturally and concisely to the user.]"
+        turn_note = f"[Turn note: The sDAG has ALREADY launched a parallel {kind} branch (with full tools) to execute this request asynchronously. Reply in 1-2 natural sentences confirming you started it and will report back when it finishes.]"
 
     out = {
         "route": route,
-        "interactive_system": f"{standing}\n\n{note}".strip(),
+        "interactive_system": static_sys,
+        "turn_note": turn_note,
     }
     if pics:
         out["image_payload"] = pics
@@ -168,14 +176,14 @@ step_ingress_route.warm = True
 
 async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
     """sDAG branch node: triggered ONLY when `task_payload` is emitted by `ingress_route`.
-    Launches `tessa_branch` asynchronously on a parallel slot (id_slot >= 2, KV-cloned from Slot 0) via `aviary.beside()` and returns immediately so the primary turn never blocks."""
+    Launches `ai_user_branch` asynchronously on Slot 2+ (KV-cloned from Slot 1) via `aviary.beside()`."""
     av, me = ctx.director.aviary, ctx.run
     tp = inputs.get("task_payload") or {}
     route = tp.get("route") or {}
     slot = _next_branch_slot()
     kind = "task+reasoning" if route.get("needs_task") and route.get("needs_reasoning") else ("task" if route.get("needs_task") else "reasoning")
     standing = str(inputs.get("standing") or "")
-    branch_sys = f"""{standing}\n\n[Stream role: PARALLEL {kind.upper()} BRANCH (Slot {slot}, thinking enabled, full granted tools). The primary interactive stream already acknowledged the user and remains free. Execute the required tools (Muninn projects, space_write, files, knowledge) right now, use `delegate` for heavy/specialized coding or long sub-tasks, use `notify_main` for milestone updates, and finish with the concrete verified paths/results so the primary stream can update the user.]""".strip()
+    branch_sys = f"""{standing}\n\n[Stream role: PARALLEL {kind.upper()} BRANCH (Slot {slot}, thinking enabled, full granted tools). The primary interactive stream (Slot 1) already acknowledged the user and remains free. Execute the required tools now (Muninn projects, files, knowledge), use `delegate` for heavy/specialized coding or long sub-tasks, use `notify_main` for milestone updates, and finish with concrete verified paths/results.]""".strip()
 
     b_in = {
         "messages": list(inputs.get("talk") or inputs.get("messages") or []),
@@ -187,7 +195,7 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
         "num_ctx": int(inputs.get("num_ctx") or 32768),
         "think": True,
         "id_slot": slot,
-        "kv_clone_from": 0,
+        "kv_clone_from": 1,
         "session": f"""{inputs.get("session") or "entity"}-b{slot}""",
     }
     plan_id = "ai_user_branch" if av.lib.has("pipeline", "ai_user_branch") else "tessa_branch"

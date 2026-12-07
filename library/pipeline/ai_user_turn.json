@@ -7,7 +7,7 @@
    "needs": [
     "chat"
    ],
-   "about": "Entity model/pool (Slot 0 interactive, Slot 2+ branches)"
+   "about": "Entity model/pool (Slot 0 Executive, Slot 1 Interactive, Slot 2+ Branches)"
   },
   "eyes": {
    "needs": [
@@ -259,6 +259,7 @@
    "gives": [
     "route",
     "interactive_system",
+    "turn_note",
     "image_payload",
     "task_payload"
    ],
@@ -316,13 +317,14 @@
    "type": "expr",
    "needs": [
     "interactive_system",
-    "talk"
+    "talk",
+    "turn_note"
    ],
    "gives": [
     "framed"
    ],
    "config": {
-    "expr": "([{'role': 'system', 'content': interactive_system}] if interactive_system else []) + list(talk)",
+    "expr": "([{'role': 'system', 'content': interactive_system}] if interactive_system else []) + list(talk) + ([{'role': 'system', 'content': turn_note}] if turn_note else [])",
     "give": "framed"
    }
   },
@@ -353,7 +355,7 @@
      "messages": "{framed}",
      "think": false,
      "options": {
-      "id_slot": 0,
+      "id_slot": 1,
       "num_ctx": "{num_ctx}",
       "cache_session": "{session}",
       "temperature": "{temperature}",
