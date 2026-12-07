@@ -1,0 +1,669 @@
+{
+ "name": "Chat turn",
+ "group": "conversation",
+ "objective": "One answer to a conversation so far. Pictures attached to the message are read first by the eyes role (a model that can see), and what it read joins the message as text. Given a reach (an AI account), the answer may use that account's tools and files on the way (an agent turn); without one it is a plain answer.",
+ "roles": {
+  "main": {
+   "needs": [
+    "chat"
+   ],
+   "about": "the model that answers",
+   "facts": {
+    "chars": {
+     "is": "len(str(messages))",
+     "label": "length of the conversation (characters)",
+     "kind": "number"
+    }
+   }
+  },
+  "eyes": {
+   "needs": [
+    "vision"
+   ],
+   "about": "reads pictures attached to a message: the answering model itself when it can see, otherwise another model that can, used as a tool. Nothing to choose: decided when a picture comes.",
+   "optional": true,
+   "own_first": "main"
+  },
+  "library": {
+   "needs": [
+    "knowledge_query"
+   ],
+   "about": "its long-term memory: the knowledge group whose passages on the latest message are placed after the standing instructions. Filled only when pinned (a stream's identity names its memory, or a conversation pins one); otherwise left empty and nothing is looked up.",
+   "optional": true,
+   "pinned_only": true
+  }
+ },
+ "params": {
+  "messages": {
+   "label": "Conversation so far",
+   "type": "list"
+  },
+  "num_ctx": {
+   "label": "Context window: at least (tokens)",
+   "type": "integer",
+   "default": "",
+   "hint": "The least the model holds per request. Empty: the machine plans it from the model and what else runs there. Set: the window each request gets at least; the machine may give more when it fits, and with several requests at once each still gets this much.",
+   "section": "Operations: starting points and bounds (decided when each turn runs)"
+  },
+  "at_once": {
+   "label": "Requests at once on its server: at most",
+   "type": "integer",
+   "default": "",
+   "hint": "The most requests the model's server takes at once, each with the window above. Empty: as many as fit (the machine searches down from the most wanted for the model, a pool's number or llama.parallel).",
+   "section": "Operations: starting points and bounds (decided when each turn runs)"
+  },
+  "prefer": {
+   "label": "What to favour when the model is loaded",
+   "pick_from": [
+    [
+     "",
+     "the machine's own order (context, then quality, then speed)"
+    ],
+    [
+     "speed,quality,ctx",
+     "speed first"
+    ],
+    [
+     "quality,ctx,speed",
+     "quality first (full-precision context memory)"
+    ],
+    [
+     "ctx,quality,speed",
+     "the most context first"
+    ]
+   ],
+   "default": "",
+   "hint": "How the machine trades context size, context-memory precision and speed when it loads the model for this conversation. It takes effect when the model is next loaded (a model already loaded for other work is used as it is).",
+   "section": "Operations: starting points and bounds (decided when each turn runs)"
+  },
+  "kv_type": {
+   "label": "Context memory precision (KV cache): preferred",
+   "pick_from": [
+    [
+     "",
+     "the machine's choice (by what to favour)"
+    ],
+    [
+     "f16",
+     "f16 - full precision, the most memory"
+    ],
+    [
+     "q8_0",
+     "q8_0 - about half, near-lossless"
+    ],
+    [
+     "q5_1",
+     "q5_1"
+    ],
+    [
+     "q5_0",
+     "q5_0"
+    ],
+    [
+     "q4_1",
+     "q4_1"
+    ],
+    [
+     "iq4_nl",
+     "iq4_nl"
+    ],
+    [
+     "q4_0",
+     "q4_0 - about a quarter, the most loss"
+    ]
+   ],
+   "default": "",
+   "hint": "How precisely the context memory is kept: lower holds a longer context in the same memory, with some loss of quality. Set: preferred, the machine may change it when the window would not fit otherwise (llama.parallel_kv_floor is the lowest it goes for requests at once). Empty: the machine's choice by what to favour.",
+   "section": "Operations: starting points and bounds (decided when each turn runs)"
+  },
+  "system": {
+   "label": "Written instructions (older field)",
+   "default": "",
+   "type": "long",
+   "hint": "Free text put with the system prompt. Faces with a blocks panel keep it there, as a block written here in the System prompt group; a face or mode that still sets it gets it placed the same way.",
+   "internal": true
+  },
+  "think": {
+   "label": "Thinking",
+   "type": "boolean",
+   "default": true,
+   "hint": "Lets a model that can reason do so before it answers (Qwen3, DeepSeek, gpt-oss, Inkling ...: its template's thinking switch); the reasoning is shown folded above the answer and is not part of what later turns are sent. Off: the model answers at once (quicker, often less careful). A model that cannot reason ignores it. The chat's Think box shows and changes this for each message.",
+   "section": "Operations: starting points and bounds (decided when each turn runs)"
+  },
+  "effort": {
+   "label": "Reasoning effort",
+   "default": "",
+   "hint": "The portal's levels, the same for every model: each model is given its own word for the nearest level its chat template knows (the machine reads the template; a model's own words can be set on the machine: llama.models.<model>.effort, e.g. {\"high\": \"deep\"}). A model whose template takes no level is sent none; Thinking still switches reasoning on or off.",
+   "pick_from": [
+    [
+     "",
+     "the model's own default"
+    ],
+    [
+     "none",
+     "none"
+    ],
+    [
+     "minimal",
+     "minimal"
+    ],
+    [
+     "low",
+     "low"
+    ],
+    [
+     "medium",
+     "medium"
+    ],
+    [
+     "high",
+     "high"
+    ],
+    [
+     "xhigh",
+     "extra high"
+    ],
+    [
+     "max",
+     "max"
+    ]
+   ],
+   "section": "Operations: starting points and bounds (decided when each turn runs)"
+  },
+  "session": {
+   "label": "Cache session",
+   "default": "",
+   "internal": true,
+   "hint": "Names the model's kept state for this piece of work, so a machine that keeps such state (the llama program's KV ring) continues from it instead of reading everything again. A conversation gives its own id."
+  },
+  "pictures": {
+   "label": "Pictures with the last message",
+   "type": "list",
+   "default": [],
+   "internal": true,
+   "hint": "Images attached to the message being answered. The answering model reads them itself when it can see; otherwise another model that can is used as its eyes (a tool), and what it read is passed on as text."
+  },
+  "reach": {
+   "label": "Tools and files: whose reach",
+   "default": "",
+   "hint": "The account whose reach the answer may use (its tools and files, as that user's scope allows). An AI's stream answers with its own account's, always; other faces may set one in their own values. none: a plain answer.",
+   "internal": true
+  },
+  "rounds": {
+   "label": "Rounds with tools: safety cap",
+   "type": "integer",
+   "default": 1000,
+   "hint": "Only a safety cap against a loop that never ends, set far above what work needs: the model goes on while it judges it is progressing, and hands long work to tasks it can check on and stop. How much of the machines it may use is a matter of priority, not of rounds.",
+   "internal": true
+  },
+  "fit": {
+   "label": "Long tool results: default length",
+   "type": "object",
+   "default": {
+    "how": "cut",
+    "chars": 12000
+   },
+   "hint": "A default: a result longer than chars is cut there and the model reads on with read_more, as far as it judges useful. how: cut (default), whole, or pipeline (a library pipeline that rewrites it).",
+   "internal": true
+  },
+  "blocks": {
+   "label": "System prompt and context: blocks",
+   "type": "object",
+   "default": [],
+   "hint": "Context blocks by group: [{\"kind\", \"id\", \"level\": system (system prompt) | start (opening, with the first message) | known (on hand, read when needed) | latest, \"order\", \"fill\"}], or one written in place ({\"text\", \"name\", \"level\", \"order\"}). In a stream the identity's own come first, then these. Set in the blocks panel.",
+   "internal": true
+  },
+  "fill": {
+   "label": "Values for {{keys}} in blocks",
+   "type": "object",
+   "default": {},
+   "hint": "Values for {{keys}} in the blocks: set in the blocks panel (Context blocks), above an assembly's own defaults; an entry's own values stand above these.",
+   "internal": true
+  },
+  "loras": {
+   "label": "LoRAs applied",
+   "type": "list",
+   "items": "text",
+   "default": [],
+   "hint": "Adapter files the answering model is started with. A stream gets its identity's own (Who it is); a machine without the file leaves it out.",
+   "internal": true
+  },
+  "draft": {
+   "label": "Draft model",
+   "default": "",
+   "hint": "A small model of the same family (same vocabulary) that guesses ahead so the answering model checks several tokens at once (speculative decoding): a file in the machine's text models, by name. Empty: none. An operational choice: it changes speed, not who answers.",
+   "section": "Operations: starting points and bounds (decided when each turn runs)"
+  },
+  "recall_min": {
+   "type": "integer",
+   "default": 12,
+   "internal": true,
+   "label": "Memory: shortest question asked of it (characters)",
+   "hint": "What memory is asked with: the latest message, joined with the ones before it (up to 4) until it is at least twice this long; shorter than this in all (a greeting): memory is not asked that turn."
+  },
+  "temperature": {
+   "type": "number",
+   "default": "",
+   "label": "Temperature",
+   "hint": "How free the choice of each next word is: 0 always takes the likeliest (repeatable, flat); about 0.7 the usual balance; above 1 more surprising and more often wrong. Translated to each engine's own name (llama.cpp temp, Ollama temperature).",
+   "section": "Sampling: how each next word is chosen (empty: the model's own)",
+   "min": 0,
+   "max": 2
+  },
+  "top_p": {
+   "type": "number",
+   "default": "",
+   "label": "Top-p (nucleus)",
+   "hint": "Only the likeliest words that together make up this share of the chance are considered (0.9: the top 90 %). Lower: safer, narrower. Overlaps with temperature and min-p: usually set one of them, not all.",
+   "section": "Sampling: how each next word is chosen (empty: the model's own)",
+   "min": 0,
+   "max": 1
+  },
+  "min_p": {
+   "type": "number",
+   "default": "",
+   "label": "Min-p",
+   "hint": "Words less likely than this share of the likeliest word are left out (0.05). Keeps answers coherent at higher temperatures; an alternative to top-p.",
+   "section": "Sampling: how each next word is chosen (empty: the model's own)",
+   "min": 0,
+   "max": 1
+  },
+  "top_k": {
+   "type": "integer",
+   "default": "",
+   "label": "Top-k",
+   "hint": "Only the k likeliest words are considered (40). 0: no limit.",
+   "section": "Sampling: how each next word is chosen (empty: the model's own)",
+   "min": 0,
+   "max": 1000
+  },
+  "repeat_penalty": {
+   "type": "number",
+   "default": "",
+   "label": "Repeat penalty",
+   "hint": "Above 1 makes words already used less likely (1.1); 1 is off. Too high bends wording and code.",
+   "section": "Sampling: how each next word is chosen (empty: the model's own)",
+   "min": 0.5,
+   "max": 2
+  },
+  "presence_penalty": {
+   "type": "number",
+   "default": "",
+   "label": "Presence penalty",
+   "hint": "Makes any word already used less likely once, by this much (0 off, up to 2): new topics over repeating.",
+   "section": "Sampling: how each next word is chosen (empty: the model's own)",
+   "min": -2,
+   "max": 2
+  },
+  "frequency_penalty": {
+   "type": "number",
+   "default": "",
+   "label": "Frequency penalty",
+   "hint": "Makes a word less likely the more often it was used (0 off, up to 2): less repetition of the same words.",
+   "section": "Sampling: how each next word is chosen (empty: the model's own)",
+   "min": -2,
+   "max": 2
+  },
+  "seed": {
+   "type": "integer",
+   "default": "",
+   "label": "Seed",
+   "hint": "A fixed number gives the same answer to the same question with the same settings (for tests); empty: different each time.",
+   "section": "Sampling: how each next word is chosen (empty: the model's own)",
+   "min": 0
+  },
+  "max_tokens": {
+   "type": "integer",
+   "default": "",
+   "label": "Longest answer (tokens)",
+   "hint": "The answer stops after this many tokens (thinking included where the model thinks). Empty: until the model ends it or the window is full.",
+   "section": "Sampling: how each next word is chosen (empty: the model's own)",
+   "min": 1
+  }
+ },
+ "steps": [
+  {
+   "id": "look",
+   "type": "pipeline",
+   "needs": [
+    "pictures"
+   ],
+   "gives": [
+    "seen"
+   ],
+   "config": {
+    "plan": {
+     "name": "Read one picture",
+     "roles": {
+      "eyes": {
+       "needs": [
+        "vision"
+       ],
+       "about": "reads one picture: the eyes the answering run decided on",
+       "optional": true
+      }
+     },
+     "keep": true,
+     "params": {
+      "picture": {},
+      "ask": {},
+      "think": {
+       "default": false
+      }
+     },
+     "steps": [
+      {
+       "id": "read",
+       "type": "capability",
+       "needs": [
+        "picture",
+        "ask"
+       ],
+       "gives": [
+        "seen"
+       ],
+       "config": {
+        "role": "eyes",
+        "capability": "chat",
+        "body": {
+         "messages": [
+          {
+           "role": "user",
+           "content": "{ask}",
+           "images": [
+            "{picture}"
+           ]
+          }
+         ],
+         "think": "{think}"
+        },
+        "give": {
+         "seen": "text"
+        }
+       }
+      }
+     ]
+    },
+    "each": "pictures",
+    "inputs": {
+     "picture": "{item}",
+     "ask": "Read this picture for the conversation it was attached to: all text in it as written (in its own language and layout), then what it shows that the text does not say. Give your best reading of everything, and mark the parts you are less sure of with how sure you are."
+    },
+    "give": {
+     "seen": "seen"
+    },
+    "roles": {
+     "eyes": "eyes"
+    }
+   }
+  },
+  {
+   "id": "add_seen",
+   "type": "expr",
+   "needs": [
+    "messages",
+    "seen"
+   ],
+   "gives": [
+    "seen_text"
+   ],
+   "config": {
+    "expr": "'\\n\\n'.join('[Picture ' + str(i + 1) + ' attached, as read:]\\n' + str(s) for i, s in enumerate(seen) if s)",
+    "give": "seen_text"
+   }
+  },
+  {
+   "id": "with_seen",
+   "type": "expr",
+   "needs": [
+    "messages",
+    "seen_text"
+   ],
+   "gives": [
+    "talk"
+   ],
+   "config": {
+    "expr": "messages[:-1] + [dict(messages[-1], content=str(messages[-1]['content']) + '\\n\\n' + seen_text)] if seen_text and messages else messages",
+    "give": "talk"
+   }
+  },
+  {
+   "id": "last",
+   "type": "expr",
+   "needs": [
+    "talk",
+    "recall_min"
+   ],
+   "gives": [
+    "question"
+   ],
+   "config": {
+    "expr": "(lambda us, n0: next((q for q in (' '.join(us[-n:]) for n in range(1, len(us) + 1)) if len(q) >= 2 * n0), ' '.join(us)) if len(' '.join(us)) >= n0 else '')([str(m['content']) for m in talk if m.get('role') == 'user' and str(m.get('content') or '').strip()][-4:], int(recall_min or 0))",
+    "give": "question"
+   }
+  },
+  {
+   "id": "recall",
+   "type": "capability",
+   "needs": [
+    "question"
+   ],
+   "gives": [
+    "found"
+   ],
+   "config": {
+    "role": "library",
+    "capability": "knowledge_query",
+    "body": {
+     "query": "{question}",
+     "options": {
+      "only_need_context": true
+     }
+    },
+    "give": {
+     "found": "text"
+    },
+    "when": "question",
+    "severable": true
+   }
+  },
+  {
+   "id": "stand",
+   "type": "expr",
+   "needs": [
+    "system"
+   ],
+   "gives": [
+    "standing"
+   ],
+   "config": {
+    "expr": "str(system or '').strip()",
+    "give": "standing"
+   }
+  },
+  {
+   "id": "arrange",
+   "type": "blocks",
+   "needs": [
+    "talk",
+    "standing",
+    "blocks",
+    "fill"
+   ],
+   "gives": [
+    "talk_set",
+    "standing_set",
+    "known"
+   ],
+   "config": {
+    "blocks": "{blocks}",
+    "talk": "talk",
+    "standing": "standing",
+    "give": {
+     "talk": "talk_set",
+     "standing": "standing_set",
+     "known": "known"
+    },
+    "fill": "{fill}"
+   }
+  },
+  {
+   "id": "remember",
+   "type": "expr",
+   "needs": [
+    "standing_set",
+    "found"
+   ],
+   "gives": [
+    "standing_all"
+   ],
+   "config": {
+    "expr": "'\\n\\n'.join(x for x in (str(standing_set or ''), ('What your memory holds on this:\\n' + str(found).strip()) if found else '') if x)",
+    "give": "standing_all"
+   }
+  },
+  {
+   "id": "frame",
+   "type": "expr",
+   "needs": [
+    "talk_set",
+    "standing_all"
+   ],
+   "gives": [
+    "framed"
+   ],
+   "config": {
+    "expr": "([{'role': 'system', 'content': standing_all}] if standing_all else []) + talk_set",
+    "give": "framed"
+   }
+  },
+  {
+   "id": "way",
+   "type": "expr",
+   "needs": [
+    "reach",
+    "known"
+   ],
+   "gives": [
+    "plain",
+    "reaching"
+   ],
+   "config": {
+    "expr": "'reach' if (reach and reach != 'none') or known else 'plain'",
+    "routes": {
+     "plain": "plain",
+     "reach": "reaching"
+    }
+   }
+  },
+  {
+   "id": "answer",
+   "type": "capability",
+   "needs": [
+    "plain",
+    "framed",
+    "session",
+    "num_ctx",
+    "prefer",
+    "at_once",
+    "kv_type"
+   ],
+   "gives": [
+    "text",
+    "thinking",
+    "usage"
+   ],
+   "config": {
+    "role": "main",
+    "capability": "chat",
+    "body": {
+     "messages": "{framed}",
+     "think": "{think}",
+     "reasoning_effort": "{effort}",
+     "options": {
+      "cache_session": "{session}",
+      "num_ctx": "{num_ctx}",
+      "goals": "{prefer}",
+      "parallel": "{at_once}",
+      "kv_cache_type": "{kv_type}",
+      "lora_paths": "{loras}",
+      "draft_model": "{draft}",
+      "temperature": "{temperature}",
+      "top_p": "{top_p}",
+      "min_p": "{min_p}",
+      "top_k": "{top_k}",
+      "repeat_penalty": "{repeat_penalty}",
+      "presence_penalty": "{presence_penalty}",
+      "frequency_penalty": "{frequency_penalty}",
+      "seed": "{seed}",
+      "num_predict": "{max_tokens}"
+     }
+    },
+    "give": {
+     "text": "text",
+     "thinking": "thinking",
+     "usage": "usage"
+    }
+   }
+  },
+  {
+   "id": "answer_with_reach",
+   "type": "agent",
+   "needs": [
+    "reaching",
+    "talk_set",
+    "standing_all",
+    "session",
+    "num_ctx",
+    "prefer",
+    "at_once",
+    "kv_type",
+    "rounds",
+    "fit",
+    "known"
+   ],
+   "gives": [
+    "text",
+    "calls"
+   ],
+   "keep": true,
+   "config": {
+    "role": "main",
+    "mode": "answer",
+    "messages": "{talk_set}",
+    "system": "{standing_all}",
+    "reach": "{reach}",
+    "rounds": "{rounds}",
+    "num_ctx": "{num_ctx}",
+    "fit": "{fit}",
+    "body": {
+     "think": "{think}",
+     "reasoning_effort": "{effort}",
+     "options": {
+      "cache_session": "{session}",
+      "num_ctx": "{num_ctx}",
+      "goals": "{prefer}",
+      "parallel": "{at_once}",
+      "kv_cache_type": "{kv_type}",
+      "lora_paths": "{loras}",
+      "draft_model": "{draft}",
+      "temperature": "{temperature}",
+      "top_p": "{top_p}",
+      "min_p": "{min_p}",
+      "top_k": "{top_k}",
+      "repeat_penalty": "{repeat_penalty}",
+      "presence_penalty": "{presence_penalty}",
+      "frequency_penalty": "{frequency_penalty}",
+      "seed": "{seed}",
+      "num_predict": "{max_tokens}"
+     }
+    },
+    "give": {
+     "text": "text",
+     "calls": "calls"
+    },
+    "known": "{known}"
+   }
+  }
+ ]
+}

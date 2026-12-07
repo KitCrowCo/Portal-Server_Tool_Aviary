@@ -87,24 +87,28 @@ def classify_fast(content: str, files: list = None, main_busy: bool = False, act
     }
 
 
-async def route_message(aviary, content: str, files: list = None, main_busy: bool = False, active_branches: int = 0, use_model: bool = True, timeout_s: float = 2.2) -> dict:
+async def route_message(aviary, content: str, files: list = None, main_busy: bool = False, active_branches: int = 0, use_model: bool = True, timeout_s: float = 2.2, decision_method: str = "auto", decision_model: str = "", main_binding: dict = None) -> dict:
     """Runs the 4-question Pre-Router (<3 s guaranteed, never streamed to chat).
     1. <1 ms deterministic checks first.
     2. For ambiguous longer messages, queries a dedicated `decide` / System One model (e.g. Kev-4B / Kev-9B on N0) if configured. Never stalls Slot 1 by running a blocking prefill on the main 26B model."""
     base = classify_fast(content, files=files, main_busy=main_busy, active_branches=active_branches)
     txt = str(content or "").strip()
-    if not use_model or base["needs_task"] or base["needs_reasoning"] or len(txt) < 35:
+    method = str(decision_method or "auto").strip().lower()
+    if method == "script" or not use_model or base["needs_task"] or base["needs_reasoning"] or (method == "auto" and len(txt) < 35):
         return base
     t0 = time.perf_counter()
     try:
         from . import roles, providers
-        cands = roles.candidates(aviary.lib, "judge", ["default"]) or roles.candidates(aviary.lib, "decide", ["default"])
-        if not cands:
-            return base
-        b = await asyncio.wait_for(
-            roles.place(aviary.lib, "judge", {"needs": ["decide"]}, cands, None, {}, ""),
-            timeout=min(0.8, timeout_s),
-        )
+        dm = str(decision_model or "").strip()
+        if method == "self" and main_binding:
+            b = main_binding
+        elif dm:
+            pin = {"provider": dm.split("|", 1)[0], "asset": dm.split("|", 1)[1]} if "|" in dm else {"asset": dm}
+            b = await asyncio.wait_for(roles.place(aviary.lib, "judge", {"needs": ["decide"]}, [], pin, {}, ""), timeout=min(0.8, timeout_s))
+        else:
+            cands = roles.candidates(aviary.lib, "judge", ["default"]) or roles.candidates(aviary.lib, "decide", ["default"])
+            if not cands: return base
+            b = await asyncio.wait_for(roles.place(aviary.lib, "judge", {"needs": ["decide"]}, cands, None, {}, ""), timeout=min(0.8, timeout_s))
         p = aviary.lib.get("provider", b["provider"])
         res = await asyncio.wait_for(
             providers.run(p, "decide", {
@@ -158,7 +162,7 @@ async def step_ingress_route(config: dict, inputs: dict, ctx) -> dict:
         }
 
     active_branches = sum(1 for r in av.director.runs.values() if r.meta.get("state") in ("running", "stopping") and r.meta.get("notify_cid") == cid and r.plan.get("id") in ("ai_user_branch", "tessa_branch"))
-    route = await route_message(av, last_user, files=pics, main_busy=False, active_branches=active_branches, use_model=bool(config.get("use_model", True)))
+    route = await route_message(av, last_user, files=pics, main_busy=False, active_branches=active_branches, use_model=bool(config.get("use_model", True)), decision_method=str(inputs.get("decision_method") or "auto"), decision_model=str(inputs.get("decision_model") or ""), main_binding=(ctx.run.meta.get("bound") or {}).get("main"))
     ctx.run.note("ingress_route", step=ctx.step["id"], **route)
 
     turn_note = ""
@@ -200,7 +204,7 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
         "num_ctx": int(inputs.get("num_ctx") or 32768),
         "think": True,
         "id_slot": slot,
-        "kv_clone_from": 1,
+        "kv_clone_from": -1,
         "session": f"""{inputs.get("session") or "entity"}-b{slot}""",
     }
     plan_id = "ai_user_branch" if av.lib.has("pipeline", "ai_user_branch") else "tessa_branch"

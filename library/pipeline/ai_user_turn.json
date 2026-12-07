@@ -189,6 +189,34 @@
    "type": "integer",
    "default": null,
    "advanced": true
+  },
+  "decision_method": {
+   "label": "Decision node method",
+   "pick_from": [
+    [
+     "auto",
+     "Auto (fast script + decision model if set)"
+    ],
+    [
+     "script",
+     "Fast script only (<1 ms)"
+    ],
+    [
+     "model",
+     "Dedicated decision model (e.g. Kev-9B on N3)"
+    ],
+    [
+     "self",
+     "Entity's own model (slower)"
+    ]
+   ],
+   "default": "auto",
+   "hint": "How the <3s ingress node decides whether a message needs a parallel task/reasoning branch."
+  },
+  "decision_model": {
+   "label": "Decision model (node|model)",
+   "default": "",
+   "hint": "Optional explicit decision model, e.g. Magpie-N3|Kev-9B-Q4_K_M (blank: uses judge binding if set)."
   }
  },
  "steps": [
@@ -254,7 +282,9 @@
    "needs": [
     "standing",
     "talk",
-    "pictures"
+    "pictures",
+    "decision_method",
+    "decision_model"
    ],
    "gives": [
     "route",
@@ -300,6 +330,7 @@
    "type": "spawn_branch",
    "needs": [
     "task_payload",
+    "text",
     "standing",
     "talk",
     "reach",
