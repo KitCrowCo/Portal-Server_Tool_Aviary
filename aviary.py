@@ -3,7 +3,7 @@ What it holds: a library (pipelines, binding profiles, providers, anything else 
 import json
 from pathlib import Path
 from .providers import ProviderError
-from . import plan as P, roles, steps, providers, access, agent_loop, agents, reach, code_index, seen, catalog
+from . import plan as P, roles, steps, providers, access, agent_loop, agents, reach, code_index, seen, catalog, fit, router as pre_router
 from .library import Library
 from .director import Director
 from .measure import Measure
@@ -18,6 +18,7 @@ class Aviary:
     def __init__(self, data: Path, shipped: list = (), on_restart: str = "ask"):
         self.data, self.lib, self.types = Path(data), Library(Path(data) / "library", shipped), dict(steps.TYPES)
         self.types["agent"], agent_loop.SPACES_DIR, code_index.INDEX_DIR = agent_loop.agent, self.data / "agent_spaces", self.data / "code_index"
+        self.types["ingress_route"], self.types["spawn_branch"] = pre_router.step_ingress_route, pre_router.step_spawn_branch
         agent_loop.SPACES_DIR.mkdir(parents=True, exist_ok=True)
         self.director = Director(Path(data) / "runs", self.types, lane=self._lane, on_restart=on_restart, place=self.bind, resolve=lambda pid: self.lib.get("pipeline", pid))
         providers.translator = lambda tid: self.lib.get("translator", tid)
@@ -28,7 +29,9 @@ class Aviary:
         self.catalog, catalog.DIR = catalog, self.data / "catalog"
         self.resources = Resources(Path(data) / "resources.db", self.lib)
         roles.SPEED = self.resources.speed
+        roles.RESOURCES = self.resources
         self.measure = Measure(Path(data) / "measure.db", self.director)
+        self.router = pre_router
         self.executive = Executive(self, Path(data))
         _register_exec()
 

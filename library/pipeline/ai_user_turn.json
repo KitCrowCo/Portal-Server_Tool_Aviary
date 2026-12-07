@@ -1,0 +1,377 @@
+{
+ "name": "AI as User: Entity Turn (sDAG ingress -> interactive + branch + vision)",
+ "group": "conversation",
+ "objective": "True sDAG pipeline for a continuing AI-as-User entity stream: arranges identity + architecture blocks, runs the 4-question ingress router (emitting only active keys), replies immediately on Slot 0 (non-thinking, no inline tools), optionally reads attached images only if image_payload exists, and launches a parallel branch on Slot 2+ only if task_payload exists.",
+ "roles": {
+  "main": {
+   "needs": [
+    "chat"
+   ],
+   "about": "Entity model/pool (Slot 0 interactive, Slot 2+ branches)"
+  },
+  "eyes": {
+   "needs": [
+    "vision"
+   ],
+   "about": "reads attached pictures only when image_payload is emitted",
+   "own_first": "main",
+   "optional": true
+  }
+ },
+ "params": {
+  "messages": {
+   "label": "Conversation messages",
+   "type": "list"
+  },
+  "system": {
+   "label": "Standing instructions",
+   "type": "long",
+   "default": ""
+  },
+  "blocks": {
+   "label": "Context blocks",
+   "type": "list",
+   "default": [],
+   "internal": true
+  },
+  "fill": {
+   "label": "Block values",
+   "type": "object",
+   "default": {},
+   "internal": true
+  },
+  "architecture_block": {
+   "label": "Entity architecture context block (editable/swappable)",
+   "pick": "context",
+   "default": "entity_architecture",
+   "hint": "Automatically explains Tessa's multi-stream sDAG setup; swap for a custom block or leave empty to omit."
+  },
+  "pictures": {
+   "label": "Attached pictures",
+   "type": "list",
+   "default": [],
+   "internal": true
+  },
+  "reach": {
+   "label": "AI account reach (passed to task branches)",
+   "default": "tessa"
+  },
+  "num_ctx": {
+   "label": "Context window (tokens)",
+   "type": "integer",
+   "default": 32768
+  },
+  "branch_rounds": {
+   "label": "Max rounds for branched task stream",
+   "type": "integer",
+   "default": 40,
+   "advanced": true
+  },
+  "think": {
+   "label": "Thinking (always off on primary stream; on in branches)",
+   "type": "boolean",
+   "default": false,
+   "advanced": true
+  },
+  "effort": {
+   "label": "Reasoning effort",
+   "pick_from": [
+    [
+     "",
+     "model default"
+    ],
+    [
+     "low",
+     "low"
+    ],
+    [
+     "medium",
+     "medium"
+    ],
+    [
+     "high",
+     "high"
+    ]
+   ],
+   "default": "",
+   "advanced": true
+  },
+  "kv_type": {
+   "label": "KV cache type",
+   "pick_from": [
+    [
+     "",
+     "auto"
+    ],
+    [
+     "q8_0",
+     "q8_0"
+    ],
+    [
+     "f16",
+     "f16"
+    ]
+   ],
+   "default": "",
+   "advanced": true
+  },
+  "at_once": {
+   "label": "Requests at once (empty: auto)",
+   "type": "integer",
+   "default": "",
+   "advanced": true
+  },
+  "prefer": {
+   "label": "Goal preference",
+   "default": "",
+   "advanced": true
+  },
+  "draft": {
+   "label": "Draft model",
+   "default": "",
+   "advanced": true
+  },
+  "session": {
+   "label": "Cache session",
+   "default": "ai-user-main",
+   "internal": true
+  },
+  "temperature": {
+   "label": "Temperature",
+   "type": "number",
+   "default": null,
+   "advanced": true
+  },
+  "top_p": {
+   "label": "Top P",
+   "type": "number",
+   "default": null,
+   "advanced": true
+  },
+  "min_p": {
+   "label": "Min P",
+   "type": "number",
+   "default": null,
+   "advanced": true
+  },
+  "top_k": {
+   "label": "Top K",
+   "type": "integer",
+   "default": null,
+   "advanced": true
+  },
+  "repeat_penalty": {
+   "label": "Repeat penalty",
+   "type": "number",
+   "default": null,
+   "advanced": true
+  },
+  "presence_penalty": {
+   "label": "Presence penalty",
+   "type": "number",
+   "default": null,
+   "advanced": true
+  },
+  "frequency_penalty": {
+   "label": "Frequency penalty",
+   "type": "number",
+   "default": null,
+   "advanced": true
+  },
+  "seed": {
+   "label": "Seed",
+   "type": "integer",
+   "default": null,
+   "advanced": true
+  },
+  "max_tokens": {
+   "label": "Max tokens",
+   "type": "integer",
+   "default": null,
+   "advanced": true
+  }
+ },
+ "steps": [
+  {
+   "id": "arch_txt",
+   "type": "texts",
+   "needs": [
+    "architecture_block"
+   ],
+   "gives": [
+    "arch_text"
+   ],
+   "config": {
+    "kind": "context",
+    "ids": "{architecture_block}",
+    "give": "arch_text"
+   }
+  },
+  {
+   "id": "join_sys",
+   "type": "expr",
+   "needs": [
+    "system",
+    "arch_text"
+   ],
+   "gives": [
+    "base_sys"
+   ],
+   "config": {
+    "expr": "'\\n\\n'.join(x for x in (str(system or ''), str(arch_text or '')) if x.strip())",
+    "give": "base_sys"
+   }
+  },
+  {
+   "id": "arrange",
+   "type": "blocks",
+   "needs": [
+    "blocks",
+    "fill",
+    "base_sys",
+    "messages"
+   ],
+   "gives": [
+    "standing",
+    "talk",
+    "known"
+   ],
+   "config": {
+    "blocks": "{blocks}",
+    "fill": "{fill}",
+    "standing": "base_sys",
+    "talk": "messages",
+    "give": {
+     "standing": "standing",
+     "talk": "talk",
+     "known": "known"
+    }
+   }
+  },
+  {
+   "id": "ingress",
+   "type": "ingress_route",
+   "needs": [
+    "standing",
+    "talk",
+    "pictures"
+   ],
+   "gives": [
+    "route",
+    "interactive_system",
+    "image_payload",
+    "task_payload"
+   ],
+   "config": {
+    "use_model": true
+   }
+  },
+  {
+   "id": "read_image",
+   "type": "capability",
+   "needs": [
+    "image_payload"
+   ],
+   "gives": [
+    "seen_text"
+   ],
+   "config": {
+    "role": "eyes",
+    "capability": "vision",
+    "severable": true,
+    "body": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Describe everything concretely visible in the attached image(s), including any readable text.",
+       "images": "{image_payload}"
+      }
+     ],
+     "think": false
+    },
+    "give": {
+     "seen_text": "text"
+    }
+   }
+  },
+  {
+   "id": "branch_launch",
+   "type": "spawn_branch",
+   "needs": [
+    "task_payload",
+    "standing",
+    "talk",
+    "reach",
+    "num_ctx",
+    "branch_rounds",
+    "session"
+   ],
+   "gives": [
+    "branch_rid"
+   ],
+   "config": {}
+  },
+  {
+   "id": "frame",
+   "type": "expr",
+   "needs": [
+    "interactive_system",
+    "talk"
+   ],
+   "gives": [
+    "framed"
+   ],
+   "config": {
+    "expr": "([{'role': 'system', 'content': interactive_system}] if interactive_system else []) + list(talk)",
+    "give": "framed"
+   }
+  },
+  {
+   "id": "reply",
+   "type": "capability",
+   "needs": [
+    "framed",
+    "num_ctx",
+    "session",
+    "temperature",
+    "top_p",
+    "min_p",
+    "top_k",
+    "repeat_penalty",
+    "presence_penalty",
+    "frequency_penalty",
+    "seed",
+    "max_tokens"
+   ],
+   "gives": [
+    "text"
+   ],
+   "config": {
+    "role": "main",
+    "capability": "chat",
+    "body": {
+     "messages": "{framed}",
+     "think": false,
+     "options": {
+      "id_slot": 0,
+      "num_ctx": "{num_ctx}",
+      "cache_session": "{session}",
+      "temperature": "{temperature}",
+      "top_p": "{top_p}",
+      "min_p": "{min_p}",
+      "top_k": "{top_k}",
+      "repeat_penalty": "{repeat_penalty}",
+      "presence_penalty": "{presence_penalty}",
+      "frequency_penalty": "{frequency_penalty}",
+      "seed": "{seed}",
+      "num_predict": "{max_tokens}",
+      "reasoning_budget": 0
+     }
+    },
+    "give": {
+     "text": "text"
+    }
+   }
+  }
+ ]
+}

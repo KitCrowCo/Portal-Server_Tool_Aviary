@@ -14,6 +14,9 @@ from pathlib import Path
 
 DEFAULTS = {
     "enabled": True,
+    "lifecycle": "background",   # "focused" (Prepare) | "background" (Let go) | "off" (Offload)
+    "idle_cycle_s": 900.0,       # 15-minute lazy backlog/self-organization check when background & idle
+    "id_slot": 1,                # pinned to llama-server slot 1 so Slot 0 stays dedicated to Primary Stream
     "account": "tessa",
     "role_pin": {},           # optional {"provider": ..., "asset": ...} or {"pool": "Tessa"}; empty = auto / identity model
     "max_read_tokens": 3000,  # fixed prefix + recycled self-note + telemetry + optional tail
@@ -43,7 +46,8 @@ Rules:
    - Use `inspect_run(rid)` only if a run looks stalled (high `last_event_age_s`), looping, or past expected pace.
    - If a simulation or sub-agent is drifting off-rails, use `tweak_run`, `steer_run`, or `stop_and_report` with a concrete fix suggestion.
    - If everything is healthy and moving on pace, do NOT interrupt — just update your recycled self-note via `keep_note`.
-4. Always finish by calling `keep_note` with a short (~1-4 sentences) state note for your next cycle (what you are watching, what you already nudged so you don't repeat yourself, and what you expect by the next tick).
+4. Use `wake_main_stream(summary, kind="status" | "recovery")` when a background run hits a meaningful milestone worth a status update, OR fails / exhausts context / hits round limit — include its extracted `notes`, `proposed` files, and `error` so Tessa's main stream can reuse what was learned and re-delegate (optionally with a specialized coding profile or different model).
+5. Always finish by calling `keep_note` with a short (~1-4 sentences) state note for your next cycle (what you are watching, what you already nudged so you don't repeat yourself, and what you expect by the next tick).
 5. Respect the Stakes Rule: never claim permanent changes are applied; all code/project edits stay staged for owner approval."""
 
 
@@ -123,11 +127,13 @@ class Executive:
         self.note_path = self.data / "executive_note.txt"
         self.log_path = self.data / "executive_log.jsonl"
         self.stream_reply_cb = None   # optional async fn(user, cid, text, badge) registered by Corvid
+        self.wake_main_cb = None      # optional async fn(user, cid, text, kind) to wake the main stream for status/recovery
         self._wake = asyncio.Event()
         self._interject_q: list = []
         self._busy = False
         self._last_tick_end = 0.0
         self._cycle_count = 0
+        self._just_started = False
 
     # --- Config & Deterministic Calibration ---
 
@@ -206,6 +212,38 @@ class Executive:
             "runs": runs,
         }
 
+    def lifecycle(self) -> str:
+        """Current Tessa lifecycle state: focused | background | off."""
+        cfg = self.config()
+        if not cfg.get("enabled", True): return "off"
+        st = str(cfg.get("lifecycle") or "background")
+        return st if st in ("focused", "background", "off") else "background"
+
+    def set_lifecycle(self, state: str, user: str = "", cid: str = "") -> dict:
+        """Transitions Tessa between focused (Prepare), background (Let go), and off (Offload)."""
+        if state not in ("focused", "background", "off"): raise ValueError(f"invalid lifecycle {state!r}")
+        was = self.lifecycle()
+        cfg = self.save_config(lifecycle=state, enabled=(state != "off"))
+        if state == "focused":
+            self._just_started = (was == "off" or self._cycle_count == 0)
+            self._wake.set()
+        elif state == "background":
+            self._wake.set()
+        elif state == "off":
+            self._interject_q.clear()
+            self._wake.set()
+        self._log({"kind": "lifecycle", "from": was, "to": state, "by": user})
+        return {"lifecycle": state, "was": was, "cycle_s": cfg.get("cycle_s")}
+
+    def on_run_failed(self, rid: str, label: str, error: str, user: str = "", cid: str = ""):
+        """Autonomous troubleshooting trigger: wakes the executive loop when a branch/sub-agent fails (e.g. context window too small, OOM, tool error) so it can inspect, tweak, and restart it if permitted."""
+        if self.lifecycle() == "off": return
+        self._interject_q.append({
+            "t": time.time(), "user": user, "cid": cid, "active_rid": rid, "priority": 1,
+            "text": f"[AUTONOMOUS FAILURE ALERT] Run `{rid}` ({label}) failed: {error[:400]}. Inspect it (`inspect_run`), troubleshoot the cause (e.g. context window, parameters, or brief), and either tweak/restart it or call `wake_main_stream(..., kind='recovery')` with its recovery notes.",
+        })
+        self._wake.set()
+
     def interject(self, user: str, cid: str, text: str, active_rid: str = "", priority: int = 2):
         """Queues an immediate user interjection and wakes the loop now (absorbing the next cycle into this special turn)."""
         self._interject_q.append({"t": time.time(), "user": user, "cid": cid, "text": text, "active_rid": active_rid, "priority": priority})
@@ -255,17 +293,27 @@ class Executive:
         await self.stream_reply_cb(user, cid, text, "executive")
         return {"ok": True}
 
+    async def act_wake_main(self, user: str, cid: str, summary: str, kind: str = "status") -> dict:
+        """Calls the main stream to give a periodic status update or recover/re-delegate from a failed or context-exhausted sub-agent."""
+        if not (self.wake_main_cb and user and cid): return {"error": "no wake_main callback or target conversation"}
+        await self.wake_main_cb(user, cid, summary, kind)
+        return {"ok": True, "woken": True, "kind": kind}
+
     # --- One Executive Tick (Regular Cycle OR Special Interjection Turn) ---
 
-    async def tick(self, interjections: list = None) -> dict:
-        """Runs one short-cycle executive tick. An interjection turn handles the user's message AND includes the regular cycle check."""
+    async def tick(self, interjections: list = None, idle_check: bool = False) -> dict:
+        """Runs one short-cycle executive tick (pinned to id_slot=1). Handles interjections, active-run cycles, Prepare startup check, and 15-min background idle backlog checks."""
         if self._busy: return {"skipped": "already ticking"}
         cfg = self.calibrate()
+        lc = self.lifecycle()
+        if lc == "off" and not interjections: return {"skipped": "off"}
         interjections = list(interjections or [])
         runs = self.active_runs()
-        if not interjections and not runs: return {"skipped": "idle"}
+        just_started = self._just_started
+        self._just_started = False
+        if not interjections and not runs and not idle_check and not just_started: return {"skipped": "idle"}
         self._busy = True
-        t0, kind = time.time(), "interjection" if interjections else "cycle"
+        t0, kind = time.time(), "interjection" if interjections else ("startup" if just_started else ("idle_backlog" if idle_check else "cycle"))
         try:
             telem = self.telemetry(t0)
             target_user = interjections[-1]["user"] if interjections else (runs[0].meta.get("owner", "") if runs else "")
@@ -285,6 +333,7 @@ class Executive:
                 "target_user": target_user,
                 "target_cid": target_cid,
                 "session": f"""exec-{cfg.get("account", "tessa")}""",
+                "id_slot": int(cfg.get("id_slot", 1)),
             }
             pins = {"main": cfg["role_pin"]} if cfg.get("role_pin") else self._identity_pin()
             prio = 2 if interjections else int(cfg.get("priority", -1))
@@ -319,16 +368,31 @@ class Executive:
             if not cfg.get("enabled", True):
                 await asyncio.sleep(5.0)
                 continue
-            wait_s = float(cfg["cycle_s"]) if self.active_runs() else 5.0
+            lc = self.lifecycle()
+            if lc == "off":
+                self._wake.clear()
+                try: await asyncio.wait_for(self._wake.wait(), timeout=10.0)
+                except asyncio.TimeoutError: pass
+                continue
+            has_runs = bool(self.active_runs())
+            if self._just_started:
+                await self.tick()
+                continue
+            wait_s = float(cfg["cycle_s"]) if (has_runs or lc == "focused") else float(cfg.get("idle_cycle_s") or 900.0)
             self._wake.clear()
+            timed_out = False
             try: await asyncio.wait_for(self._wake.wait(), timeout=wait_s)
-            except asyncio.TimeoutError: pass
+            except asyncio.TimeoutError: timed_out = True
             pending = self._interject_q[:]
             self._interject_q.clear()
             if pending:
                 await self.tick(interjections=pending)
+            elif self.lifecycle() == "off":
+                continue
             elif self.active_runs():
                 await self.tick()
+            elif timed_out and self.lifecycle() in ("focused", "background"):
+                await self.tick(idle_check=True)
 
 
 # --- Executive Toolset (registered into Aviary's agent_loop for executive_tick) ---
@@ -342,7 +406,7 @@ class ExecutiveTools:
         self.cid = str(cfg.get("target_cid") or "")
 
     async def open(self) -> str:
-        return "Executive tools active: inspect_run, steer_run, tweak_run, stop_and_report, reply_to_stream, keep_note."
+        return "Executive tools active: inspect_run, steer_run, tweak_run, stop_and_report, reply_to_stream, wake_main_stream, keep_note."
 
     async def tools(self) -> list:
         from . import agent_loop as AL
@@ -352,6 +416,7 @@ class ExecutiveTools:
             AL._tool("tweak_run", "Update declared tunable parameters mid-run (Director.tweak), invalidating only downstream steps.", {"rid": AL._p("string", "run id"), "values": {"type": "object", "description": "key: new_value map"}}, ["rid", "values"]),
             AL._tool("stop_and_report", "Stop a stalled, looping, or drifting run immediately and post a summary + fix suggestion to the user's stream.", {"rid": AL._p("string", "run id"), "reason": AL._p("string", "why it was stopped"), "suggestion": AL._p("string", "concrete adjustment for restarting")}, ["rid", "reason"]),
             AL._tool("reply_to_stream", "Post an immediate concise reply or status update into the user's stream (use during user interjections when the main turn is busy).", {"text": AL._p("string", "concise message to the user")}, ["text"]),
+            AL._tool("wake_main_stream", "Wake the main stream (when free) to deliver a periodic status update or hand off a failed/context-limit sub-agent's notes & proposals so Tessa can tweak and re-delegate.", {"summary": AL._p("string", "status or recovery packet (include run id, notes, proposed files, error, and suggested next step)"), "kind": AL._p("string", "'status' or 'recovery'")}, ["summary"]),
             AL._tool("keep_note", "Save your short recycled self-note (~1-4 sentences) for the next executive cycle.", {"note": AL._p("string", "what you are watching, what you nudged, what you expect next")}, ["note"]),
         ]
 
@@ -361,6 +426,7 @@ class ExecutiveTools:
         if name == "tweak_run": return True, json.dumps(self.ex.act_tweak(a["rid"], a.get("values") or {}), ensure_ascii=False)
         if name == "stop_and_report": return True, json.dumps(await self.ex.act_stop_and_report(a["rid"], a["reason"], a.get("suggestion") or "", self.user, self.cid), ensure_ascii=False)
         if name == "reply_to_stream": return True, json.dumps(await self.ex.act_reply(self.user, self.cid, a["text"]), ensure_ascii=False)
+        if name == "wake_main_stream": return True, json.dumps(await self.ex.act_wake_main(self.user, self.cid, a["summary"], a.get("kind") or "status"), ensure_ascii=False)
         if name == "keep_note": self.ex.save_note(a["note"]); return True, json.dumps({"ok": True, "saved": True})
         return False, f"unknown executive tool {name!r}"
 

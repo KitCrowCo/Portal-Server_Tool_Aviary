@@ -1,8 +1,8 @@
 """roles.py - a plan names roles, never machines or models. A role is what a plan needs: {"needs": [capabilities], "about", "facts": {...}}.
 Candidates come from profiles (library kind "bindings") or a pin ({role: candidate}).
-Note: Magpie nodes advertise local pool proxies ("pool~<name>") for external tools like LightRAG. Aviary resolves pools natively directly to their real member machine and model (ignoring any proxy provider) so /plan, /warm (Prepare), and /run always hit the real node."""
+Portal Server calculates fit natively via fit.py (1 GET /node snapshot + Aviary.resources facts) and attaches its execution override (`portal_plan: True`, `num_ctx`, `parallel`, `ngl`, `kv_cache_type`, `strategy`) into the binding's body so Magpie enacts Portal's decision."""
 import re, asyncio
-from . import providers, access
+from . import providers, access, fit
 
 _SAFE = {"len": len, "str": str, "int": int, "float": float, "bool": bool, "min": min, "max": max, "sum": sum, "any": any, "all": all, "isinstance": isinstance}
 
@@ -25,26 +25,38 @@ def holds(when: str, case: dict) -> bool:
     except NameError: return False
 
 SPEED = lambda name, provider: 0.0
+RESOURCES = None   # set by Aviary to its Resources instance so fit.py reads stored model facts
 ANY = {"id": "*", "name": "anything that fits", "members": ["*|*"]}
 CAN = ("yes", "wait")
 
 def pl_wait(pl: dict) -> bool: return pl.get("fits") == "wait"
 def _short(pl: dict) -> float: return float(pl.get("need_gb") or 0) - float((pl.get("have") or {}).get("free_if_alone_gb") or 0)
 
+def _with_override(c: dict, pl: dict) -> dict:
+    """Merges Portal's computed execution override into the binding's body.options (explicit request/binding options still win)."""
+    ov = pl.get("override") if isinstance(pl, dict) else None
+    if not ov: return c
+    body = dict(c.get("body") or {})
+    opts = {**ov, **(body.get("options") or {})}
+    return {**c, "body": {**body, "options": opts}}
+
 def _try(c: dict, p: dict, asset: str, pl: dict, **more) -> dict:
+    c = _with_override(c, pl)
     return {**c, "provider": p["id"], "asset": asset, "fits": "try", "will": f"Tried although its plan says it does not fit as set - the load decides. {_verdict(p, pl)}", "need_gb": pl.get("need_gb"), "lane": f"""{p["id"]}/{asset}""", **more}
 
-async def _from_pool(lib, caps: list, c: dict, pool: dict, found: list) -> dict:
+async def _from_pool(lib, caps: list, c: dict, pool: dict, found: list, asset_map: dict = None) -> dict:
+    asset_map = asset_map or {}
     opts = sorted(((p, n) for p, names in found for n in names), key=lambda o: access.rank(pool, o[0]["id"], o[1]))[:24]
-    plans = await asyncio.gather(*(providers.ask(p, "plan", body={"capability": caps[0], "model": n, "want": c.get("body") or {}}) for p, n in opts), return_exceptions=True) if caps else [{"fits": "yes"}] * len(opts)
-    fit = sorted((i for i, pl in enumerate(plans) if isinstance(pl, dict) and pl.get("fits") in CAN), key=lambda i: (pl_wait(plans[i]), pool.get("prefer", "running") == "running" and not plans[i].get("running"), pool.get("prefer") != "listed" and -SPEED(opts[i][1], opts[i][0]["id"]), i))
-    if not fit:
+    plans = await asyncio.gather(*(fit.plan_for(p, caps[0], n, c.get("body") or {}, resources=RESOURCES, asset=asset_map.get((p["id"], n))) for p, n in opts), return_exceptions=True) if caps else [{"fits": "yes"}] * len(opts)
+    fit_i = sorted((i for i, pl in enumerate(plans) if isinstance(pl, dict) and pl.get("fits") in CAN), key=lambda i: (pl_wait(plans[i]), pool.get("prefer", "running") == "running" and not plans[i].get("running"), pool.get("prefer") != "listed" and -SPEED(opts[i][1], opts[i][0]["id"]), i))
+    if not fit_i:
         near = sorted((i for i, pl in enumerate(plans) if isinstance(pl, dict)), key=lambda i: (_short(plans[i]), i))
         if not near: raise ValueError(f"""nothing in the pool {pool.get("name") or pool["id"]} answered: """ + "; ".join(f"""{n} on {p.get("name") or p["id"]}: {pl}""" for (p, n), pl in zip(opts, plans)))
         (p, n), pl = opts[near[0]], plans[near[0]]
         return _try(c, p, n, pl, running=False, speed=SPEED(n, p["id"]), chosen_from=[f"""{q.get("name") or q["id"]}: {m}""" for q, m in opts], fit_count=0)
-    (p, n), pl = opts[fit[0]], plans[fit[0]]
-    return {**c, "provider": p["id"], "asset": n, "fits": pl["fits"], "will": pl.get("will", ""), "need_gb": pl.get("need_gb"), "lane": f"""{p["id"]}/{n}""", "running": bool(pl.get("running")), "speed": SPEED(n, p["id"]), "chosen_from": [f"""{q.get("name") or q["id"]}: {m}""" for q, m in opts], "fit_count": len(fit)}
+    (p, n), pl = opts[fit_i[0]], plans[fit_i[0]]
+    c = _with_override(c, pl)
+    return {**c, "provider": p["id"], "asset": n, "fits": pl["fits"], "will": pl.get("will", ""), "need_gb": pl.get("need_gb"), "lane": f"""{p["id"]}/{n}""", "running": bool(pl.get("running")), "speed": SPEED(n, p["id"]), "chosen_from": [f"""{q.get("name") or q["id"]}: {m}""" for q, m in opts], "fit_count": len(fit_i)}
 
 def _not_here(caps: list, per: list, names: list, kept: list, c: dict, pool, owner: str) -> str:
     able = set.intersection(*per) if per else set()
@@ -59,13 +71,17 @@ def _own(lib, assets: list) -> list:
     return [a for a in assets if a.get("format") != "pool" and not str(a.get("name", "")).startswith("pool~") and not (a.get("adapter") == "remote" and str(a.get("name", "")).split("/", 1)[0] in routed)]
 
 async def _fit(lib, caps: list, c: dict, owner: str = "") -> dict:
-    # Unwrap any proxy pin/candidate like {"provider": "Magpie-Asus_Laptop", "asset": "pool~Tessa"} into native pool resolution {"pool": "Tessa"}.
     if isinstance(c.get("asset"), str) and c["asset"].startswith("pool~") and not c.get("pool"):
         c = {k: v for k, v in c.items() if k not in ("asset", "provider")} | {"pool": c["asset"][5:]}
-    found, plans, pool, why = [], [], ANY if c.get("pool") == "*" else lib.get("pool", c["pool"]) if c.get("pool") else None, []
+    found, plans, pool, why, asset_map = [], [], ANY if c.get("pool") == "*" else lib.get("pool", c["pool"]) if c.get("pool") else None, [], {}
     for p in ([lib.get("provider", c["provider"])] if c.get("provider") else lib.list("provider")):
         pn = p.get("name") or p["id"]
-        try: per = [{a["name"] for a in _own(lib, await providers.assets(p, cap))} for cap in caps]
+        try:
+            per = []
+            for cap in caps:
+                own_list = _own(lib, await providers.assets(p, cap))
+                for a in own_list: asset_map[(p["id"], a["name"])] = a
+                per.append({a["name"] for a in own_list})
         except providers.ProviderError as e:
             if c.get("provider"): raise ValueError(str(e))
             why.append(f"{pn}: not reached ({e})")
@@ -77,14 +93,18 @@ async def _fit(lib, caps: list, c: dict, owner: str = "") -> dict:
         if (c.get("asset") in names) if c.get("asset") else names: found.append((p, names))
         else: why.append(f"{pn}: {_not_here(caps, per, names, kept, c, pool, owner)}")
     if not found: raise ValueError(f"""nothing offers {c.get("asset") or ("a member of the pool " + (pool.get("name") or pool["id"]) if pool is not ANY and pool else "a model")} for {", ".join(caps)}: """ + ("; ".join(why) or "no machines are set up (Settings > Machines)") + (" - where every machine offers nothing, either no machine has the program for it installed and active, or the program finds no model file it can use (Settings > Machines > What each machine runs: the program and what it says it looks for)" if why and all("offers nothing" in w for w in why) else ""))
-    if pool and not c.get("asset"): return await _from_pool(lib, caps, c, pool, found)
-    if not c.get("asset") and (len(found) > 1 or len(found[0][1]) > 1): return await _from_pool(lib, caps, c, ANY, found)
+    if pool and not c.get("asset"): return await _from_pool(lib, caps, c, pool, found, asset_map)
+    if not c.get("asset") and (len(found) > 1 or len(found[0][1]) > 1): return await _from_pool(lib, caps, c, ANY, found, asset_map)
     asset = c.get("asset") or found[0][1][0]
     for p, _ in found:
-        pl = await providers.ask(p, "plan", body={"capability": caps[0], "model": asset, "want": c.get("body") or {}}) if caps else {"fits": "yes"}
+        pl = await fit.plan_for(p, caps[0], asset, c.get("body") or {}, resources=RESOURCES, asset=asset_map.get((p["id"], asset))) if caps else {"fits": "yes"}
         plans.append((p, pl))
-        if pl["fits"] == "yes": return {**c, "provider": p["id"], "asset": asset, "fits": "yes", "will": pl.get("will", ""), "need_gb": pl.get("need_gb"), "lane": f"""{p["id"]}/{asset}"""}
-    if (later := next(((p, pl) for p, pl in plans if pl["fits"] == "wait"), None)): return {**c, "provider": later[0]["id"], "asset": asset, "fits": "wait", "will": later[1].get("will", ""), "lane": f"""{later[0]["id"]}/{asset}"""}
+        if pl["fits"] == "yes":
+            c_ov = _with_override(c, pl)
+            return {**c_ov, "provider": p["id"], "asset": asset, "fits": "yes", "will": pl.get("will", ""), "need_gb": pl.get("need_gb"), "lane": f"""{p["id"]}/{asset}"""}
+    if (later := next(((p, pl) for p, pl in plans if pl["fits"] == "wait"), None)):
+        c_ov = _with_override(c, later[1])
+        return {**c_ov, "provider": later[0]["id"], "asset": asset, "fits": "wait", "will": later[1].get("will", ""), "lane": f"""{later[0]["id"]}/{asset}"""}
     p, pl = min(plans, key=lambda x: _short(x[1]))
     return _try(c, p, asset, pl)
 

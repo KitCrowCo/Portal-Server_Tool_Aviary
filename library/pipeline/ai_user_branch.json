@@ -1,0 +1,157 @@
+{
+ "name": "AI as User: Parallel Branch (task / tool / reasoning)",
+ "group": "conversation",
+ "objective": "Non-blocking parallel branch of a continuing AI-as-User entity spawned by the sDAG ingress node when a message requires a task/tool loop or deep reasoning. Runs with thinking enabled and full granted tools on a dedicated parallel slot (id_slot >= 2, KV-cloned from Slot 0) while the primary interaction stream stays free.",
+ "roles": {
+  "main": {
+   "needs": [
+    "chat"
+   ],
+   "about": "Entity model/pool running this branch on a parallel slot"
+  },
+  "helper": {
+   "needs": [
+    "chat"
+   ],
+   "about": "optional smaller helper model for sub-tasks",
+   "optional": true
+  }
+ },
+ "keep": true,
+ "params": {
+  "messages": {
+   "label": "Conversation messages",
+   "type": "list"
+  },
+  "system": {
+   "label": "Branch system instructions",
+   "type": "long",
+   "default": ""
+  },
+  "blocks": {
+   "label": "Context blocks",
+   "type": "list",
+   "default": [],
+   "internal": true
+  },
+  "fill": {
+   "label": "Block values",
+   "type": "object",
+   "default": {},
+   "internal": true
+  },
+  "reach": {
+   "label": "AI account reach",
+   "default": "tessa"
+  },
+  "rounds": {
+   "label": "Max rounds",
+   "type": "integer",
+   "default": 40
+  },
+  "num_ctx": {
+   "label": "Context window",
+   "type": "integer",
+   "default": 32768
+  },
+  "think": {
+   "label": "Thinking",
+   "type": "boolean",
+   "default": true
+  },
+  "id_slot": {
+   "label": "Pinned llama-server slot",
+   "type": "integer",
+   "default": 2,
+   "internal": true
+  },
+  "kv_clone_from": {
+   "label": "Clone KV from slot before running (-1: none)",
+   "type": "integer",
+   "default": 0,
+   "internal": true
+  },
+  "session": {
+   "label": "Cache session",
+   "default": "ai-user-branch",
+   "internal": true
+  }
+ },
+ "steps": [
+  {
+   "id": "arrange",
+   "type": "blocks",
+   "needs": [
+    "blocks",
+    "fill",
+    "system",
+    "messages"
+   ],
+   "gives": [
+    "standing",
+    "talk",
+    "known"
+   ],
+   "config": {
+    "blocks": "{blocks}",
+    "fill": "{fill}",
+    "standing": "system",
+    "talk": "messages",
+    "give": {
+     "standing": "standing",
+     "talk": "talk",
+     "known": "known"
+    }
+   }
+  },
+  {
+   "id": "work",
+   "type": "agent",
+   "keep": true,
+   "needs": [
+    "standing",
+    "talk",
+    "known",
+    "reach",
+    "rounds",
+    "num_ctx",
+    "think",
+    "id_slot",
+    "kv_clone_from",
+    "session"
+   ],
+   "gives": [
+    "text",
+    "calls",
+    "rounds_used",
+    "proposed",
+    "notes"
+   ],
+   "config": {
+    "role": "main",
+    "mode": "answer",
+    "messages": "{talk}",
+    "system": "{standing}",
+    "known": "{known}",
+    "reach": "{reach}",
+    "rounds": "{rounds}",
+    "num_ctx": "{num_ctx}",
+    "body": {
+     "think": "{think}",
+     "options": {
+      "id_slot": "{id_slot}",
+      "kv_clone_from": "{kv_clone_from}",
+      "cache_session": "{session}"
+     }
+    },
+    "give": {
+     "text": "text",
+     "calls": "calls",
+     "rounds_used": "rounds",
+     "proposed": "proposed",
+     "notes": "notes"
+    }
+   }
+  }
+ ]
+}

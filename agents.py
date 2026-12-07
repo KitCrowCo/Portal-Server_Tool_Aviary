@@ -74,7 +74,7 @@ class AgentTools:
         d = self.cfg.get("delegate")
         del_cap = int(d.get("most") or 0) if d else 0
         del_lim = f"at most {del_cap} per run" if del_cap > 0 else f"""priority <= {int(d.get("priority_max", -1))} (uncapped count)"""
-        del_note = f""" You may hand a task to a sub-agent (delegate, {del_lim}): it works as you with only the subset of your grants you give it, and its proposals wait for review like yours. Set background=true on delegate to run it asynchronously so this conversation stays free while it works; check it with task_status, stop it with stop_task, or restart it with resume_task.""" if d else ""
+        del_note = f""" You may hand multi-step work to a sub-agent (delegate, {del_lim}): it runs asynchronously in the background by default (background=true) so this main stream stays free. You can pass a specialized profile (library kind agent), skills, focused instructions, or a specific model/pool (e.g. "~pool|subagents" or "<node>|<model>"). Its grants stay strictly inside yours and its proposals wait for review. Check progress with task_status, stop with stop_task, or continue with resume_task.""" if d else ""
         bg_note = " You may start your tools as tasks that go on without you (start_task), check on them (task_status), stop them (stop_task), and resume stopped ones (resume_task); tell the person which tasks you started and what each is for." if self.cfg.get("background") else ""
         return f"""You are {self.pr.get("name") or self.pr["id"]} ({self.cfg["as"]}), a member of this household's system working for {self.ctx.run.meta.get("owner") or "nobody"}. What you have (my_grants repeats it): {json.dumps(self._have(), ensure_ascii=False)}.
 How changes work here: your own space is yours (write freely: notes, plans, what you think matters). Everything else you change by proposal - project files beyond what your mask lets you write, code files, shared preferences and skills - and a person accepts or declines each one. Say why in each proposal. Nothing is lost: earlier versions are kept.{del_note}{bg_note}""" + (f"\n\nShared with the person (read at every start; propose changes to them like any file):\n{first}" if first else "")
@@ -89,14 +89,17 @@ How changes work here: your own space is yours (write freely: notes, plans, what
     def _mine(self) -> list: return [r for r in self.ctx.director.runs.values() if r.meta.get("by") == self.cfg["as"] and r.meta.get("owner") == self.ctx.run.meta.get("owner")]
 
     def _task(self, r) -> dict:
-        """A task as the AI reads it: state, active steps, live agent rounds if present, error, and results once done."""
+        """A task as the AI reads it: state, active steps, live rounds & working notes (for failure/context-limit recovery), error, and results."""
         v, gives = r.view(), [g for s in r.plan["steps"][-1:] for g in s.get("gives", [])]
-        live_rounds = None
+        live_rounds, live_notes = None, ""
         kept_agent = r.dir / "agent" / "work.json"
         if kept_agent.exists():
-            try: live_rounds = json.loads(kept_agent.read_text()).get("round")
+            try:
+                wd = json.loads(kept_agent.read_text())
+                live_rounds = wd.get("round")
+                live_notes = str(wd.get("notes") or "")[:2000]
             except Exception: pass
-        return {"task": r.id, "label": r.meta.get("label", ""), "tool": r.meta.get("tool", ""), "state": r.meta["state"], "for_s": round(time.time() - r.meta.get("created", time.time())), "working": v["busy"], **({"rounds_so_far": live_rounds} if live_rounds is not None else {}), **({"error": r.meta["error"]} if r.meta.get("error") else {}), **({"results": {k: str(r.data.get(k))[:4000] for k in gives if k in r.data}} if r.meta["state"] == "done" else {})}
+        return {"task": r.id, "label": r.meta.get("label", ""), "tool": r.meta.get("tool", ""), "state": r.meta["state"], "for_s": round(time.time() - r.meta.get("created", time.time())), "working": v["busy"], **({"rounds_so_far": live_rounds} if live_rounds is not None else {}), **({"notes": live_notes} if live_notes else {}), **({"error": r.meta["error"]} if r.meta.get("error") else {}), **({"results": {k: str(r.data.get(k))[:4000] for k in gives if k in r.data}} if r.meta["state"] == "done" else {})}
 
     async def _background(self, name, a):
         """start_task / task_status / stop_task / resume_task: manage background tools and background delegated sub-agents."""
@@ -129,7 +132,20 @@ How changes work here: your own space is yours (write freely: notes, plans, what
     async def tools(self) -> list:
         out = [AL._tool("my_grants", "What you have been granted: your own space, projects, code files, tools, skills, delegate, and background tasks.", {}, read_only=True)]
         if self.cfg.get("delegate"):
-            out.append(AL._tool("delegate", "Hand a task to a sub-agent. It works as you with only the subset of your grants you pass here, and its code/project edits are proposals for owner review. Set background=true to run asynchronously so this main conversation stays free (manage it with task_status, stop_task, resume_task); leave background=false to wait for its summary now.", {"task": AL._p("string", "the whole task, standing on its own: what to change, where, how to check it"), "tools": {"type": "array", "items": {"type": "string"}, "description": "pipelines it may use: a subset of yours (empty: none)"}, "files": {"description": "true for all your granted file spaces, false for none, or a list of specific space ids (subset of yours)"}, "projects": {"type": "array", "items": {"type": "string"}, "description": "projects it may work on: a subset of yours (empty: none)"}, "helper": AL._p("boolean", "true: the smaller helper model does it (simple, well-bounded work)"), "background": AL._p("boolean", "true: start asynchronously and return the task id immediately so this main stream stays free"), "label": AL._p("string", "short label shown in task_status and runs list (used when background=true)")}, ["task"], together=True))
+            out.append(AL._tool("delegate", "Hand multi-step work (coding, file inspection, research, writing) to a sub-agent. Runs asynchronously in the background by default (background=true) so this main stream stays free. Supports specialized setups via profile, skills, focused instructions, or a different model/pool.", {
+                "task": AL._p("string", "the whole task, standing on its own: what to change, where, how to check it"),
+                "tools": {"type": "array", "items": {"type": "string"}, "description": "pipelines it may use: a subset of yours (empty: none)"},
+                "files": {"description": "true for all your granted file spaces, false for none, or a list of specific space ids (subset of yours)"},
+                "projects": {"type": "array", "items": {"type": "string"}, "description": "projects it may work on: a subset of yours (empty: none)"},
+                "profile": AL._p("string", "optional specialized AI profile id (library kind agent, e.g. portal-dev) for its instructions and skills; grants stay strictly within yours"),
+                "skills": {"type": "array", "items": {"type": "string"}, "description": "optional library skill ids to load (e.g. coding_agent_rules)"},
+                "instructions": AL._p("string", "optional task-specific system instructions for this sub-agent (e.g. coding standards, output schema)"),
+                "model": AL._p("string", "optional model or pool override: '~pool|<pool>' or '<provider>|<model>' (empty: default model)"),
+                "rounds": AL._p("integer", "optional round cap for this sub-agent (clamped to your granted delegate.rounds)"),
+                "helper": AL._p("boolean", "true: use the smaller helper model when no explicit model is given"),
+                "background": AL._p("boolean", "default true: start asynchronously and return task id immediately; set false only for tiny quick waits"),
+                "label": AL._p("string", "short label shown in task_status and runs list")
+            }, ["task"], together=True))
         if self.cfg.get("background"):
             out.append(AL._tool("start_task", "Start one of your tools as a background task without waiting for it. Check it with task_status, stop it with stop_task, or resume it with resume_task.", {"tool": AL._p("string", "which of your tools"), "arguments": {"type": "object", "description": "the tool's arguments"}, "label": AL._p("string", "a few words saying what this task is for")}, ["tool", "arguments"]))
         if self.cfg.get("delegate") or self.cfg.get("background"):
@@ -138,6 +154,8 @@ How changes work here: your own space is yours (write freely: notes, plans, what
                 AL._tool("stop_task", "Stop one of your background tasks or sub-agents.", {"task": AL._p("string", "its id"), "now": AL._p("boolean", "stop immediately; work under way is lost")}, ["task"]),
                 AL._tool("resume_task", "Resume a stopped, interrupted, or failed background task or sub-agent from its kept state.", {"task": AL._p("string", "its id")}, ["task"]),
             ]
+        if self.ctx.run.meta.get("notify_cid"):
+            out.append(AL._tool("notify_main", "Send a live progress update or milestone notice back to Tessa's primary interaction stream while you keep working (e.g. 'Finished step 1 of 3').", {"message": AL._p("string", "concise status or milestone update for the primary stream"), "urgent": AL._p("boolean", "true only if it should interrupt an active reply; default false")}, ["message"]))
         return out
 
     def _delegate_files(self, asked):
@@ -148,42 +166,78 @@ How changes work here: your own space is yours (write freely: notes, plans, what
         return _within("files", asked, granted if isinstance(granted, list) else [granted])
 
     async def call(self, name, a):
+        if name == "notify_main":
+            ex = getattr(self.ctx.director.aviary, "executive", None)
+            u, cid = self.ctx.run.meta.get("owner", ""), self.ctx.run.meta.get("notify_cid", "")
+            if ex and ex.wake_main_cb and u and cid:
+                await ex.wake_main_cb(u, cid, f"""[Progress from {self.ctx.run.meta.get("label") or self.ctx.run.id}]: {a["message"]}""", "recovery" if a.get("urgent") else "status")
+                return True, json.dumps({"ok": True, "notified": True})
+            return False, "primary stream notification callback is not connected"
         if name == "my_grants": return True, json.dumps(self._have(), ensure_ascii=False)
         if name in ("start_task", "task_status", "stop_task", "resume_task"): return await self._background(name, a)
         d = self.cfg["delegate"]
+        bg = True if a.get("background") is None else bool(a.get("background"))   # async by default so main stream never blocks
         del_cap = int(d.get("most") or 0)
         if del_cap > 0 and self.given >= del_cap: return False, f"""this run has handed on {self.given} tasks, its most ({del_cap}): do the rest yourself or finish"""
-        if a.get("background") and self.cfg.get("background"):
+        if bg and self.cfg.get("background"):
             going = [r for r in self._mine() if r.meta["state"] in ("new", "running", "stopping", "held")]
             bg_cap = int(self.cfg["background"].get("most") or 0)
             if bg_cap > 0 and len(going) >= bg_cap: return False, f"""{len(going)} of your background tasks are going, your most ({bg_cap}): wait for one (task_status) or stop one"""
         self.given += 1
         n = self.given
-        sub = {"role": "main", "task": str(a["task"]), "mode": "task", "as": self.cfg["as"], "author": self.cfg.get("author"), "rounds": int(d.get("rounds", 30)),
+        lib = _lib(self.ctx)
+        max_rounds = int(d.get("rounds", 60))
+        sub_rounds = min(int(a["rounds"]), max_rounds) if a.get("rounds") else max_rounds
+        # Optional specialized agent profile (supplies focused instructions & skills while staying strictly within caller's reach)
+        sys_parts, skill_ids = [], list(a.get("skills") or [])
+        if prof_id := str(a.get("profile") or "").strip():
+            if not lib.has("agent", prof_id): return False, f"no AI profile named {prof_id!r} in library"
+            sp = lib.get("agent", prof_id)
+            if sp.get("system"): sys_parts.append(str(sp["system"]))
+            skill_ids = list(dict.fromkeys([*(sp.get("skills") or []), *skill_ids]))
+        else:
+            if self.cfg.get("system"): sys_parts.append(str(self.cfg["system"]))
+        if a.get("instructions"): sys_parts.append(str(a["instructions"]))
+        if skill_ids:
+            sk_txt = "\n\n".join(str(lib.get("skill", s).get("text", "")) for s in skill_ids if lib.has("skill", s))
+            if sk_txt: sys_parts.append(f"Skills:\n{sk_txt}")
+        sub = {"role": "main", "task": str(a["task"]), "mode": "task", "as": self.cfg["as"], "author": self.cfg.get("author"), "rounds": sub_rounds,
                "space": (f"""{self.cfg["space"].partition("/_sub/")[0]}/_sub/{self.ctx.run.id}-d{n}""" if self.cfg.get("space_in") == "users" else f"""{self.cfg["space"]}-work""") if self.cfg.get("space") else "",
                "space_in": self.cfg.get("space_in", ""),
                "tools": _within("tools", list(a.get("tools") or []), self.cfg.get("tools") or []) if a.get("tools") else [],
                "projects": _within("projects", list(a.get("projects") or []), self.cfg.get("projects")) if a.get("projects") else False,
                "files": self._delegate_files(a.get("files")),
-               "system": self.cfg.get("system", ""),
-               "give": {"summary": "text", "status": "status", "proposed": "proposed"}}
+               "system": "\n\n".join(x for x in sys_parts if x),
+               "give": {"summary": "text", "status": "status", "proposed": "proposed", "notes": "notes"}}
         if sub["files"]: sub["check"] = {"tool": "check_files"}
         me, sid = self.ctx.run, self.ctx.step["id"]
-        role = "helper" if a.get("helper") and "helper" in (me.plan.get("roles") or {}) else "main"
-        async with self.binding:
-            if role not in (me.meta.get("bound") or {}): await self.ctx.director.aviary.bind(me, {role})
-        if not me.meta["bound"].get(role): role = "main"
-        plan = {"name": "Delegated task", "roles": {"main": {"needs": ["chat"], "about": "the sub-agent's model"}}, "params": {}, "steps": [{"id": "work", "type": "agent", "keep": True, "needs": [], "gives": ["summary", "status", "proposed"], "config": sub}]}
+        # Optional explicit model/pool override for specialized sub-agent (e.g. coding model on N3)
+        model_spec = str(a.get("model") or "").strip()
+        model_pin = None
+        if model_spec:
+            if model_spec.startswith("~pool|"): model_pin = {"pool": model_spec.split("|", 1)[1]}
+            elif model_spec.startswith("pool~"): model_pin = {"pool": model_spec[5:]}
+            elif "|" in model_spec: prov, asset = model_spec.split("|", 1); model_pin = {"provider": prov, "asset": asset}
+            else: model_pin = {"asset": model_spec}
+        role = "helper" if not model_pin and a.get("helper") and "helper" in (me.plan.get("roles") or {}) else "main"
+        if not model_pin:
+            async with self.binding:
+                if role not in (me.meta.get("bound") or {}): await self.ctx.director.aviary.bind(me, {role})
+            if not me.meta["bound"].get(role): role = "main"
+        plan = {"name": str(a.get("label") or "Delegated task"), "roles": {"main": {"needs": ["chat"], "about": "the sub-agent's model"}}, "params": {}, "steps": [{"id": "work", "type": "agent", "keep": True, "needs": [], "gives": ["summary", "status", "proposed", "notes"], "config": sub}]}
         prio = min(int(me.meta.get("priority", 0)), int(d.get("priority_max", -1)))
-        if a.get("background"):
+        if bg:
             rid = f"""sub-{self.pr["id"]}-{int(time.time() * 1000) % 10**10}"""
-            st = await self.ctx.director.aviary.beside(me, rid, plan, {}, {"main": role}, label=str(a.get("label") or a["task"][:60]), priority=prio)
+            roles_map = {} if model_pin else {"main": role}
+            st = await self.ctx.director.aviary.beside(me, rid, plan, {}, roles_map, label=str(a.get("label") or a["task"][:60]), priority=prio)
+            if model_pin:
+                self.ctx.director.runs[rid].meta.setdefault("pins", {})["main"] = model_pin
             self.ctx.director.runs[rid].meta.update(by=self.cfg["as"], tool="delegate")
             return st not in ("failed", "unplaced"), json.dumps(self._task(self.ctx.director.runs[rid]), ensure_ascii=False, default=str)
         rid = f"{me.id}~{sid}~d{n}"
-        st = await self.ctx.director.lend(me, self.ctx.step, self.ctx.director.aviary.sub(me, rid, plan, {}, {"main": role}, priority=prio))
+        st = await self.ctx.director.lend(me, self.ctx.step, self.ctx.director.aviary.sub(me, rid, plan, {}, {} if model_pin else {"main": role}, priority=prio))
         r = self.ctx.director.runs[rid]
-        return st == "done", json.dumps({"status": r.data.get("status", st), "summary": r.data.get("summary") or r.meta.get("error", ""), "proposed": r.data.get("proposed"), "run": rid}, ensure_ascii=False, default=str)
+        return st == "done", json.dumps({"status": r.data.get("status", st), "summary": r.data.get("summary") or r.meta.get("error", ""), "notes": r.data.get("notes", ""), "proposed": r.data.get("proposed"), "run": rid}, ensure_ascii=False, default=str)
 
     async def close(self, status) -> dict: return {"delegated": self.given}
 
