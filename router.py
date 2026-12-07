@@ -109,9 +109,14 @@ async def route_message(aviary, content: str, files: list = None, main_busy: boo
         res = await asyncio.wait_for(
             providers.run(p, "decide", {
                 "model": b["asset"],
-                "system": "Classify this user message for a continuing AI assistant. Choose 'task' if it requires reading/writing/proposing files, projects, memory, checking status, or using tools; 'reason' if it requires deep analysis/math/architecture; 'chat' for normal conversation.",
-                "input": f"Active branches: {active_branches}. Message: {txt[:600]}",
-                "choices": ["chat", "task", "reason"],
+                "instructions": "How should the AI assistant route this incoming user message?",
+                "state": f"Active parallel branches: {active_branches}. User message: {txt[:800]}",
+                "input": f"Active parallel branches: {active_branches}. User message: {txt[:800]}",
+                "choices": {
+                    "chat": "Normal conversation, greeting, clarification, or quick question needing no tools or deep reasoning.",
+                    "task": "Requires tools, checking/creating/editing files or Muninn projects, searching memory, checking background status, or delegating work.",
+                    "reason": "Requires deep multi-step analysis, architecture design, math/physics, or careful trade-off evaluation before answering.",
+                },
             }),
             timeout=max(0.5, timeout_s - (time.perf_counter() - t0)),
         )
