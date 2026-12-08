@@ -72,6 +72,7 @@ def effective(aviary, account: str) -> dict:
     elif s.get("only"): out["projects"] = list(s["only"])
     for cat, base in LIMITS.items():
         if (s := setting(rec, cat))["how"] == "open": out[cat] = {k: int(s[k]) if s.get(k) not in (None, "") else v for k, v in base.items()}
+    if out.get("projects") and out.get("tools"): out["tools"] = [t for t in out["tools"] if not t.startswith("project_")]
     return out
 
 def grants_as_reach(pr: dict) -> dict:

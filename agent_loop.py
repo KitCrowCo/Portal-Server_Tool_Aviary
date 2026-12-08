@@ -558,7 +558,7 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
     cfg = {**{k: P.render(v, inputs) for k, v in config.items() if k not in ("give", "body")}, "body": P.render(config.get("body") or {}, inputs)}   # the body's {inputs} filled too (a conversation's preferences: options.goals)
     cfg["mode"] = cfg.get("mode") or ("task" if cfg.get("task") else "answer")
     for f in PREPARE: cfg = f(cfg, ctx)
-    first = list(cfg["messages"]) if cfg["mode"] == "answer" else [{"role": "user", "content": str(cfg.get("task", ""))}]
+    first = list(cfg["messages"]) if cfg.get("messages") else [{"role": "user", "content": str(cfg.get("task", ""))}]
     placed, first, known = steps.arrange(ctx.director.aviary.lib, cfg.get("blocks"), "", first, cfg.get("fill"))   # the step's own context blocks (an AI member's): system-level ones join its instructions, start and latest ones its first messages, known ones are read on asking
     cfg["known"] = [*(cfg.get("known") or []), *known]
     b, p = steps._bound(ctx, cfg["role"])

@@ -1,7 +1,7 @@
 {
  "name": "AI as User: Parallel Branch (task / tool / reasoning)",
  "group": "conversation",
- "objective": "Non-blocking parallel branch of a continuing AI-as-User entity spawned by the sDAG ingress node when a message requires a task/tool loop or deep reasoning. Runs with thinking enabled and full granted tools on a dedicated parallel slot (id_slot >= 2, KV-cloned from Slot 0) while the primary interaction stream stays free.",
+ "objective": "Non-blocking parallel branch of a continuing AI-as-User entity spawned by the sDAG ingress node when a message requires a task/tool loop or deep reasoning. Runs with thinking enabled and full granted tools on a dedicated parallel slot (id_slot >= 2) while the primary interaction stream stays free.",
  "roles": {
   "main": {
    "needs": [
@@ -66,7 +66,7 @@
    "internal": true
   },
   "kv_clone_from": {
-   "label": "Clone KV from slot before running (default 1 = Primary Stream; -1 = none)",
+   "label": "Clone KV from slot before running (-1 = none)",
    "type": "integer",
    "default": -1,
    "internal": true
@@ -129,7 +129,7 @@
    ],
    "config": {
     "role": "main",
-    "mode": "answer",
+    "mode": "task",
     "messages": "{talk}",
     "system": "{standing}",
     "known": "{known}",
