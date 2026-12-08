@@ -138,13 +138,47 @@ def filled(text: str, values: dict) -> str:
     """A block's text with its {{keys}} replaced by the values given; a key without a value stays as written, so a template reads as one."""
     return FILL.sub(lambda m: str(values[m.group(1)]) if m.group(1) in values else m.group(0), str(text))
 
-def _iid(b: dict, n: int) -> str: return b.get("id") or f"""here-{hashlib.sha1(str(b["text"]).encode()).hexdigest()[:6]}"""   # a block written in place (its "text" in the entry, not in the library) is named by its text, the same wherever it is placed
-def _text(lib, b: dict) -> str: return str(b["text"]) if "text" in b else str(lib.get(b.get("kind", "context"), b["id"]).get("text", ""))   # a block's own text: written in place, else the library's
+from pathlib import Path as _Path
+
+def _block_file_text(file_rel: str, space: str = "", owner: str = "") -> str:
+    """Reads a live Markdown/text context block from data/_users/<owner>/ or data/_common/ with path traversal protection."""
+    rel = str(file_rel or "").replace("\\", "/").lstrip("/")
+    if not rel: raise ValueError("file-backed context block has empty file path")
+    data_root = _Path("./data").resolve()
+    sp = str(space or "").strip().lower()
+    if sp in ("mine", "user", "personal"):
+        if not owner: raise ValueError(f"user context file {rel!r} requires an owner")
+        base = (data_root / "_users" / _Path(owner).name).resolve()
+    elif sp == "common" or rel.startswith("_common/"):
+        base = (data_root / "_common").resolve()
+        if rel.startswith("_common/"): rel = rel[len("_common/"):]
+    elif rel.startswith("_users/"):
+        base = (data_root / "_users").resolve()
+        rel = rel[len("_users/"):]
+    else:
+        base = (data_root / "_users" / _Path(owner).name).resolve() if owner else (data_root / "_common").resolve()
+    target = (base / rel).resolve()
+    if base not in target.parents or not target.is_file():
+        raise ValueError(f"context block file not found inside {base.name}: {file_rel}")
+    return target.read_text(encoding="utf-8")
+
+def _iid(b: dict, n: int) -> str:
+    if b.get("id"): return b["id"]
+    seed = str(b.get("file") or b.get("text") or n)
+    return f"""here-{hashlib.sha1(seed.encode()).hexdigest()[:6]}"""
+
+def _text(lib, b: dict, owner: str = "") -> str:
+    """A block's own text: live file (from _users/<owner>/ or _common/), inline text, or library object (which may itself point to a live file)."""
+    if b.get("file"): return _block_file_text(b["file"], b.get("space", ""), owner)
+    if "text" in b: return str(b["text"])
+    obj = lib.get(b.get("kind", "context"), b["id"])
+    if obj.get("file"): return _block_file_text(obj["file"], obj.get("space", ""), owner)
+    return str(obj.get("text", ""))
 
 def expand(lib, blocks, fill: dict = None, inside: tuple = ()) -> list:
     """Entries written in place ({"text", "name", "level", "order"}: not in the library, kept where they are used) are blocks like any other. The blocks with each assembly (kind "assembly": a named, ordered set of blocks kept in the library, with default values for their {{keys}}) replaced by its own blocks, recursively, in their order at the assembly's place. Each block carries the values that hold for it ("fill"): the assembly's defaults, then the caller's (the conversation's), then those of the entry that names it - the nearest wins. A block inside an assembly keeps its own level; the assembly entry's level is for those that name none. An assembly that holds itself, or one the library does not hold, stops the work."""
     out, fill = [], fill or {}
-    for b in sorted(({**b, "id": _iid(b, n)} for n, b in enumerate(blocks or []) if b.get("id") or "text" in b), key=lambda b: (float(b.get("order") or 0), b["id"])):
+    for b in sorted(({**b, "id": _iid(b, n)} for n, b in enumerate(blocks or []) if b.get("id") or "text" in b or b.get("file")), key=lambda b: (float(b.get("order") or 0), b["id"])):
         if b.get("kind") != "assembly":
             out.append({**b, "fill": {**fill, **(b.get("fill") or {})}})
             continue
@@ -155,21 +189,21 @@ def expand(lib, blocks, fill: dict = None, inside: tuple = ()) -> list:
         out += expand(lib, inner, {**(a.get("fill") or {}), **fill, **(b.get("fill") or {})}, (*inside, b["id"]))
     return out
 
-def arrange(lib, blocks, standing: str, messages: list, fill: dict = None) -> tuple:
-    """(standing, messages, known) with context blocks placed by their level: [{"kind": prompt | context | skill | assembly, "id", "level": one of LEVELS, "order": a number within the level, "fill": values for {{keys}}}]. Assemblies are opened first (expand); fill: the caller's values for {{keys}}. The same block may be system-level in one set and latest-level in another. known: [{"kind", "id", "name", "about", "text"}] for the model to read on asking (read whole, keys filled). A block the library does not hold stops the work: an instruction is never left out silently."""
+def arrange(lib, blocks, standing: str, messages: list, fill: dict = None, owner: str = "") -> tuple:
+    """(standing, messages, known) with context blocks placed by their level (supports library objects, inline text, and live file-backed blocks in _users/<owner>/ or _common/)."""
     blocks = sorted(expand(lib, blocks, fill), key=lambda b: float(b.get("order") or 0))
-    if missing := [f"""{b.get("kind", "context")} {b["id"]}""" for b in blocks if "text" not in b and not lib.has(b.get("kind", "context"), b["id"])]: raise ValueError(f"""the library holds no {", ".join(missing)}""")
-    text = lambda lv: "\n\n".join(filled(_text(lib, b), b.get("fill") or {}) for b in blocks if b.get("level", "system") == lv)
+    if missing := [f"""{b.get("kind", "context")} {b["id"]}""" for b in blocks if "text" not in b and not b.get("file") and not lib.has(b.get("kind", "context"), b["id"])]: raise ValueError(f"""the library holds no {", ".join(missing)}""")
+    text = lambda lv: "\n\n".join(filled(_text(lib, b, owner), b.get("fill") or {}) for b in blocks if b.get("level", "system") == lv)
     first, last = next((i for i, m in enumerate(messages) if m.get("role") == "user"), None), next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), None)
     msgs = [dict(m) for m in messages]
     for i, lv in ((first, "start"), (last, "latest")):
         if i is not None and (t := text(lv)): msgs[i]["content"] = f"""{t}\n\n{msgs[i]["content"]}"""
-    known = [{"kind": b.get("kind", "context"), "id": b["id"], "name": (o := b if "text" in b else lib.get(b.get("kind", "context"), b["id"])).get("name") or b["id"], "about": o.get("about", ""), "text": filled(_text(lib, b), b.get("fill") or {})} for b in blocks if b.get("level") == "known"]   # read whole when asked, its {{keys}} filled
+    known = [{"kind": b.get("kind", "context"), "id": b["id"], "name": (o := b if ("text" in b or b.get("file")) else lib.get(b.get("kind", "context"), b["id"])).get("name") or b.get("file") or b["id"], "about": o.get("about", ""), "text": filled(_text(lib, b, owner), b.get("fill") or {})} for b in blocks if b.get("level") == "known"]   # read whole when asked, its {{keys}} filled
     return "\n\n".join(x for x in (standing, text("system")) if x), msgs, known
 
 async def blocks(config: dict, inputs: dict, ctx) -> dict:
     """Context blocks placed by their level (arrange): config {"blocks": template (the list), "fill": template (values for {{keys}}), "standing": input name, "talk": input name, "give": {"standing", "talk", "known"}: names}. No blocks: the standing instructions and the talk as they came."""
-    st, talk, known = arrange(ctx.director.aviary.lib, P.render(config.get("blocks"), inputs) or [], str(inputs.get(config["standing"]) or ""), list(inputs.get(config["talk"]) or []), P.render(config.get("fill"), inputs) or {})
+    st, talk, known = arrange(ctx.director.aviary.lib, P.render(config.get("blocks"), inputs) or [], str(inputs.get(config["standing"]) or ""), list(inputs.get(config["talk"]) or []), P.render(config.get("fill"), inputs) or {}, owner=str(ctx.run.meta.get("owner") or ""))
     g = config.get("give") or {}
     return {g.get("standing", "standing"): st, g.get("talk", "talk"): talk, g.get("known", "known"): known}
 
@@ -480,3 +514,4 @@ async def turns(config: dict, inputs: dict, ctx) -> dict:
 
 TYPES = {**{f.__name__: f for f in poses.STEPS}, "turns": turns, "draw": draw, "json_read": json_read, "carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "blocks": blocks, "lib_get": lib_get, "lib_put": lib_put, "kept_encoding": kept, "lib_note": lib_note, "file_uri": file_uri}   # "agent" is agent_loop.agent, added by Aviary (it imports this file)
 for _f in (*poses.STEPS, capability, describe, fill, digest, shape, expr, regex, chunk, file_read, file_list, texts, blocks, lib_get, kept, file_uri, json_read, draw): _f.warm = True   # run in a warm run as in any other (director.py): they only read, or warm instead of working (capability)
+
