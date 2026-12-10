@@ -11,8 +11,27 @@ class Unreachable(ProviderError): """Nothing answered at its address: off, aslee
 DOWN: dict = {}   # provider id -> (time, why, wait s): ones that did not answer; asked again only after wait, which doubles while it stays silent (DOWN_S up to DOWN_MAX_S), so an asleep or far-away machine does not slow every page and placement
 DOWN_S, DOWN_MAX_S = 20.0, 300.0
 READ_IDLE_S = 1800.0   # a translated server's longest silence during work, unless its provider ("read_timeout_s") or translator says otherwise
+ROUTES: dict = {}   # provider id -> ordered list of known route URLs (ranked by measured performance in resources.py, never by device kind)
 
 TRY_ANYWAY = contextvars.ContextVar("try_anyway", default=False)   # set by a question asked in the background (seen.py), which holds up nothing and so tries a machine marked down as well: that is how one back up is noticed
+
+def set_routes(pid: str, urls: list):
+    """Sets the ordered list of known route URLs for provider `pid` (derived from measured route parameter space)."""
+    clean = [str(u).rstrip("/") for u in dict.fromkeys(urls or []) if str(u or "").strip()]
+    if clean: ROUTES[pid] = clean
+    else: ROUTES.pop(pid, None)
+
+def route_urls(p: dict) -> list:
+    """Ordered list of known route URLs for `p`: live measured route order first, then persisted `p['routes']`, then `p['url']`."""
+    pid = p.get("id", "")
+    raw = [*(ROUTES.get(pid) or []), *(p.get("routes") or []), p.get("url") or ""]
+    return [u for u in dict.fromkeys(str(x).rstrip("/") for x in raw if str(x or "").strip())]
+
+def _promote_route(pid: str, good_url: str):
+    """Moves a responsive failover route to the front of ROUTES[pid] so subsequent calls do not re-hit a dead route."""
+    cur = ROUTES.get(pid)
+    if cur and good_url in cur and cur[0] != good_url:
+        ROUTES[pid] = [good_url, *(u for u in cur if u != good_url)]
 
 def _client(p: dict, read=60.0, write=60.0) -> httpx.AsyncClient:
     """A client for one provider: connecting may take CONNECT_S, the answer as long as the work needs (read None: no limit). One that did not connect is not tried again until its wait has passed (forget(p) to try now), except by a question asked in the background (TRY_ANYWAY); one that answers again is no longer marked down."""
@@ -25,16 +44,18 @@ SLOW_S = 2.0   # a machine slower than this to answer a short question is named 
 def _slow(p: dict, what: str, t0: float):
     if (dt := time.monotonic() - t0) > SLOW_S: print(f"""[aviary] {p.get("name") or p["id"]} took {dt:.1f} s to answer {what}""", flush=True)
 
-def forget(pid: str = ""):
+def forget(pid = ""):
     """Tries a provider (every one, with no id) again on the next call, whatever its wait: after it was woken, or when a person asks the machines again."""
-    DOWN.pop(pid, None) if pid else DOWN.clear()
+    key = pid["id"] if isinstance(pid, dict) else str(pid or "")
+    DOWN.pop(key, None) if key else DOWN.clear()
 
-def _lost(p: dict, e: Exception, what: str):
+def _lost(p: dict, e: Exception, what: str, url: str = ""):
     """A failed request said as it was: not answering at all (marked down for DOWN_S, Unreachable), or lost on the way (ProviderError)."""
+    u = url or p.get("url") or ""
     if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
-        DOWN[p["id"]] = (time.monotonic(), f"""{p.get("name") or p["id"]} ({p["url"]}) is not answering: {type(e).__name__}: {e}""", min(DOWN_MAX_S, DOWN[p["id"]][2] * 2) if p["id"] in DOWN else DOWN_S)
+        DOWN[p["id"]] = (time.monotonic(), f"""{p.get("name") or p["id"]} ({u}) is not answering: {type(e).__name__}: {e}""", min(DOWN_MAX_S, DOWN[p["id"]][2] * 2) if p["id"] in DOWN else DOWN_S)
         raise Unreachable(DOWN[p["id"]][1])
-    _fail(p, f"""{what} ({p["url"]}): {type(e).__name__}: {e}""")
+    _fail(p, f"""{what} ({u}): {type(e).__name__}: {e}""")
 
 # --- Translators: a provider that does not speak the contract ("speaks": <translator id> in its record) is asked through a translator, which is data (library kind "translator"): where each verb is asked, how a request becomes its body, which parts of its answer are the contract's. What such a provider cannot answer (memory, modules, plans) is said to be unknown, never guessed. ---
 
@@ -59,12 +80,24 @@ def _fill(node, req: dict):
 _GONE = object()
 
 async def _foreign(p: dict, method: str, path: str, body=None, timeout=60.0):
-    try:
-        t0 = time.monotonic()
-        async with _client(p, timeout, timeout) as c: r = await c.request(method, p["url"] + path, headers=_head(p), json=body)
-        _slow(p, f"{method} {path}", t0)
-        DOWN.pop(p["id"], None)
-    except httpx.HTTPError as e: _lost(p, e, "cannot be reached")
+    urls = route_urls(p)
+    last_e, last_u = None, urls[0] if urls else p.get("url", "")
+    for u in urls:
+        last_u = u
+        try:
+            t0 = time.monotonic()
+            async with _client(p, timeout, timeout) as c: r = await c.request(method, u + path, headers=_head(p), json=body)
+            _slow(p, f"{method} {path}", t0)
+            DOWN.pop(p["id"], None)
+            _promote_route(p["id"], u)
+            break
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            last_e = e
+            continue
+        except httpx.HTTPError as e:
+            _lost(p, e, "cannot be reached", u)
+    else:
+        _lost(p, last_e or httpx.ConnectError("no routes"), "cannot be reached", last_u)
     if r.status_code != 200: _fail(p, f"{method} {path} answered {r.status_code}: {r.text}")
     return r.json() if r.content.strip() else {}   # some servers answer an act with 200 and nothing (Ollama's delete)
 
@@ -99,17 +132,29 @@ async def _tr_assets(p: dict, tr: dict, capability: str) -> list:
 
 async def fetch(p: dict, location: str, path: str) -> bytes:
     """A file from a provider's own locations (GET /files/<location>/<path>), whole."""
-    try:
-        async with _client(p, 600.0, 30.0) as c: r = await c.get(f"""{p["url"]}/files/{location}/{path}""", headers=_head(p))
-    except httpx.HTTPError as e: _lost(p, e, f"lost fetching {location}/{path}")
+    urls, last_e, last_u = route_urls(p), None, p.get("url", "")
+    for u in urls:
+        last_u = u
+        try:
+            async with _client(p, 600.0, 30.0) as c: r = await c.get(f"{u}/files/{location}/{path}", headers=_head(p))
+            DOWN.pop(p["id"], None); _promote_route(p["id"], u); break
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e: last_e = e; continue
+        except httpx.HTTPError as e: _lost(p, e, f"lost fetching {location}/{path}", u)
+    else: _lost(p, last_e or httpx.ConnectError("no routes"), f"lost fetching {location}/{path}", last_u)
     if r.status_code != 200: _fail(p, f"""{location}/{path} answered {r.status_code}: {r.text}""")
     return r.content
 
 async def put(p: dict, location: str, path: str, data: bytes, overwrite: bool = False) -> dict:
     """A file written into a provider's own locations (PUT /files/<location>/<path>). A name already taken is refused unless overwrite."""
-    try:
-        async with _client(p, 600.0, 600.0) as c: r = await c.put(f"""{p["url"]}/files/{location}/{path}""" + ("?overwrite=1" if overwrite else ""), content=data, headers=_head(p))
-    except httpx.HTTPError as e: _lost(p, e, f"lost writing {location}/{path}")
+    urls, last_e, last_u = route_urls(p), None, p.get("url", "")
+    for u in urls:
+        last_u = u
+        try:
+            async with _client(p, 600.0, 600.0) as c: r = await c.put(f"{u}/files/{location}/{path}" + ("?overwrite=1" if overwrite else ""), content=data, headers=_head(p))
+            DOWN.pop(p["id"], None); _promote_route(p["id"], u); break
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e: last_e = e; continue
+        except httpx.HTTPError as e: _lost(p, e, f"lost writing {location}/{path}", u)
+    else: _lost(p, last_e or httpx.ConnectError("no routes"), f"lost writing {location}/{path}", last_u)
     if r.status_code != 200: _fail(p, f"""writing {location}/{path} answered {r.status_code}: {r.text}""")
     return r.json()
 
@@ -130,12 +175,17 @@ async def ask(p: dict, verb: str, query: str = "", body: dict = None, timeout: f
         if verb == "assets": return {"models": await _tr_assets(p, tr, query.partition("capability=")[2])}
         if verb == "state" and tr.get("state"): return {"loaded": [{k: _dig(x, path) for k, path in tr["state"]["fields"].items()} for x in _dig(await _foreign(p, "GET", tr["state"]["path"], timeout=timeout), tr["state"]["list"]) or []]}   # what the server holds loaded, in its own words mapped by the translator ("state": {"path", "list", "fields": {name: dotted path}})
         _fail(p, f"""it speaks {p["speaks"]}, which has no {verb}: that is not known for this provider""")
-    try:
-        t0 = time.monotonic()
-        async with _client(p, timeout, timeout) as c: r = await (c.post(f"""{p["url"]}/plan""", headers=_head(p), json=body) if verb == "plan" else c.get(f"""{p["url"]}{VERBS[verb]}{query}""", headers=_head(p)))
-        _slow(p, verb, t0)
-    except httpx.HTTPError as e: _lost(p, e, "cannot be reached")
-    DOWN.pop(p["id"], None)
+    urls, last_e, last_u = route_urls(p), None, p.get("url", "")
+    for u in urls:
+        last_u = u
+        try:
+            t0 = time.monotonic()
+            async with _client(p, timeout, timeout) as c: r = await (c.post(f"{u}/plan", headers=_head(p), json=body) if verb == "plan" else c.get(f"{u}{VERBS[verb]}{query}", headers=_head(p)))
+            _slow(p, verb, t0)
+            DOWN.pop(p["id"], None); _promote_route(p["id"], u); break
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e: last_e = e; continue
+        except httpx.HTTPError as e: _lost(p, e, "cannot be reached", u)
+    else: _lost(p, last_e or httpx.ConnectError("no routes"), "cannot be reached", last_u)
     if r.status_code != 200: raise ProviderError(f"""{p.get("name") or p["id"]} answered {verb} with {r.status_code}: {r.text}""")
     return r.json()
 
@@ -145,9 +195,15 @@ async def manage(p: dict, method: str, kind: str = "", name: str = "", body: dic
     """The things a manager makes at a provider, by kind (a knowledge group, ...): GET with no kind = the kinds and what one of each is made of; GET kind = the ones there; PUT kind/name = make or change; DELETE kind/name (query "?confirm=1", "&data=1") = remove."""
     if p.get("speaks"): _fail(p, f"""it speaks {p["speaks"]}: nothing can be made there from here""")
     path = "/assets/" + (f"{kind}/{name}" if name else kind or "kinds") + query
-    try:
-        async with _client(p, 120.0, 30.0) as c: r = await c.request(method, f"""{p["url"]}{path}""", headers=_head(p), json=body)
-    except httpx.HTTPError as e: _lost(p, e, "cannot be reached")
+    urls, last_e, last_u = route_urls(p), None, p.get("url", "")
+    for u in urls:
+        last_u = u
+        try:
+            async with _client(p, 120.0, 30.0) as c: r = await c.request(method, f"{u}{path}", headers=_head(p), json=body)
+            DOWN.pop(p["id"], None); _promote_route(p["id"], u); break
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e: last_e = e; continue
+        except httpx.HTTPError as e: _lost(p, e, "cannot be reached", u)
+    else: _lost(p, last_e or httpx.ConnectError("no routes"), "cannot be reached", last_u)
     if r.status_code != 200: _fail(p, f"""{method} {path} answered {r.status_code}: {r.text}""")
     return r.json()
 
@@ -177,25 +233,33 @@ async def run(p: dict, capability: str, body: dict, rid: str = "", on_event=None
     """Does the work while the caller waits and gathers its events: {"text", "thinking", "tool_calls", "result", "usage", "reason", "job"}. on_event sees each event as it comes. If the caller goes away, the provider drops the work."""
     out, body = {"text": "", "thinking": "", "tool_calls": [], "result": None, "usage": {}, "reason": "", "job": ""}, _defaults(p, body)
     if tr := _tr(p): return await _tr_run(p, tr, capability, body, out, on_event)
-    try:
-        async with _client(p, HEARD_S, 60.0) as c:
-            async with c.stream("POST", f"""{p["url"]}/run/{capability}?shape=events""", headers={**_head(p), **({"X-Request-Id": rid} if rid else {})}, json=body) as r:
-                if r.status_code != 200: _fail(p, f"""refused {capability} with {r.status_code}: {(await r.aread()).decode(errors="replace")}""")
-                async for line in r.aiter_lines():
-                    if not line.strip(): continue
-                    ev = json.loads(line)
-                    if on_event: on_event(ev)
-                    t = ev.get("type")
-                    if t in ("text", "thinking"): out[t] += ev["text"]
-                    elif t == "tool_calls": out["tool_calls"] += ev["calls"]
-                    elif t == "result": out["result"] = ev["data"]
-                    elif t == "usage": out["usage"].update({k: v for k, v in ev.items() if k != "type"})
-                    elif t == "job": out["job"] = ev.get("id", "")
-                    elif t == "done": out["reason"] = ev.get("reason", "")
-                    elif t == "error": _fail(p, f"""{capability}: {ev.get("message")}""")
-    except httpx.ReadTimeout: _fail(p, f"""lost during {capability}: no sign from it for {HEARD_S:.0f} s (it says every 15 s that work is going on); the machine or the way to it went away""")
-    except httpx.HTTPError as e: _lost(p, e, f"lost during {capability}")
-    return out
+    urls, last_e, last_u = route_urls(p), None, p.get("url", "")
+    for u in urls:
+        last_u = u
+        try:
+            async with _client(p, HEARD_S, 60.0) as c:
+                async with c.stream("POST", f"{u}/run/{capability}?shape=events", headers={**_head(p), **({"X-Request-Id": rid} if rid else {})}, json=body) as r:
+                    DOWN.pop(p["id"], None); _promote_route(p["id"], u)
+                    if r.status_code != 200: _fail(p, f"""refused {capability} with {r.status_code}: {(await r.aread()).decode(errors="replace")}""")
+                    async for line in r.aiter_lines():
+                        if not line.strip(): continue
+                        ev = json.loads(line)
+                        if on_event: on_event(ev)
+                        t = ev.get("type")
+                        if t in ("text", "thinking"): out[t] += ev["text"]
+                        elif t == "tool_calls": out["tool_calls"] += ev["calls"]
+                        elif t == "result": out["result"] = ev["data"]
+                        elif t == "usage": out["usage"].update({k: v for k, v in ev.items() if k != "type"})
+                        elif t == "job": out["job"] = ev.get("id", "")
+                        elif t == "done": out["reason"] = ev.get("reason", "")
+                        elif t == "error": _fail(p, f"""{capability}: {ev.get("message")}""")
+            return out
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            last_e = e
+            continue
+        except httpx.ReadTimeout: _fail(p, f"""lost during {capability}: no sign from it for {HEARD_S:.0f} s (it says every 15 s that work is going on); the machine or the way to it went away""")
+        except httpx.HTTPError as e: _lost(p, e, f"lost during {capability}", u)
+    _lost(p, last_e or httpx.ConnectError("no routes"), f"lost during {capability}", last_u)
 
 async def _tr_run(p: dict, tr: dict, capability: str, body: dict, out: dict, on_event) -> dict:
     """The work through a translator: {"method" (POST; GET sends no body), "path" ({name} parts filled from the request, quoted), "body", "stream": "ndjson" (a line per piece) | absent (one answer), "text", "thinking", "tool_calls", "usage": {contract name: part}, "result": part ("" the whole answer), "done": the part that is true on the last line}."""

@@ -42,12 +42,20 @@ def node_state(doc: dict) -> dict:
     ram_avail = float(bgt.get("ram_avail_gb") if bgt.get("ram_avail_gb") is not None else now.get("ram_avail_gb") or 0.0)
     reserve = float(bgt.get("reserve_gb") or 2.5)
 
-    # GPU ceiling: on integrated APUs VRAM + GTT share system RAM; on discrete GPUs VRAM is separate.
+    # GPU ceiling: prefer Magpie's empirically probed driver heap (llama-server --list-devices) when reported,
+    # falling back to sysfs VRAM/GTT. Derive `integrated` empirically when GTT >> VRAM as well as from flag.
     gpus = [g for g in (hw.get("gpus") or []) if isinstance(g, dict)]
-    integrated = any(g.get("integrated") for g in gpus)
     vram_gb = sum(float(g.get("vram_gb") or 0.0) for g in gpus)
     gtt_gb = sum(float(g.get("gtt_gb") or 0.0) for g in gpus)
-    gpu_total = min(vram_gb + gtt_gb, max(0.0, ram_total - reserve)) if integrated else vram_gb
+    integrated = any(g.get("integrated") for g in gpus) or (gtt_gb > max(vram_gb * 2.0, 4.0) and gtt_gb >= ram_total * 0.4)
+    llama_ad = (doc.get("adapters") or {}).get("llama") or {}
+    probed_gpu = float(llama_ad.get("probed_gpu_gb") or 0.0)
+    if probed_gpu > 0:
+        gpu_total = min(probed_gpu, max(0.0, ram_total - reserve + vram_gb)) if integrated else probed_gpu
+    else:
+        gpu_total = min(vram_gb + gtt_gb, max(0.0, ram_total - reserve + vram_gb)) if integrated else vram_gb
+    feats = llama_ad.get("features") or {}
+    speed_doc = doc.get("speed") or {}
 
     # Classify current memory holders into idle-stoppable, busy-waitable, and kept/focused
     svc_by_name = {s.get("name"): s for s in svcs}
@@ -97,31 +105,44 @@ def node_state(doc: dict) -> dict:
         "kept_names": kept_names,
         "running_models": running_models,
         "active_modules": active_mods,
+        "features": feats,
+        "mem_gb_s": float(speed_doc.get("mem_gb_s") or 0.0),
+        "disk_gb_s": float(speed_doc.get("disk_read_gb_s") or 0.0),
+        "probed_gpu_gb": round(probed_gpu, 2),
     }
 
 
 def _model_facts(resources, pid: str, model_name: str, asset: dict = None) -> dict:
-    """Combines stored GGUF/config header facts from Aviary.resources with live asset entry from /models."""
+    """Combines stored GGUF header facts, real copy sizes, and empirical measured figures from Aviary.resources with live /models entry."""
     asset = asset or {}
     size = int(asset.get("size") or 0)
-    facts = dict(asset.get("facts") or {})
+    mm_size = int(asset.get("mmproj_size") or 0)
+    facts = dict(asset.get("facts") or asset.get("meta") or {})
+    measured, mid = {}, ""
     if resources is not None:
         try:
             for m in resources.models():
-                if any(cp["grp"] == pid and cp["name"] == model_name for cp in m.get("copies") or []):
-                    size = size or int(m.get("size") or 0)
+                cp = next((c for c in (m.get("copies") or []) if c["grp"] == pid and c["name"] == model_name), None)
+                if cp:
+                    mid = m["id"]
+                    size = size or int(cp.get("size") or m.get("size") or 0)
                     facts = {**(m.get("facts") or {}), **facts}
                     break
+            if mid:
+                measured = (resources.figures(f"{mid}@{pid}") or {}).get(f"{mid}@{pid}") or {}
         except Exception:
             pass
     return {
+        "id": mid,
         "name": model_name,
         "size": size,
         "size_gb": round(size / GB, 2) if size else 0.0,
+        "mmproj_gb": round(mm_size / GB, 2) if mm_size else 0.0,
         "adapter": asset.get("adapter") or "",
         "format": asset.get("format") or "",
         "capabilities": list(asset.get("capabilities") or facts.get("capabilities") or []),
         "facts": facts,
+        "measured": measured,
     }
 
 
@@ -181,12 +202,14 @@ def _solve_vram_ram_split(m: dict, ns: dict, want: dict, cap_ram_gb: float) -> d
     L = int(fx.get("block_count") or 48)
     kvt = float(fx.get("kv_bytes_per_token_f16") or 32768)
     trained = int(fx.get("context_length") or 131072)
-    weights_gb = m["size_gb"] or 4.0
+    weights_gb = (m["size_gb"] or 4.0) + float(m.get("mmproj_gb") or 0.0)
+    kv_ratio = float(((m.get("measured") or {}).get("kv_ratio") or {}).get("best") or 1.0)
 
+    is_decide = (want.get("_capability") == "decide")
     asked_ctx = int(o.get("num_ctx") or want.get("num_ctx") or 0)
-    ctx_each = min(trained, asked_ctx or DEFAULT_CTX_PER_SLOT)
-    asked_slots = int(o.get("parallel") or want.get("parallel") or 0)
-    max_slots = asked_slots if asked_slots > 0 else 8
+    ctx_each = min(trained, asked_ctx or (4096 if is_decide else DEFAULT_CTX_PER_SLOT))
+    asked_slots = int(o.get("parallel") or want.get("parallel") or (1 if is_decide else 0))
+    max_slots = 1 if is_decide else (asked_slots if asked_slots > 0 else 8)
     asked_kv = o.get("kv_cache_type") or want.get("kv_cache_type") or ""
 
     gpu_budget = max(0.0, ns["gpu_total_gb"] * 0.92)
@@ -197,7 +220,7 @@ def _solve_vram_ram_split(m: dict, ns: dict, want: dict, cap_ram_gb: float) -> d
 
     def mem_for(slots: int, kv: str, ng: int):
         ctx_tot = ctx_each * slots
-        kv_gb = (kvt * KV_FACTOR[kv] * ctx_tot) / GB
+        kv_gb = (kvt * KV_FACTOR[kv] * kv_ratio * ctx_tot) / GB
         lay = wl + kv_gb / L
         b = min(ng, L)
         comp = 0.9 + 0.002 * (ctx_tot / 1024.0)
@@ -247,9 +270,11 @@ def _solve_vram_ram_split(m: dict, ns: dict, want: dict, cap_ram_gb: float) -> d
     base_ngl = base1[3]
     chosen_slots, chosen = 1, base1
     if asked_slots > 1:
-        c_req = best_for_slots(asked_slots, kvs)
-        if c_req and c_req[3] >= base_ngl:
-            chosen_slots, chosen = asked_slots, c_req
+        for s in range(asked_slots, 0, -1):
+            c_req = best_for_slots(s, kvs)
+            if c_req and c_req[3] >= base_ngl:
+                chosen_slots, chosen = s, c_req
+                break
     else:
         for s in range(2, max_slots + 1):
             cs = best_for_slots(s, kvs)
@@ -299,9 +324,10 @@ def solve(m: dict, ns: dict, capability: str = "chat", want: dict = None) -> dic
         else:
             # Solve against live reclaimable RAM (with 0.5 GB safety margin) when not alone, so Portal never sends an oversized plan to Magpie
             target_cap = ns["free_if_alone_gb"] if alone else max(1.0, ns["free_if_idle_stopped_gb"] - 0.5)
-            sol = _solve_vram_ram_split(m, ns, want, target_cap)
+            w_cap = {**want, "_capability": capability}
+            sol = _solve_vram_ram_split(m, ns, w_cap, target_cap)
             if not sol.get("fits_cap", True) and not alone and ns["free_if_alone_gb"] > target_cap:
-                sol = _solve_vram_ram_split(m, ns, want, ns["free_if_alone_gb"])
+                sol = _solve_vram_ram_split(m, ns, w_cap, ns["free_if_alone_gb"])
     else:
         need = round(max(0.5, m["size_gb"] * 1.2), 2)
         sol = {
@@ -383,3 +409,85 @@ async def evaluate_node(p: dict, assets: list, resources=None) -> list:
         cap = (a.get("capabilities") or ["chat"])[0]
         out.append((a, solve(m, ns, cap, {}), solve(m, ns, cap, {"_empty": True}), ""))
     return out
+
+
+def envelope(m: dict, ns: dict, min_ctx: int = 32768, min_streams: int = 3, kv_types: tuple = ("q8_0", "f16"), alone: bool = True) -> dict:
+    """Canonical Portal-side Operating Envelope mapper over the exact same physics + empirical figures as solve()."""
+    fx = m.get("facts") or {}
+    L = int(fx.get("block_count") or 48)
+    kvt = float(fx.get("kv_bytes_per_token_f16") or 32768)
+    trained = int(fx.get("context_length") or 131072)
+    weights_gb = (m.get("size_gb") or 4.0) + float(m.get("mmproj_gb") or 0.0)
+    kv_ratio = float(((m.get("measured") or {}).get("kv_ratio") or {}).get("best") or 1.0)
+    cap_ram = ns["free_if_alone_gb"] if alone else max(1.0, ns["free_if_idle_stopped_gb"] - 0.5)
+    gpu_budget = max(0.0, ns["gpu_total_gb"] * 0.92)
+    vram_gb = ns["vram_gb"] * 0.92
+    integrated = ns["integrated"]
+    wl = weights_gb / (L + 1)
+    has_kvu = bool((ns.get("features") or {}).get("kv_unified"))
+
+    def max_tot_ctx(kv: str, require_full_gpu: bool = True) -> tuple:
+        target_ng = (L + 1) if (require_full_gpu and gpu_budget > 0) else 0
+        lo, hi, best = 0, min(trained * 8, 1048576), (0, 0, 0.0, 0.0, 0.0)
+        while lo <= hi:
+            mid = ((lo + hi) // 2 // 4096) * 4096
+            if mid < 4096:
+                if lo == 0 and hi >= 4096: mid = 4096
+                else: break
+            kv_gb = (kvt * KV_FACTOR[kv] * kv_ratio * mid) / GB
+            lay = wl + kv_gb / L
+            b = min(target_ng, L)
+            comp = 0.9 + 0.002 * (mid / 1024.0)
+            gpu_gb = (comp if target_ng > 0 else 0.0) + b * lay + (wl if target_ng > L else 0.0)
+            host_gb = 0.5 + (L - b) * lay + (0.0 if target_ng > L else wl)
+            ram_gb = host_gb + max(0.0, gpu_gb - vram_gb) if integrated else host_gb
+            if gpu_gb <= gpu_budget and ram_gb <= cap_ram:
+                best = (mid, min(target_ng, L), round(gpu_gb, 2), round(ram_gb, 2), round(kv_gb, 2))
+                lo = mid + 4096
+            else:
+                hi = mid - 4096
+        return best
+
+    pool_by_kv = {}
+    for kv in kv_types:
+        res_gpu = max_tot_ctx(kv, require_full_gpu=True)
+        pool_by_kv[kv] = res_gpu if res_gpu[0] > 0 else max_tot_ctx(kv, require_full_gpu=False)
+
+    q8_tot, q8_ngl, q8_gpu, q8_ram, q8_kv_gb = pool_by_kv.get("q8_0") or (0, 0, 0.0, 0.0, 0.0)
+    f16_tot = (pool_by_kv.get("f16") or (0,))[0]
+    floor4k = lambda x: max(0, (int(x) // 4096) * 4096)
+    max_streams = max(1, q8_tot // max(1, min_ctx)) if q8_tot else 0
+    pts = sorted({min_streams, 4, 6, 8, max(min_streams, min(12, max_streams))})
+    rows = []
+    for n in pts:
+        if n < 1: continue
+        per_q8 = floor4k(q8_tot // n)
+        per_f16 = floor4k(f16_tot // n)
+        u_task = floor4k(max(0, q8_tot - 8192 - min_ctx)) if (has_kvu and n >= 3) else 0
+        rows.append({
+            "slots": n, "per_q8": per_q8, "per_f16": per_f16,
+            "pool_q8": q8_tot, "ngl": q8_ngl, "of_layers": L,
+            "meets_floor": per_q8 >= min_ctx, "unified_task_max": u_task,
+        })
+    rec = next((r for r in rows if r["slots"] == max(4, min_streams) and r["meets_floor"]), None) or next((r for r in rows if r["meets_floor"]), rows[0] if rows else None)
+    return {
+        "model": m["name"], "weights_gb": round(weights_gb, 2), "layers": L, "kv_b_f16": int(kvt), "kv_ratio": kv_ratio,
+        "ram_total_gb": ns["ram_total_gb"], "cap_ram_gb": round(cap_ram, 2), "gpu_budget_gb": round(gpu_budget, 2),
+        "kv_room_gb": q8_kv_gb, "pool_q8": q8_tot, "pool_f16": f16_tot, "ngl_max": q8_ngl,
+        "max_streams_at_floor": max_streams, "has_kvu": has_kvu, "mem_gb_s": ns.get("mem_gb_s", 0.0), "disk_gb_s": ns.get("disk_gb_s", 0.0),
+        "rows": rows, "recommended": rec,
+    }
+
+
+async def envelope_for(p: dict, model_name: str, resources=None, min_ctx: int = 32768, min_streams: int = 3, asset: dict = None) -> dict:
+    """Fetches fresh GET /node + empirical resources.db figures and computes the canonical Operating Envelope for (p, model_name)."""
+    doc = await node_snapshot(p, fresh=True)
+    ns = node_state(doc)
+    if asset is None and not p.get("speaks"):
+        try:
+            ms = await providers.assets(p, "chat")
+            asset = next((x for x in ms if x.get("name") == model_name), None)
+        except Exception:
+            asset = None
+    m = _model_facts(resources, p["id"], model_name, asset)
+    return {**envelope(m, ns, min_ctx=min_ctx, min_streams=min_streams), "provider": p["id"], "provider_name": p.get("name") or p["id"]}

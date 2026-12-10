@@ -7,7 +7,7 @@ One SQLite file (resources.db beside the library):
   figures(subject, key, stated, measured, n, unit, source, t)   one figure of a part, a model, or a model on a group ("<model>@<group>": decode_tps, prefill_tps, ttft_s, first_s, ram_gb_loaded, gpu_gb_loaded): stated is the label or a value computed from labels (a first guess); measured is the running mean of tests, n how many; confidence = n / (n + 2)
 Sync rebuilds groups, parts, models and copies from what the providers report; figures are kept and only added to. Nothing here decides placement: the planner and Asio read it.
 estimate(): a figure not measured on one group, guessed from what was measured elsewhere (decode speed from the group's measured memory rate per byte of the model), marked as an estimate."""
-import re, json, time, sqlite3, asyncio, ipaddress, urllib.parse
+import re, json, math, time, sqlite3, asyncio, ipaddress, urllib.parse, httpx
 from urllib.parse import quote
 from pathlib import Path
 from . import providers
@@ -414,3 +414,169 @@ class Resources:
             except providers.ProviderError as e: out[name] = {"error": str(e)}
             note(f"{name} tested")
         return out
+
+    # --- Parameter-Space Route Mapping & Optimization (Order of Known Routes, Zero Device-Kind Bias) ---
+
+    def _route_score(self, r: dict, objective: str = "balanced") -> float:
+        """Scores one reachable candidate route purely from measured performance (never by device kind/name)."""
+        if not r.get("reachable"): return -1.0
+        to_mb, fr_mb = r.get("to_mb_s"), r.get("from_mb_s")
+        meas_mb = min(to_mb, fr_mb) if (to_mb and fr_mb) else (to_mb or fr_mb or 0.0)
+        eff_mb = meas_mb if meas_mb > 0 else (float(r.get("negotiated_mbit") or 0) / 8.0)
+        rtt = max(0.05, float(r.get("rtt_ms") or 50.0))
+        drop_pen = min(0.25, math.log1p(int(r.get("errors_drops") or 0)) * 0.01)
+        if objective == "throughput":
+            return eff_mb * (1.0 - drop_pen) - (rtt * 0.001)
+        if objective == "latency":
+            return (1000.0 / (1.0 + rtt)) * (1.0 - drop_pen) + math.log1p(eff_mb) * 0.5
+        return (math.log1p(eff_mb) * 10.0) + (20.0 / (1.0 + rtt)) - (drop_pen * 10.0)
+
+    def rank_routes(self, routes: list, objective: str = "balanced") -> list:
+        """Returns candidate routes sorted purely by empirical parameter-space score (reachable first, highest score first)."""
+        return sorted(routes, key=lambda r: (bool(r.get("reachable")), self._route_score(r, objective), float(r.get("negotiated_mbit") or 0)), reverse=True)
+
+    async def _probe_route(self, base_p: dict, url: str, measure_bw: bool = False, mb: int = 4) -> dict:
+        """Directly measures one candidate URL: reachability, median RTT (3 probes), and optional real vault MB/s throughput."""
+        hdrs = {"Authorization": f"""Bearer {base_p["key"]}"""} if base_p.get("key") else {}
+        rtts = []
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=1.2, read=3.0, write=3.0, pool=1.2), trust_env=False) as c:
+                for _ in range(3):
+                    t0 = time.perf_counter()
+                    r = await c.get(url.rstrip("/") + "/health", headers=hdrs)
+                    if r.status_code != 200: return {"reachable": False}
+                    rtts.append((time.perf_counter() - t0) * 1000.0)
+        except Exception:
+            return {"reachable": False}
+        out = {"reachable": True, "rtt_ms": round(sorted(rtts)[len(rtts) // 2], 2)}
+        if measure_bw and mb > 0:
+            try:
+                data = bytes(range(256)) * (mb * 4096)
+                rel = f"_characterize/route_{abs(hash(url)) % 100000}.bin"
+                t0 = time.perf_counter()
+                async with httpx.AsyncClient(timeout=httpx.Timeout(connect=1.5, read=30.0, write=30.0, pool=1.5), trust_env=False) as c:
+                    rw = await c.put(f"{url.rstrip('/')}/files/vault/{rel}?overwrite=1", content=data, headers=hdrs)
+                    up = mb / max(time.perf_counter() - t0, 1e-4) if rw.status_code == 200 else 0.0
+                    t1 = time.perf_counter()
+                    rr = await c.get(f"{url.rstrip('/')}/files/vault/{rel}", headers=hdrs)
+                    dn = mb / max(time.perf_counter() - t1, 1e-4) if rr.status_code == 200 else 0.0
+                if up > 0: out["to_mb_s"] = round(up, 2)
+                if dn > 0: out["from_mb_s"] = round(dn, 2)
+            except Exception:
+                pass
+        return out
+
+    async def map_portal_routes(self, provider_ids: list = None, measure_bw: bool = True, mb: int = 4, objective: str = "balanced", apply_live: bool = True) -> dict:
+        """Builds the complete empirical route parameter space from Portal Server to every Magpie node.
+        Inspects ALL interfaces (stated supported_max + negotiated speed) and measures ALL candidate routes
+        in parallel without device-kind ordering, stores stated & measured figures in resources.db, and
+        returns the performance-ordered list of known routes plus any stated-vs-actual hardware deficits."""
+        ps = [p for p in self.lib.list("provider") if not p.get("speaks") and (not provider_ids or p["id"] in provider_ids)]
+        all_nodes, by_provider, deficits, fails = {}, {}, [], []
+        for p in ps:
+            pid, pn, cur_url = p["id"], p.get("name") or p["id"], str(p.get("url") or "").rstrip("/")
+            try:
+                doc = await providers.machine(p, "GET", "/node", timeout=10.0)
+                all_nodes[pid] = doc
+            except Exception as e:
+                fails.append({"pid": pid, "name": pn, "url": cur_url, "error": str(e)})
+                continue
+            sp_url = urllib.parse.urlsplit(cur_url)
+            scheme, port = sp_url.scheme or "http", sp_url.port or (443 if sp_url.scheme == "https" else 80)
+            net = doc.get("net")
+            ifaces = net if isinstance(net, list) else ((net or {}).get("interfaces") or (net or {}).get("ifaces") or [])
+            cands, seen_urls = [], set()
+            for x in ifaces:
+                nm = str(x.get("name") or "?")
+                if x.get("state") == "down": continue
+                neg = int(x.get("speed_mbit") or x.get("speed_mbps") or 0)
+                supp = int(x.get("supported_max") or neg or 0)
+                part = int(x.get("partner_max") or 0)
+                errs = sum(int(x.get(k) or 0) for k in ("rx_errors", "tx_errors", "rx_dropped", "tx_dropped"))
+                for a in (x.get("addrs") or []):
+                    ip = str(a).split("/")[0].strip()
+                    if not ip: continue
+                    u = f"{scheme}://{ip}:{port}"
+                    if u in seen_urls: continue
+                    seen_urls.add(u)
+                    cands.append({
+                        "iface": nm, "kind": str(x.get("kind") or "other"), "ip": ip, "url": u,
+                        "stated_mbit": supp, "negotiated_mbit": neg, "partner_mbit": part,
+                        "default_route": bool(x.get("default_route")), "errors_drops": errs,
+                        "nm_profile": x.get("nm_profile") or "", "nm_profile_speed": x.get("nm_profile_speed") or "",
+                        "autoneg": x.get("autoneg") or "", "eee": x.get("eee") or "",
+                    })
+            if cur_url and cur_url not in seen_urls:
+                cands.append({"iface": "configured", "kind": "configured", "ip": sp_url.hostname or "", "url": cur_url, "stated_mbit": 0, "negotiated_mbit": 0, "partner_mbit": 0, "default_route": False, "errors_drops": 0, "nm_profile": "", "nm_profile_speed": "", "autoneg": "", "eee": ""})
+
+            probes = await asyncio.gather(*(self._probe_route(p, c["url"], measure_bw=measure_bw, mb=mb) for c in cands))
+            measured_routes = []
+            for c, prb in zip(cands, probes):
+                row = {**c, **prb}
+                row["score"] = round(self._route_score(row, objective), 3)
+                measured_routes.append(row)
+                rid_key = f"""{PORTAL}~{pid}@{c["iface"]}-{c["ip"]}"""
+                with self._db() as db:
+                    self._put(db, "parts", {"id": rid_key, "grp": PORTAL, "kind": "route", "name": f"""{pn} {c["iface"]} ({c["ip"]})""", "attrs": row})
+                if c["stated_mbit"]: self.state(rid_key, "stated_mb_s", round(c["stated_mbit"] / 8.0, 2), "MB/s", "hardware capability")
+                if c["negotiated_mbit"]: self.state(rid_key, "negotiated_mb_s", round(c["negotiated_mbit"] / 8.0, 2), "MB/s", "driver link")
+                if prb.get("reachable"):
+                    self.measure(rid_key, "rtt_ms", prb["rtt_ms"], "ms", "route probe")
+                    if prb.get("to_mb_s"): self.measure(rid_key, "to_mb_s", prb["to_mb_s"], "MB/s", "route probe")
+                    if prb.get("from_mb_s"): self.measure(rid_key, "from_mb_s", prb["from_mb_s"], "MB/s", "route probe")
+
+            ordered = self.rank_routes(measured_routes, objective=objective)
+            ordered_urls = [r["url"] for r in ordered if r.get("reachable")]
+            if apply_live and ordered_urls:
+                providers.set_routes(pid, ordered_urls)
+            best = ordered[0] if (ordered and ordered[0].get("reachable")) else None
+            best_eff_mb = (min(best.get("to_mb_s") or 0, best.get("from_mb_s") or 0) or (best.get("to_mb_s") or best.get("from_mb_s") or (float(best.get("negotiated_mbit") or 0) / 8.0))) if best else 0.0
+
+            for r in measured_routes:
+                if r["stated_mbit"] >= 1000 and 0 < r["negotiated_mbit"] < r["stated_mbit"] * 0.5:
+                    bypassed = bool(best and best["url"] != r["url"] and best_eff_mb >= 50.0)
+                    cause = "partner/cable advertised cap" if (r["partner_mbit"] and r["partner_mbit"] <= r["negotiated_mbit"]) else ("NM profile cap" if r["nm_profile_speed"] else "negotiation/driver")
+                    deficits.append({
+                        "pid": pid, "name": pn, "iface": r["iface"], "ip": r["ip"],
+                        "stated_mbit": r["stated_mbit"], "negotiated_mbit": r["negotiated_mbit"], "partner_mbit": r["partner_mbit"],
+                        "cause": cause, "bypassed": bypassed,
+                        "active_route": f"""{best["iface"]} ({best["url"]})""" if best else cur_url,
+                        "software_fixable": bool(r["nm_profile_speed"] or r["autoneg"] == "off" or str(r["eee"]).startswith("enabled")),
+                        "fix_how": "profile_auto" if r["nm_profile_speed"] else ("eee_off" if str(r["eee"]).startswith("enabled") else "autoneg"),
+                    })
+
+            by_provider[pid] = {
+                "pid": pid, "name": pn, "current_url": cur_url,
+                "ordered_urls": ordered_urls, "best": best,
+                "would_change": bool(ordered_urls and ordered_urls[0] != cur_url),
+                "routes": ordered,
+            }
+        return {"nodes": all_nodes, "providers": by_provider, "deficits": deficits, "fails": fails, "objective": objective}
+
+    def apply_ordered_routes(self, route_map: dict, user: str = "") -> list:
+        """Commits measured ordered route lists into provider records (url = best route, routes = full ordered failover list)."""
+        changed = []
+        for pid, info in (route_map.get("providers") or {}).items():
+            urls = info.get("ordered_urls") or []
+            if not urls or not self.lib.has("provider", pid): continue
+            p = self.lib.get("provider", pid)
+            if p.get("url") != urls[0] or list(p.get("routes") or []) != urls:
+                self.lib.save("provider", {**p, "url": urls[0], "routes": urls}, by=user)
+                providers.set_routes(pid, urls)
+                providers.forget(pid)
+                changed.append(f"""{info["name"]}: active route -> {urls[0]} (ordered failover list: {len(urls)} known route(s))""")
+        return changed
+
+    def record_runtime_observation(self, pid: str, model_name: str, obs: dict) -> str:
+        """Folds live engine measurements straight into resources.db so fit.py and placement derive limits from tested reality."""
+        mid = ""
+        with self._db() as db:
+            r = db.execute("SELECT model FROM copies WHERE grp=? AND name=?", (pid, model_name)).fetchone()
+            if r: mid = r[0]
+        if not mid: mid = f"""{model_name.replace("-", "_")}-0"""
+        subj = f"{mid}@{pid}"
+        units = {"decode_tps": "tokens/s", "prefill_tps": "tokens/s", "ram_gb_loaded": "GB", "gpu_gb_loaded": "GB", "kv_gb_loaded": "GB", "kv_ratio": "x", "warm_s": "s", "load_s": "s", "kv_restore_ms": "ms", "clone_ms": "ms"}
+        for k, v in (obs or {}).items():
+            if k in units and v is not None and float(v) > 0:
+                self.measure(subj, k, float(v), units[k], "live_calibration")
+        return subj
