@@ -418,10 +418,16 @@ class Resources:
     # --- Parameter-Space Route Mapping & Optimization (Order of Known Routes, Zero Device-Kind Bias) ---
 
     def _route_score(self, r: dict, objective: str = "balanced") -> float:
-        """Scores one reachable candidate route purely from measured performance (never by device kind/name)."""
+        """Scores one reachable candidate route purely from measured performance (never by device kind/name).
+        Uses blended bidirectional throughput (`0.65 * avg + 0.35 * min`) so an asymmetric 1000M link
+        (e.g. 89 MB/s up, 1.1 MB/s return via a 10M default route) beats a symmetric 10M link (0.9 / 1.1 MB/s)
+        rather than losing over 3 ms of RTT."""
         if not r.get("reachable"): return -1.0
-        to_mb, fr_mb = r.get("to_mb_s"), r.get("from_mb_s")
-        meas_mb = min(to_mb, fr_mb) if (to_mb and fr_mb) else (to_mb or fr_mb or 0.0)
+        to_mb, fr_mb = float(r.get("to_mb_s") or 0.0), float(r.get("from_mb_s") or 0.0)
+        if to_mb > 0 and fr_mb > 0:
+            meas_mb = 0.65 * ((to_mb + fr_mb) / 2.0) + 0.35 * min(to_mb, fr_mb)
+        else:
+            meas_mb = to_mb or fr_mb
         eff_mb = meas_mb if meas_mb > 0 else (float(r.get("negotiated_mbit") or 0) / 8.0)
         rtt = max(0.05, float(r.get("rtt_ms") or 50.0))
         drop_pen = min(0.25, math.log1p(int(r.get("errors_drops") or 0)) * 0.01)
@@ -429,7 +435,7 @@ class Resources:
             return eff_mb * (1.0 - drop_pen) - (rtt * 0.001)
         if objective == "latency":
             return (1000.0 / (1.0 + rtt)) * (1.0 - drop_pen) + math.log1p(eff_mb) * 0.5
-        return (math.log1p(eff_mb) * 10.0) + (20.0 / (1.0 + rtt)) - (drop_pen * 10.0)
+        return (math.log1p(eff_mb) * 12.0) + (8.0 / (1.0 + rtt)) - (drop_pen * 10.0)
 
     def rank_routes(self, routes: list, objective: str = "balanced") -> list:
         """Returns candidate routes sorted purely by empirical parameter-space score (reachable first, highest score first)."""
@@ -533,6 +539,14 @@ class Resources:
             best_eff_mb = (min(best.get("to_mb_s") or 0, best.get("from_mb_s") or 0) or (best.get("to_mb_s") or best.get("from_mb_s") or (float(best.get("negotiated_mbit") or 0) / 8.0))) if best else 0.0
 
             for r in measured_routes:
+                to_m, fr_m = float(r.get("to_mb_s") or 0), float(r.get("from_mb_s") or 0)
+                if to_m > 10.0 and 0 < fr_m < to_m * 0.2:
+                    deficits.append({
+                        "pid": pid, "name": pn, "iface": r["iface"], "ip": r["ip"],
+                        "stated_mbit": r["stated_mbit"], "negotiated_mbit": r["negotiated_mbit"], "partner_mbit": r["partner_mbit"],
+                        "cause": f"asymmetric return path ({to_m:.1f} MB/s up vs {fr_m:.1f} MB/s down — return traffic is exiting via a 10M/100M default route NIC; raise metric or unplug slow NIC)",
+                        "bypassed": False, "active_route": r["url"], "software_fixable": False, "fix_how": "",
+                    })
                 if r["stated_mbit"] >= 1000 and 0 < r["negotiated_mbit"] < r["stated_mbit"] * 0.5:
                     bypassed = bool(best and best["url"] != r["url"] and best_eff_mb >= 50.0)
                     cause = "partner/cable advertised cap" if (r["partner_mbit"] and r["partner_mbit"] <= r["negotiated_mbit"]) else ("NM profile cap" if r["nm_profile_speed"] else "negotiation/driver")

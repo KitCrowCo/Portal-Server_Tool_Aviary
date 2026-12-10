@@ -206,6 +206,47 @@ def _known_entry(lib, b: dict, owner: str = "") -> dict:
     except Exception as e:
         return {"kind": kind, "id": b["id"], "name": name, "about": f"{about} [unavailable: {e}]".strip(), "text": f"[On-hand block file unavailable: {e}]"}
 
+
+def reach_fill(aviary, account: str = "", identity: dict = None) -> dict:
+    """Identity-tied {{Key}} defaults derived from live Reach + identity config (KV-friendly: changes only when identity or Reach changes)."""
+    if aviary is None:
+        return {}
+    try:
+        from . import reach as _R
+    except Exception:
+        return {}
+    ident = identity if isinstance(identity, dict) else {}
+    acct = str(account or ident.get("account") or "").strip()
+    if not acct:
+        return {}
+    eff = _R.effective(aviary, acct)
+    files = list(eff.get("files") or [])
+    tools = list(eff.get("tools") or [])
+    projs = eff.get("projects")
+    proj_s = "all projects where your mask grants access" if projs is True else (", ".join(projs) if isinstance(projs, list) and projs else "none")
+    dl = eff.get("delegate")
+    bg = eff.get("background")
+    dl_s = f"yes (rounds cap: {dl.get('rounds', 60)}, priority ceiling: {dl.get('priority_max', -1)})" if isinstance(dl, dict) else "no"
+    bg_s = f"yes (priority ceiling: {bg.get('priority_max', -1)})" if isinstance(bg, dict) else "no"
+    own_sp = str(eff.get("space") or "")
+    try:
+        r_sum = _R.summary(aviary, acct)
+    except Exception:
+        r_sum = ""
+    return {
+        "ai_name": str(ident.get("name") or acct),
+        "ai_account": acct,
+        "ai_memory": str(ident.get("memory") or "none"),
+        "own_space": own_sp or "none",
+        "has_own_space": "yes" if own_sp else "no",
+        "granted_files": ", ".join(files) if files else "none",
+        "granted_projects": proj_s,
+        "granted_tools": ", ".join(tools) if tools else "none",
+        "can_delegate": dl_s,
+        "can_background": bg_s,
+        "reach_summary": r_sum,
+    }
+
 def arrange(lib, blocks, standing: str, messages: list, fill: dict = None, owner: str = "", include_known: bool = True) -> tuple:
     """(standing, messages, known) with context blocks placed by their level (supports library objects, inline text, and live file-backed blocks in _users/<owner>/ or _common/).
     Set include_known=False (e.g. Core KV identity build) to skip On-hand (known) blocks entirely."""
@@ -218,11 +259,16 @@ def arrange(lib, blocks, standing: str, messages: list, fill: dict = None, owner
     for i, lv in ((first, "start"), (last, "latest")):
         if i is not None and (t := text(lv)): msgs[i]["content"] = f"""{t}\n\n{msgs[i]["content"]}"""
     known = [_known_entry(lib, b, owner) for b in blocks if b.get("level") == "known"] if include_known else []
-    return "\n\n".join(x for x in (standing, text("system")) if x), msgs, known
+    st_filled = filled(standing, fill) if (standing and fill) else standing
+    return "\n\n".join(x for x in (st_filled, text("system")) if x), msgs, known
 
 async def blocks(config: dict, inputs: dict, ctx) -> dict:
-    """Context blocks placed by their level (arrange): config {"blocks": template (the list), "fill": template (values for {{keys}}), "standing": input name, "talk": input name, "include_known": bool, "give": {"standing", "talk", "known"}: names}."""
-    st, talk, known = arrange(ctx.director.aviary.lib, P.render(config.get("blocks"), inputs) or [], str(inputs.get(config["standing"]) or ""), list(inputs.get(config["talk"]) or []), P.render(config.get("fill"), inputs) or {}, owner=str(ctx.run.meta.get("owner") or ""), include_known=bool(config.get("include_known", True)))
+    """Context blocks placed by their level (arrange): config {"blocks": template (the list), "fill": template (values for {{keys}}), "standing": input name, "talk": input name, "include_known": bool, "give": {"standing", "talk", "known"}: names}. Automatically injects identity-tied Reach {{Key}} defaults underneath explicit fill values."""
+    av = ctx.director.aviary
+    acct = str(inputs.get("reach") or "").strip()
+    auto_fill = reach_fill(av, acct) if acct and acct != "none" else {}
+    merged_fill = {**auto_fill, **(P.render(config.get("fill"), inputs) or {})}
+    st, talk, known = arrange(av.lib, P.render(config.get("blocks"), inputs) or [], str(inputs.get(config["standing"]) or ""), list(inputs.get(config["talk"]) or []), merged_fill, owner=str(ctx.run.meta.get("owner") or ""), include_known=bool(config.get("include_known", True)))
     g = config.get("give") or {}
     return {g.get("standing", "standing"): st, g.get("talk", "talk"): talk, g.get("known", "known"): known}
 

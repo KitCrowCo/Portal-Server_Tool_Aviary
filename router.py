@@ -12,9 +12,9 @@ import re, json, time, asyncio
 
 STATIC_INTERACTIVE_ROLE = (
     "[Stream role: PRIMARY INTERACTIVE STREAM (Slot 1, non-thinking, no inline tools). "
-    "You are the live human-paced interaction stream (text and voice). Stay concise, direct, and responsive. "
-    "When a `[Turn note]` says a parallel task/reasoning branch has been launched, acknowledge naturally in 1-2 sentences without simulating tool calls or fabricating file contents. "
-    "When a `[Turn note]` reports a completed background task or progress ping, summarize the real result concisely for the user.]"
+    "This is your expressed human-paced voice (text and voice). Stay natural, direct, and responsive. "
+    "When a trailing `[Turn note]` says a parallel branch was launched, acknowledge naturally in 1-2 sentences without simulating tool calls or fabricating results. "
+    "When a trailing `[Turn note]` brings a `[Progress from ...]` ping or `[Background task update]`, summarize the real status, where to watch or review it, and any results or open questions concisely.]"
 )
 
 _TASK_RE = re.compile(
@@ -88,24 +88,37 @@ def classify_fast(content: str, files: list = None, main_busy: bool = False, act
 
 
 async def route_message(aviary, content: str, files: list = None, main_busy: bool = False, active_branches: int = 0, use_model: bool = True, timeout_s: float = 2.2, decision_method: str = "auto", decision_model: str = "", main_binding: dict = None, route_override: str = "") -> dict:
-    """Runs the 4-question Pre-Router (<3 s guaranteed, never streamed to chat).
-    1. <1 ms deterministic checks first.
-    2. For ambiguous longer messages, queries a dedicated `decide` / System One model (e.g. Kev-4B / Kev-9B on N0) if configured. Never stalls Slot 1 by running a blocking prefill on the main 26B model."""
+    """Runs the 4-question Pre-Router (<3 s guaranteed, never streamed to chat) and records full dev telemetry (latency ms, questions/choices asked, raw model choice/probabilities, and fallback reason)."""
+    t0_all = time.perf_counter()
+    txt = str(content or "").strip()
     base = classify_fast(content, files=files, main_busy=main_busy, active_branches=active_branches)
+    method = str(decision_method or "auto").strip().lower()
+    base.update(method=method, model="", mode="fast_script", input_preview=txt[:160], instructions="", choices={}, choice="", probabilities=None, confidence=None, error="")
+
     ov = str(route_override or "").strip().lower()
     if ov in ("task", "tool", "tools"):
-        base.update(needs_task=True, needs_reasoning=False, reason="user override: force tool branch", ms=0.0)
+        base.update(needs_task=True, needs_reasoning=False, mode="override", choice="task", reason="user override: force tool branch", ms=0.0)
         return base
     if ov in ("reason", "reasoning"):
-        base.update(needs_task=False, needs_reasoning=True, reason="user override: force reasoning branch", ms=0.0)
+        base.update(needs_task=False, needs_reasoning=True, mode="override", choice="reason", reason="user override: force reasoning branch", ms=0.0)
         return base
     if ov in ("chat", "reply"):
-        base.update(needs_task=False, needs_reasoning=False, reason="user override: chat only", ms=0.0)
+        base.update(needs_task=False, needs_reasoning=False, mode="override", choice="chat", reason="user override: chat only", ms=0.0)
         return base
-    txt = str(content or "").strip()
-    method = str(decision_method or "auto").strip().lower()
+
     if method == "script" or not use_model or base["needs_task"] or base["needs_reasoning"] or (method == "auto" and len(txt) < 35):
+        base["choice"] = "task" if base["needs_task"] else ("reason" if base["needs_reasoning"] else "chat")
+        base["ms"] = round((time.perf_counter() - t0_all) * 1000, 2)
         return base
+
+    instructions = "How should the AI assistant route this incoming user message?"
+    state_str = f"Active parallel branches: {active_branches}. User message: {txt[:800]}"
+    choices = {
+        "chat": "Normal conversation, greeting, clarification, or quick question needing no tools or deep reasoning.",
+        "task": "Requires tools, checking/creating/editing files or Muninn projects, searching memory, checking background status, or delegating work.",
+        "reason": "Requires deep multi-step analysis, architecture design, math/physics, or careful trade-off evaluation before answering.",
+    }
+    base.update(instructions=instructions, state=state_str[:240], choices=choices)
     t0 = time.perf_counter()
     try:
         from . import roles, providers
@@ -117,29 +130,39 @@ async def route_message(aviary, content: str, files: list = None, main_busy: boo
             b = await asyncio.wait_for(roles.place(aviary.lib, "judge", {"needs": ["decide"]}, [], pin, {}, ""), timeout=min(0.8, timeout_s))
         else:
             cands = roles.candidates(aviary.lib, "judge", ["default"]) or roles.candidates(aviary.lib, "decide", ["default"])
-            if not cands: return base
+            if not cands:
+                base.update(reason=base["reason"] + " (no decide model bound)", ms=round((time.perf_counter() - t0) * 1000, 2))
+                return base
             b = await asyncio.wait_for(roles.place(aviary.lib, "judge", {"needs": ["decide"]}, cands, None, {}, ""), timeout=min(0.8, timeout_s))
         p = aviary.lib.get("provider", b["provider"])
+        place_ms = round((time.perf_counter() - t0) * 1000, 1)
+        base["model"] = f"""{b["asset"]}@{p.get("name") or p["id"]}"""
+        base["place_ms"] = place_ms
         res = await asyncio.wait_for(
             providers.run(p, "decide", {
                 "model": b["asset"],
-                "instructions": "How should the AI assistant route this incoming user message?",
-                "state": f"Active parallel branches: {active_branches}. User message: {txt[:800]}",
-                "input": f"Active parallel branches: {active_branches}. User message: {txt[:800]}",
-                "choices": {
-                    "chat": "Normal conversation, greeting, clarification, or quick question needing no tools or deep reasoning.",
-                    "task": "Requires tools, checking/creating/editing files or Muninn projects, searching memory, checking background status, or delegating work.",
-                    "reason": "Requires deep multi-step analysis, architecture design, math/physics, or careful trade-off evaluation before answering.",
-                },
+                "instructions": instructions,
+                "state": state_str,
+                "input": state_str,
+                "choices": choices,
             }),
             timeout=max(0.5, timeout_s - (time.perf_counter() - t0)),
         )
-        choice = str((res.get("result") or {}).get("choice") or "").strip().lower()
-        if choice == "task": base.update(needs_task=True, reason="decide(system-one): task")
-        elif choice == "reason": base.update(needs_reasoning=True, reason="decide(system-one): reasoning")
+        rd = res.get("result") or {}
+        choice = str(rd.get("choice") or "").strip().lower()
+        base.update(
+            mode=str(rd.get("mode") or "decide"),
+            choice=choice,
+            probabilities=rd.get("probabilities"),
+            confidence=rd.get("confidence"),
+            node_ms=rd.get("ms"),
+        )
+        if choice == "task": base.update(needs_task=True, reason=f"decide({base['mode']}): task")
+        elif choice == "reason": base.update(needs_reasoning=True, reason=f"decide({base['mode']}): reasoning")
+        elif choice == "chat": base.update(reason=f"decide({base['mode']}): chat")
         base["ms"] = round((time.perf_counter() - t0) * 1000, 2)
-    except Exception:
-        pass
+    except Exception as e:
+        base.update(error=f"{type(e).__name__}: {e}", reason=f"decide fallback ({type(e).__name__})", ms=round((time.perf_counter() - t0) * 1000, 2))
     return base
 
 
@@ -202,7 +225,7 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
     slot = _next_branch_slot()
     kind = "task+reasoning" if route.get("needs_task") and route.get("needs_reasoning") else ("task" if route.get("needs_task") else "reasoning")
     standing = str(inputs.get("standing") or "")
-    branch_sys = f"""{standing}\n\n[Stream role: PARALLEL {kind.upper()} BRANCH (Slot {slot}, thinking enabled, full granted tools). The primary interactive stream (Slot 1) already acknowledged the user and remains free. Execute the required tools now (Muninn projects, files, knowledge), use `delegate` for heavy/specialized coding or long sub-tasks, use `notify_main` for milestone updates, and finish with concrete verified paths/results.]""".strip()
+    branch_sys = f"""{standing}\n\n[Stream role: PARALLEL {kind.upper()} BRANCH (Slot {slot}, thinking enabled, full granted tools). Slot 1 already acknowledged the user and remains free. Execute granted tools directly, use `delegate` (async background by default) if granted for heavy/specialized sub-tasks, use `notify_main` for notable starts or mid-stream milestones, and finish cleanly with concrete verified paths, proposals, and open questions—completion automatically wakes Slot 1.]""".strip()
 
     b_ctx = int(inputs.get("branch_num_ctx") or 0) or int(inputs.get("num_ctx") or 32768)
     b_in = {
@@ -230,3 +253,53 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
     r.meta.update(by=f"""ai:{inputs.get("reach") or "tessa"}""", tool="ai_user_branch", branch_slot=slot)
     me.note("branch_spawned", step=ctx.step["id"], branch_rid=rid, slot=slot, kind=kind, state=st)
     return {"branch_rid": rid}
+
+
+# --- Fallback notify_main toolset for restricted identities (delegate & background disabled) ---
+
+class BranchNotifyTools:
+    """Exposes `notify_main` on Slot 2+ parallel branches even when `delegate` and `background` are closed in an identity's Reach (so `AgentTools` did not activate)."""
+    def __init__(self, cfg, ctx):
+        self.cfg, self.ctx = cfg, ctx
+
+    async def open(self) -> str:
+        return ""
+
+    async def tools(self) -> list:
+        if not self.ctx.run.meta.get("notify_cid"):
+            return []
+        from . import agent_loop as AL
+        return [AL._tool(
+            "notify_main",
+            "Send a live progress update or milestone notice back to the primary interaction stream (Slot 1) while you keep working.",
+            {
+                "message": AL._p("string", "concise status or milestone update for Slot 1"),
+                "urgent": AL._p("boolean", "true only if it should interrupt an active reply; default false"),
+            },
+            ["message"],
+        )]
+
+    async def call(self, name: str, a: dict):
+        if name != "notify_main":
+            return False, f"unknown tool {name!r}"
+        ex = getattr(self.ctx.director.aviary, "executive", None)
+        u, cid = self.ctx.run.meta.get("owner", ""), self.ctx.run.meta.get("notify_cid", "")
+        if ex and ex.wake_main_cb and u and cid:
+            lbl = self.ctx.run.meta.get("label") or self.ctx.run.id
+            await ex.wake_main_cb(u, cid, f"[Progress from {lbl}]: {a.get('message', '')}", "recovery" if a.get("urgent") else "status")
+            return True, '{"ok": true, "notified": true}'
+        return False, "primary stream notification callback is not connected"
+
+    async def close(self, status) -> dict:
+        return {}
+
+
+try:
+    from . import agent_loop as _AL
+    _AL.register_toolset(
+        "branch_notify",
+        BranchNotifyTools,
+        lambda cfg: bool(cfg.get("branch_notify")) and not (cfg.get("_profile") or cfg.get("delegate") or cfg.get("background")),
+    )
+except Exception:
+    pass

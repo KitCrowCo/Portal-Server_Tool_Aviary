@@ -178,7 +178,8 @@
      "rounds_used": "rounds",
      "proposed": "proposed",
      "notes": "notes"
-    }
+    },
+    "branch_notify": true
    }
   }
  ]
