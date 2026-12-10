@@ -240,6 +240,12 @@
    "default": 0,
    "advanced": true,
    "hint": "With unified KV pool, lets Slot 2+ task branches use a larger context (e.g. 65536 or 90000) while Slot 1 chat stays at 32768."
+  },
+  "route_override": {
+   "label": "One-shot decision override",
+   "default": "",
+   "internal": true,
+   "hint": "Optional per-turn override ('task', 'reason', 'chat'); cleared automatically after send."
   }
  },
  "steps": [

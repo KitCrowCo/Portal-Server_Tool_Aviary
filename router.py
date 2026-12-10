@@ -87,11 +87,21 @@ def classify_fast(content: str, files: list = None, main_busy: bool = False, act
     }
 
 
-async def route_message(aviary, content: str, files: list = None, main_busy: bool = False, active_branches: int = 0, use_model: bool = True, timeout_s: float = 2.2, decision_method: str = "auto", decision_model: str = "", main_binding: dict = None) -> dict:
+async def route_message(aviary, content: str, files: list = None, main_busy: bool = False, active_branches: int = 0, use_model: bool = True, timeout_s: float = 2.2, decision_method: str = "auto", decision_model: str = "", main_binding: dict = None, route_override: str = "") -> dict:
     """Runs the 4-question Pre-Router (<3 s guaranteed, never streamed to chat).
     1. <1 ms deterministic checks first.
     2. For ambiguous longer messages, queries a dedicated `decide` / System One model (e.g. Kev-4B / Kev-9B on N0) if configured. Never stalls Slot 1 by running a blocking prefill on the main 26B model."""
     base = classify_fast(content, files=files, main_busy=main_busy, active_branches=active_branches)
+    ov = str(route_override or "").strip().lower()
+    if ov in ("task", "tool", "tools"):
+        base.update(needs_task=True, needs_reasoning=False, reason="user override: force tool branch", ms=0.0)
+        return base
+    if ov in ("reason", "reasoning"):
+        base.update(needs_task=False, needs_reasoning=True, reason="user override: force reasoning branch", ms=0.0)
+        return base
+    if ov in ("chat", "reply"):
+        base.update(needs_task=False, needs_reasoning=False, reason="user override: chat only", ms=0.0)
+        return base
     txt = str(content or "").strip()
     method = str(decision_method or "auto").strip().lower()
     if method == "script" or not use_model or base["needs_task"] or base["needs_reasoning"] or (method == "auto" and len(txt) < 35):
@@ -162,7 +172,7 @@ async def step_ingress_route(config: dict, inputs: dict, ctx) -> dict:
         }
 
     active_branches = sum(1 for r in av.director.runs.values() if r.meta.get("state") in ("running", "stopping") and r.meta.get("notify_cid") == cid and r.plan.get("id") in ("ai_user_branch", "tessa_branch"))
-    route = await route_message(av, last_user, files=pics, main_busy=False, active_branches=active_branches, use_model=bool(config.get("use_model", True)), decision_method=str(inputs.get("decision_method") or "auto"), decision_model=str(inputs.get("decision_model") or ""), main_binding=(ctx.run.meta.get("bound") or {}).get("main"))
+    route = await route_message(av, last_user, files=pics, main_busy=False, active_branches=active_branches, use_model=bool(config.get("use_model", True)), decision_method=str(inputs.get("decision_method") or "auto"), decision_model=str(inputs.get("decision_model") or ""), main_binding=(ctx.run.meta.get("bound") or {}).get("main"), route_override=str(inputs.get("route_override") or ""))
     ctx.run.note("ingress_route", step=ctx.step["id"], **route)
 
     turn_note = ""
