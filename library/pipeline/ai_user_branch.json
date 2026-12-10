@@ -75,6 +75,17 @@
    "label": "Cache session",
    "default": "ai-user-branch",
    "internal": true
+  },
+  "known": {
+   "label": "Pre-arranged On-hand blocks",
+   "type": "list",
+   "default": [],
+   "internal": true
+  },
+  "kv_pool": {
+   "label": "KV pool mode",
+   "default": "",
+   "internal": true
   }
  },
  "steps": [
@@ -90,7 +101,7 @@
    "gives": [
     "standing",
     "talk",
-    "known"
+    "known_local"
    ],
    "config": {
     "blocks": "{blocks}",
@@ -100,8 +111,23 @@
     "give": {
      "standing": "standing",
      "talk": "talk",
-     "known": "known"
+     "known": "known_local"
     }
+   }
+  },
+  {
+   "id": "merge_known",
+   "type": "expr",
+   "needs": [
+    "known",
+    "known_local"
+   ],
+   "gives": [
+    "known_all"
+   ],
+   "config": {
+    "expr": "list({b['id']: b for b in (list(known or []) + list(known_local or [])) if isinstance(b, dict) and b.get('id')}.values())",
+    "give": "known_all"
    }
   },
   {
@@ -111,14 +137,15 @@
    "needs": [
     "standing",
     "talk",
-    "known",
+    "known_all",
     "reach",
     "rounds",
     "num_ctx",
     "think",
     "id_slot",
     "kv_clone_from",
-    "session"
+    "session",
+    "kv_pool"
    ],
    "gives": [
     "text",
@@ -132,7 +159,7 @@
     "mode": "task",
     "messages": "{talk}",
     "system": "{standing}",
-    "known": "{known}",
+    "known": "{known_all}",
     "reach": "{reach}",
     "rounds": "{rounds}",
     "num_ctx": "{num_ctx}",
@@ -141,7 +168,8 @@
      "options": {
       "id_slot": "{id_slot}",
       "kv_clone_from": "{kv_clone_from}",
-      "cache_session": "{session}"
+      "cache_session": "{session}",
+      "kv_pool": "{kv_pool}"
      }
     },
     "give": {

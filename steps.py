@@ -29,10 +29,12 @@ def too_long(err: str) -> bool: return bool(_TOO_LONG.search(err))   # an answer
 def window_of(err: str) -> int: return int(next(g for g in m.groups() if g)) if (m := re.search(r"n_ctx\W{0,4}(\d{3,7})|maximum context length is (\d{3,7})|context (?:size|length|window) (?:is |of )?(\d{3,7})", err)) else 0   # the window it names, when it names one
 
 def fitted(messages: list, keep_chars: int) -> list:
-    """The conversation with its oldest turns left out until it is at most keep_chars long: system messages and the last message always stay, and a note says what was left out."""
-    fixed = [m for m in messages if m.get("role") == "system"]
-    rest = [m for m in messages if m.get("role") != "system"]
+    """The conversation with its oldest turns left out until it is at most keep_chars long: when already within keep_chars, returns messages untouched in exact original order (preserving KV prefix). Only leading system messages stay pinned at the front when trimming."""
     size = lambda ms: sum(len(str(m.get("content", ""))) for m in ms)
+    if size(messages) <= keep_chars: return list(messages)
+    lead = 0
+    while lead < len(messages) and messages[lead].get("role") == "system": lead += 1
+    fixed, rest = list(messages[:lead]), list(messages[lead:])
     while len(rest) > 1 and size(fixed) + size(rest) > keep_chars: rest.pop(0)
     left = len(messages) - len(fixed) - len(rest)
     return fixed + ([{"role": "user", "content": f"[The {left} oldest messages of this conversation were left out to fit the model's context window.]"}] if left else []) + rest
@@ -189,21 +191,38 @@ def expand(lib, blocks, fill: dict = None, inside: tuple = ()) -> list:
         out += expand(lib, inner, {**(a.get("fill") or {}), **fill, **(b.get("fill") or {})}, (*inside, b["id"]))
     return out
 
-def arrange(lib, blocks, standing: str, messages: list, fill: dict = None, owner: str = "") -> tuple:
-    """(standing, messages, known) with context blocks placed by their level (supports library objects, inline text, and live file-backed blocks in _users/<owner>/ or _common/)."""
+def _known_entry(lib, b: dict, owner: str = "") -> dict:
+    """Builds one On-hand (known) block record. Missing optional On-hand files degrade cleanly with a clear error message on read_block instead of crashing the entire turn."""
+    kind = b.get("kind", "context")
+    has_obj = ("text" in b) or bool(b.get("file")) or lib.has(kind, b["id"])
+    o = b if ("text" in b or b.get("file")) else (lib.get(kind, b["id"]) if has_obj else {})
+    name = o.get("name") or b.get("file") or b["id"]
+    about = o.get("about", "")
+    if not has_obj:
+        return {"kind": kind, "id": b["id"], "name": name, "about": f"[missing from library: {kind} {b['id']}]", "text": f"[On-hand block unavailable: library holds no {kind} named {b['id']}.]"}
+    try:
+        txt = filled(_text(lib, b, owner), b.get("fill") or {})
+        return {"kind": kind, "id": b["id"], "name": name, "about": about, "text": txt}
+    except Exception as e:
+        return {"kind": kind, "id": b["id"], "name": name, "about": f"{about} [unavailable: {e}]".strip(), "text": f"[On-hand block file unavailable: {e}]"}
+
+def arrange(lib, blocks, standing: str, messages: list, fill: dict = None, owner: str = "", include_known: bool = True) -> tuple:
+    """(standing, messages, known) with context blocks placed by their level (supports library objects, inline text, and live file-backed blocks in _users/<owner>/ or _common/).
+    Set include_known=False (e.g. Core KV identity build) to skip On-hand (known) blocks entirely."""
     blocks = sorted(expand(lib, blocks, fill), key=lambda b: float(b.get("order") or 0))
-    if missing := [f"""{b.get("kind", "context")} {b["id"]}""" for b in blocks if "text" not in b and not b.get("file") and not lib.has(b.get("kind", "context"), b["id"])]: raise ValueError(f"""the library holds no {", ".join(missing)}""")
-    text = lambda lv: "\n\n".join(filled(_text(lib, b, owner), b.get("fill") or {}) for b in blocks if b.get("level", "system") == lv)
+    eager = [b for b in blocks if b.get("level", "system") != "known"]
+    if missing := [f"""{b.get("kind", "context")} {b["id"]}""" for b in eager if "text" not in b and not b.get("file") and not lib.has(b.get("kind", "context"), b["id"])]: raise ValueError(f"""the library holds no {", ".join(missing)}""")
+    text = lambda lv: "\n\n".join(filled(_text(lib, b, owner), b.get("fill") or {}) for b in eager if b.get("level", "system") == lv)
     first, last = next((i for i, m in enumerate(messages) if m.get("role") == "user"), None), next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), None)
     msgs = [dict(m) for m in messages]
     for i, lv in ((first, "start"), (last, "latest")):
         if i is not None and (t := text(lv)): msgs[i]["content"] = f"""{t}\n\n{msgs[i]["content"]}"""
-    known = [{"kind": b.get("kind", "context"), "id": b["id"], "name": (o := b if ("text" in b or b.get("file")) else lib.get(b.get("kind", "context"), b["id"])).get("name") or b.get("file") or b["id"], "about": o.get("about", ""), "text": filled(_text(lib, b, owner), b.get("fill") or {})} for b in blocks if b.get("level") == "known"]   # read whole when asked, its {{keys}} filled
+    known = [_known_entry(lib, b, owner) for b in blocks if b.get("level") == "known"] if include_known else []
     return "\n\n".join(x for x in (standing, text("system")) if x), msgs, known
 
 async def blocks(config: dict, inputs: dict, ctx) -> dict:
-    """Context blocks placed by their level (arrange): config {"blocks": template (the list), "fill": template (values for {{keys}}), "standing": input name, "talk": input name, "give": {"standing", "talk", "known"}: names}. No blocks: the standing instructions and the talk as they came."""
-    st, talk, known = arrange(ctx.director.aviary.lib, P.render(config.get("blocks"), inputs) or [], str(inputs.get(config["standing"]) or ""), list(inputs.get(config["talk"]) or []), P.render(config.get("fill"), inputs) or {}, owner=str(ctx.run.meta.get("owner") or ""))
+    """Context blocks placed by their level (arrange): config {"blocks": template (the list), "fill": template (values for {{keys}}), "standing": input name, "talk": input name, "include_known": bool, "give": {"standing", "talk", "known"}: names}."""
+    st, talk, known = arrange(ctx.director.aviary.lib, P.render(config.get("blocks"), inputs) or [], str(inputs.get(config["standing"]) or ""), list(inputs.get(config["talk"]) or []), P.render(config.get("fill"), inputs) or {}, owner=str(ctx.run.meta.get("owner") or ""), include_known=bool(config.get("include_known", True)))
     g = config.get("give") or {}
     return {g.get("standing", "standing"): st, g.get("talk", "talk"): talk, g.get("known", "known"): known}
 

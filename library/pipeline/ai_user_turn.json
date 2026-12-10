@@ -217,6 +217,29 @@
    "label": "Decision model (node|model)",
    "default": "",
    "hint": "Optional explicit decision model, e.g. Magpie-N3|Kev-9B-Q4_K_M (blank: uses judge binding if set)."
+  },
+  "kv_pool": {
+   "label": "Parallel slot KV allocation",
+   "pick_from": [
+    [
+     "",
+     "Equal isolated slots (default)"
+    ],
+    [
+     "unified",
+     "Unified shared KV pool (dynamic per-stream sizes, if node supports)"
+    ]
+   ],
+   "default": "",
+   "advanced": true,
+   "hint": "Equal slots split total context evenly across parallel slots. Unified shares one KV pool dynamically across Executive, Primary Chat, and Task Branches when the node's engine reports --kv-unified support."
+  },
+  "branch_num_ctx": {
+   "label": "Task branch context window (tokens, 0 = same as num_ctx)",
+   "type": "integer",
+   "default": 0,
+   "advanced": true,
+   "hint": "With unified KV pool, lets Slot 2+ task branches use a larger context (e.g. 65536 or 90000) while Slot 1 chat stays at 32768."
   }
  },
  "steps": [
@@ -336,7 +359,11 @@
     "reach",
     "num_ctx",
     "branch_rounds",
-    "session"
+    "session",
+    "known",
+    "fill",
+    "branch_num_ctx",
+    "kv_pool"
    ],
    "gives": [
     "branch_rid"
@@ -355,7 +382,7 @@
     "framed"
    ],
    "config": {
-    "expr": "([{'role': 'system', 'content': interactive_system}] if interactive_system else []) + list(talk) + ([{'role': 'system', 'content': turn_note}] if turn_note else [])",
+    "expr": "([{'role': 'system', 'content': interactive_system}] if interactive_system else []) + (list(talk[:-1]) + [{**talk[-1], 'content': (str(talk[-1].get('content') or '') + '\\n\\n' + str(turn_note)).strip()}] if (turn_note and talk and talk[-1].get('role') == 'user') else (list(talk) + ([{'role': 'user', 'content': str(turn_note)}] if turn_note else [])))",
     "give": "framed"
    }
   },
@@ -374,7 +401,8 @@
     "presence_penalty",
     "frequency_penalty",
     "seed",
-    "max_tokens"
+    "max_tokens",
+    "kv_pool"
    ],
    "gives": [
     "text"
@@ -398,7 +426,8 @@
       "frequency_penalty": "{frequency_penalty}",
       "seed": "{seed}",
       "num_predict": "{max_tokens}",
-      "reasoning_budget": 0
+      "reasoning_budget": 0,
+      "kv_pool": "{kv_pool}"
      }
     },
     "give": {

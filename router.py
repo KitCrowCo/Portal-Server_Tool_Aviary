@@ -194,14 +194,17 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
     standing = str(inputs.get("standing") or "")
     branch_sys = f"""{standing}\n\n[Stream role: PARALLEL {kind.upper()} BRANCH (Slot {slot}, thinking enabled, full granted tools). The primary interactive stream (Slot 1) already acknowledged the user and remains free. Execute the required tools now (Muninn projects, files, knowledge), use `delegate` for heavy/specialized coding or long sub-tasks, use `notify_main` for milestone updates, and finish with concrete verified paths/results.]""".strip()
 
+    b_ctx = int(inputs.get("branch_num_ctx") or 0) or int(inputs.get("num_ctx") or 32768)
     b_in = {
         "messages": list(inputs.get("talk") or inputs.get("messages") or []),
         "system": branch_sys,
         "blocks": [],
-        "fill": {},
+        "fill": dict(inputs.get("fill") or {}),
+        "known": list(inputs.get("known") or []),
         "reach": str(inputs.get("reach") or "tessa"),
         "rounds": int(inputs.get("branch_rounds") or 40),
-        "num_ctx": int(inputs.get("num_ctx") or 32768),
+        "num_ctx": b_ctx,
+        "kv_pool": str(inputs.get("kv_pool") or ""),
         "think": True,
         "id_slot": slot,
         "kv_clone_from": -1,
