@@ -3,13 +3,13 @@ The contract's source is the provider itself (its /interface): Aviary keeps no c
 import re, json, time, fnmatch, asyncio, contextvars, httpx, urllib.parse
 
 VERBS = {"describe": "/node", "interface": "/interface", "offer": "/node/capabilities", "assets": "/models", "state": "/services", "memory": "/budget", "modules": "/modules", "knobs": "/knobs"}   # the contract's read-only verbs
-CONNECT_S = 3.0   # a machine on the network takes milliseconds to accept a connection; one that has not within this is off, asleep or away (a sleeping machine never refuses, it just does not answer)
+CONNECT_S = 8.0   # allow busy CPU-bound edge nodes (e.g. RPi500 running a model) time to accept TCP connections before declaring ConnectTimeout
 
 class ProviderError(RuntimeError): pass
 class Unreachable(ProviderError): """Nothing answered at its address: off, asleep, or out of reach. Not a fault of the provider or of the request."""
 
 DOWN: dict = {}   # provider id -> (time, why, wait s): ones that did not answer; asked again only after wait, which doubles while it stays silent (DOWN_S up to DOWN_MAX_S), so an asleep or far-away machine does not slow every page and placement
-DOWN_S, DOWN_MAX_S = 20.0, 300.0
+DOWN_S, DOWN_MAX_S = 10.0, 60.0
 READ_IDLE_S = 1800.0   # a translated server's longest silence during work, unless its provider ("read_timeout_s") or translator says otherwise
 ROUTES: dict = {}   # provider id -> ordered list of known route URLs (ranked by measured performance in resources.py, never by device kind)
 
