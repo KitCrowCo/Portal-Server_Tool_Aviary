@@ -80,13 +80,19 @@ class Resources:
 
     # --- Groups, parts, models, copies ---
 
+    def _valid_grps(self) -> set:
+        if self.lib is None: return set()
+        return {PORTAL, *(p["id"] for p in self.lib.list("provider"))}
+
     def groups(self) -> list:
         with self._db() as db: rows = [dict(zip(("id", "kind", "name", "provider"), r)) for r in db.execute("SELECT id, kind, name, provider FROM groups ORDER BY name")]
         if self.lib is not None:
             out = []
             for g in rows:
                 pid = g.get("provider") or g.get("id")
-                if pid and pid != PORTAL and self.lib.has("provider", pid):
+                if pid and pid != PORTAL:
+                    if not self.lib.has("provider", pid):
+                        continue   # skip deleted providers so panels like Settings > Models never raise KeyError
                     p = self.lib.get("provider", pid)
                     g["name"] = p.get("name") or g["name"]
                     g["kind"] = "server" if p.get("speaks") else "machine"
@@ -105,6 +111,9 @@ class Resources:
         with self._db() as db:
             ms = [{"id": r[0], "name": r[1], "facts": json.loads(r[2] or "{}")} for r in db.execute("SELECT id, name, facts FROM models ORDER BY name")]
             cs = db.execute("SELECT model, grp, name, location, size FROM copies").fetchall()
+        valid = self._valid_grps()
+        if valid:
+            cs = [c for c in cs if c[1] in valid]
         return [m for m in ({**m, "size": int(m["id"].rsplit("-", 1)[-1]), "copies": [dict(zip(("grp", "name", "location", "size"), c[1:])) for c in cs if c[0] == m["id"]]} for m in ms) if m["copies"]]   # a model no machine holds a copy of any more (removed, or once listed only as passed on) is not a model of the set-up; its measured figures stay stored under its id
 
     def _put(self, db, table: str, row: dict): db.execute(f"""INSERT OR REPLACE INTO {table}({", ".join(row)}) VALUES ({", ".join("?" * len(row))})""", [json.dumps(v) if isinstance(v, (dict, list)) else v for v in row.values()])
@@ -161,9 +170,17 @@ class Resources:
         return {"group": g, "models": len(ms), "parts": 0}
 
     async def sync(self) -> list:
-        """Every provider read again: Magpie nodes as machines with their parts, servers that are not Magpie (speaks: ollama) as groups with the models they list."""
-        with self._db() as db: self._put(db, "groups", {"id": PORTAL, "kind": "portal", "name": "this portal", "provider": ""})
-        return await asyncio.gather(*((self._sync_server if p.get("speaks") else self._sync_one)(p) for p in self.lib.list("provider")))
+        """Every provider read again: prunes deleted providers from groups/parts/copies, then syncs every current provider."""
+        provs = self.lib.list("provider")
+        keep = {PORTAL, *(p["id"] for p in provs)}
+        with self._db() as db:
+            self._put(db, "groups", {"id": PORTAL, "kind": "portal", "name": "this portal", "provider": ""})
+            stale = [r[0] for r in db.execute("SELECT id FROM groups").fetchall() if r[0] not in keep]
+            for gid in stale:
+                db.execute("DELETE FROM copies WHERE grp=?", (gid,))
+                db.execute("DELETE FROM parts WHERE grp=?", (gid,))
+                db.execute("DELETE FROM groups WHERE id=?", (gid,))
+        return await asyncio.gather(*((self._sync_server if p.get("speaks") else self._sync_one)(p) for p in provs))
 
     # --- Names: one base name per model and the variant of each file (Settings, Models groups its rows by them) ---
 
