@@ -13,8 +13,9 @@ import json, time, asyncio
 from pathlib import Path
 
 DEFAULTS = {
-    "enabled": True,
-    "lifecycle": "background",   # "focused" (Prepare) | "background" (Let go) | "off" (Offload)
+    "enabled": False,
+    "lifecycle": "off",          # default safe-off on fresh start/reset; set restore_on_start=True to resume prior state
+    "restore_on_start": False,   # False = always boot Off/non-prepared after restart; True = assume last manual toggle
     "idle_cycle_s": 900.0,       # 15-minute lazy backlog/self-organization check when background & idle
     "id_slot": 0,                # pinned to llama-server Slot 0 (Executive Function; Slot 1 = Primary Stream, Slot 2+ = Branches)
     "account": "tessa",
@@ -138,6 +139,14 @@ class Executive:
         self._last_tick_end = 0.0
         self._cycle_count = 0
         self._just_started = False
+        try:
+            if self.cfg_path.exists():
+                c0 = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+                if not c0.get("restore_on_start", False) and (c0.get("enabled") or c0.get("lifecycle") != "off"):
+                    c0["enabled"], c0["lifecycle"] = False, "off"
+                    self.cfg_path.write_text(json.dumps(c0, indent=1, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
 
     # --- Config & Deterministic Calibration ---
 

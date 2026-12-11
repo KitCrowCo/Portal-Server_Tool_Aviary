@@ -15,7 +15,7 @@ KV_FACTOR = {"f16": 1.0, "bf16": 1.0, "q8_0": 0.53125, "q5_1": 0.375, "q5_0": 0.
 KV_PENALTY = {"f16": 0.0, "bf16": 0.0, "q8_0": 0.01, "q5_1": 0.03, "q5_0": 0.04, "q4_1": 0.06, "q4_0": 0.08}
 KV_ORDER = ("q8_0", "f16", "q4_0")
 DEFAULT_CTX_PER_SLOT = 32768
-NODE_CACHE_S = 2.0
+NODE_CACHE_S = 15.0
 _NODE_CACHE: dict = {}   # provider_id -> (monotonic_t, node_doc)
 
 
@@ -25,7 +25,7 @@ async def node_snapshot(p: dict, fresh: bool = False) -> dict:
     now = time.monotonic()
     if not fresh and (hit := _NODE_CACHE.get(p["id"])) and now - hit[0] < NODE_CACHE_S:
         return hit[1]
-    doc = await providers.machine(p, "GET", "/node", timeout=10.0)
+    doc = await providers.machine(p, "GET", "/node", timeout=25.0)
     _NODE_CACHE[p["id"]] = (now, doc)
     return doc
 
@@ -205,11 +205,10 @@ def _solve_vram_ram_split(m: dict, ns: dict, want: dict, cap_ram_gb: float) -> d
     weights_gb = (m["size_gb"] or 4.0) + float(m.get("mmproj_gb") or 0.0)
     kv_ratio = float(((m.get("measured") or {}).get("kv_ratio") or {}).get("best") or 1.0)
 
-    is_decide = (want.get("_capability") == "decide")
     asked_ctx = int(o.get("num_ctx") or want.get("num_ctx") or 0)
-    ctx_each = min(trained, asked_ctx or (4096 if is_decide else DEFAULT_CTX_PER_SLOT))
-    asked_slots = int(o.get("parallel") or want.get("parallel") or (1 if is_decide else 0))
-    max_slots = 1 if is_decide else (asked_slots if asked_slots > 0 else 8)
+    ctx_each = min(trained, asked_ctx or DEFAULT_CTX_PER_SLOT)
+    asked_slots = int(o.get("parallel") or want.get("parallel") or 0)
+    max_slots = asked_slots if asked_slots > 0 else 4
     asked_kv = o.get("kv_cache_type") or want.get("kv_cache_type") or ""
 
     gpu_budget = max(0.0, ns["gpu_total_gb"] * 0.92)
@@ -324,10 +323,9 @@ def solve(m: dict, ns: dict, capability: str = "chat", want: dict = None) -> dic
         else:
             # Solve against live reclaimable RAM (with 0.5 GB safety margin) when not alone, so Portal never sends an oversized plan to Magpie
             target_cap = ns["free_if_alone_gb"] if alone else max(1.0, ns["free_if_idle_stopped_gb"] - 0.5)
-            w_cap = {**want, "_capability": capability}
-            sol = _solve_vram_ram_split(m, ns, w_cap, target_cap)
+            sol = _solve_vram_ram_split(m, ns, want, target_cap)
             if not sol.get("fits_cap", True) and not alone and ns["free_if_alone_gb"] > target_cap:
-                sol = _solve_vram_ram_split(m, ns, w_cap, ns["free_if_alone_gb"])
+                sol = _solve_vram_ram_split(m, ns, want, ns["free_if_alone_gb"])
     else:
         need = round(max(0.5, m["size_gb"] * 1.2), 2)
         sol = {

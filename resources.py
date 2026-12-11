@@ -227,20 +227,63 @@ class Resources:
         if loop: raise providers.ProviderError(f"""{b.get("name") or b["id"]} is known here as {b["url"]} (this portal's own machine), and no network it shares with {a.get("name") or a["id"]} was found to send over: Test on both machines lists their networks""")
         return {"url": b["url"], "via": "its address as this portal knows it", "mb_s": None}
 
+    async def _relay_file(self, src: dict, dst: dict, f: dict, note=lambda s: None):
+        """Streams one file from `src` to `dst` through Portal Server in 1 MB chunks when no direct node-to-node network lane exists (e.g. WSL/loopback Windows host)."""
+        import httpx
+        to = f["to"]
+        su = providers.route_urls(src)[0]
+        du = providers.route_urls(dst)[0]
+        sh = {"Authorization": f"""Bearer {src["key"]}"""} if src.get("key") else {}
+        dh = {"Authorization": f"""Bearer {dst["key"]}"""} if dst.get("key") else {}
+        src_url = f"""{su}/files/{quote(f["location"], safe="")}/{quote(f["path"], safe="/")}"""
+        dst_url = f"""{du}/files/{quote(to["location"], safe="")}/{quote(to["path"], safe="/")}?overwrite=1"""
+        t0, sent = time.perf_counter(), 0
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=15.0, read=600.0, write=600.0, pool=15.0), trust_env=False) as c_src, \
+                   httpx.AsyncClient(timeout=httpx.Timeout(connect=15.0, read=600.0, write=600.0, pool=15.0), trust_env=False) as c_dst:
+            async with c_src.stream("GET", src_url, headers=sh) as r_in:
+                if r_in.status_code != 200:
+                    raise providers.ProviderError(f"""relay read failed on {src.get("name") or src["id"]} (HTTP {r_in.status_code})""")
+                async def _chunks():
+                    nonlocal sent
+                    async for ch in r_in.aiter_bytes(1024 * 1024):
+                        sent += len(ch)
+                        yield ch
+                r_out = await c_dst.put(dst_url, content=_chunks(), headers=dh)
+                if r_out.status_code not in (200, 201):
+                    raise providers.ProviderError(f"""relay write failed on {dst.get("name") or dst["id"]} (HTTP {r_out.status_code}): {r_out.text[:300]}""")
+        dt = max(0.01, time.perf_counter() - t0)
+        note(f"""relayed {f["path"].rsplit("/", 1)[-1]} via Portal Server ({sent / 1e9:.2f} GB at {sent / 1e6 / dt:.1f} MB/s)""")
+
     async def copy(self, mid: str, src: dict, name: str, dst: dict, note=lambda s: None) -> dict:
-        """A copy of the model on dst, sent by src straight to dst (dst makes a ticket for each folder, so neither holds the other's key). Each file lands where the program reading it on dst looks: the same place and path as on src (places are named alike on every machine: text_models/gguf_local/...), unless src's program keeps it otherwise (an Ollama store's blob becomes text_models/gguf_local/<name>.gguf). Checked by size and header once there."""
+        """Copies a model from `src` to `dst`: uses direct node-to-node transfer when a shared lane exists, and falls back cleanly to streaming via Portal Server whenever no direct lane exists (such as a local Windows host at 127.0.0.1)."""
         if not (w := await self.where(src, name)): raise providers.ProviderError(f"""{src.get("name") or src["id"]} cannot say where {name}'s files are, so it cannot be copied from there (a model an outside server keeps is copied by that server)""")
-        way = await self.reach(src, dst)
-        fast = f"""{way["mb_s"]:.1f} MB/s measured""" if way["mb_s"] else "not measured yet"
-        note(f"""{src.get("name") or src["id"]} sends to {way["url"]} ({way["via"]}, {fast})""")
+        way, use_relay = None, False
+        try:
+            way = await self.reach(src, dst)
+            fast = f"""{way["mb_s"]:.1f} MB/s measured""" if way["mb_s"] else "not measured yet"
+            note(f"""{src.get("name") or src["id"]} sends direct to {way["url"]} ({way["via"]}, {fast})""")
+        except providers.ProviderError as e:
+            use_relay = True
+            note(f"""no direct node-to-node lane ({e}) - streaming via Portal Server intermediary instead""")
         for f in w["files"]:
             to = f["to"]
-            t = await providers.machine(dst, "POST", "/files/ticket", {"location": to["location"], "under": to["path"].rsplit("/", 1)[0] if "/" in to["path"] else to["path"], "seconds": 6 * 3600}, timeout=10.0)
             note(f"""sending {f["path"].rsplit("/", 1)[-1]} ({f["size"] / 1e9:.1f} GB) to {to["location"]}/{to["path"]}""")
-            try: await providers.machine(src, "POST", "/files/send", {"from": {"location": f["location"], "path": f["path"]}, "to": {"url": way["url"], "ticket": t["ticket"], "location": to["location"], "path": to["path"]}}, timeout=24 * 3600.0)
+            if use_relay:
+                await self._relay_file(src, dst, f, note)
+                continue
+            t = await providers.machine(dst, "POST", "/files/ticket", {"location": to["location"], "under": to["path"].rsplit("/", 1)[0] if "/" in to["path"] else to["path"], "seconds": 6 * 3600}, timeout=20.0)
+            try:
+                await providers.machine(src, "POST", "/files/send", {"from": {"location": f["location"], "path": f["path"]}, "to": {"url": way["url"], "ticket": t["ticket"], "location": to["location"], "path": to["path"]}}, timeout=24 * 3600.0)
             except providers.ProviderError as e:
-                if f is w["files"][0] or "exists" not in str(e): raise
-                note(f"""{to["path"]} is there already: kept as it is (a file the model shares, such as a vision projector another quantization of it brought)""")   # nothing is replaced
+                if f is not w["files"][0] and "exists" in str(e):
+                    note(f"""{to["path"]} is there already: kept as it is (a file the model shares, such as a vision projector another quantization of it brought)""")
+                    continue
+                if any(k in str(e).lower() for k in ("connect", "unreachable", "timeout", "network", "refused")):
+                    note(f"""direct send failed ({str(e)[:120]}) - falling back to streaming via Portal Server""")
+                    use_relay = True
+                    await self._relay_file(src, dst, f, note)
+                else:
+                    raise
         await self._sync_one(dst)
         here = [c for c in self.copies(mid) if c["grp"] == dst["id"]]
         note(f"""arrived: {"the same model (size and header agree)" if here else "a file arrived but it does not read as the same model - check it before removing anything"}""")
