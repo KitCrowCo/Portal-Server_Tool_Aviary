@@ -151,7 +151,7 @@ class FilesTools:
         if base.is_file():
             yield base
             return
-        if top and not base.is_dir() and not self._new_files(base): raise ToolError(f"no file or folder {self._rel(base)} - propose_file creates a new file and any folders it needs")
+        if top and not base.is_dir() and not self._new_files(base): return
         if base.is_dir():
             for f in sorted(base.iterdir()):
                 if self._excluded(f.relative_to(self.root)): continue
@@ -269,32 +269,51 @@ _PATH_LINES = ("list_files", "grep")   # results whose every line starts with a 
 def _under(n: str, name: str, text: str) -> str: return "\n".join(f"{n}/{l}" if l and l[:1] not in "([" else l for l in text.splitlines()) if name in _PATH_LINES else text   # a folder's result with its lines' paths made whole (common/notes.md)
 
 class SpacesFiles:
-    """The files toolset: one library space as it is, or several as one tree whose top folders are the spaces - a path starts with the space's id (common/notes.md). Look-ups without a path (the code map, references, a grep or check over everything) are asked of every space; a symbol named without a path is found in the one space that defines it."""
+    """Human-parity multi-space file access: defaults to the user's primary space ('mine' if granted, else 'common', else first granted space) when a path has no space prefix, while allowing switching to any granted space via `space="<id>"` OR `<space_id>/<path>`."""
     def __init__(self, cfg, ctx):
         self.parts = {str(n): FilesTools({**cfg, "files": str(n)}, ctx) for n in (cfg["files"] if isinstance(cfg["files"], list) else [cfg["files"]])}
         self.one = next(iter(self.parts.values())) if len(self.parts) == 1 else None
-    def _split(self, path) -> tuple:
-        head, _, rest = str(path or "").strip("/").partition("/")
-        if head not in self.parts: raise ToolError(f"""a path starts with one of the folders: {", ".join(self.parts)} - not {path!r} (list_files with no path lists them)""")
-        return self.parts[head], rest
+        self.default_space = "mine" if "mine" in self.parts else ("common" if "common" in self.parts else next(iter(self.parts)))
+    def _split(self, path, explicit_space: str = "") -> tuple:
+        if explicit_space:
+            sp = str(explicit_space).strip("/")
+            if sp not in self.parts: raise ToolError(f"""space {sp!r} is not granted (available spaces: {", ".join(self.parts)})""")
+            return self.parts[sp], str(path or "").strip("/"), sp
+        raw = str(path or "").strip("/")
+        head, _, rest = raw.partition("/")
+        if head in self.parts: return self.parts[head], rest, head
+        return self.parts[self.default_space], raw, self.default_space
     async def open(self) -> str:
         if self.one: return await self.one.open()
         said = [f"[{n}] {await f.open()}" for n, f in self.parts.items()]   # each opens its own code map
-        return f"""Files: {len(self.parts)} folders as one tree; every path starts with the folder's name ({", ".join(self.parts)}). Searches and the code map without a path look in all of them.\n\n""" + "\n\n".join(said)
-    async def tools(self) -> list: return await next(iter(self.parts.values())).tools()
+        return f"""Files: {len(self.parts)} spaces available ({", ".join(self.parts)}). Default space is '{self.default_space}' (paths without a space prefix resolve there automatically, matching a human user's default folder). To access another space, prefix the path with `<space>/...` (e.g. `common/notes.md`) or pass `space="<space>"`. For Muninn projects, use `project_read` / `project_files` instead of `read_file`.\n\n""" + "\n\n".join(said)
+    async def tools(self) -> list:
+        ts = await next(iter(self.parts.values())).tools()
+        if self.one: return ts
+        sp_list = ", ".join(self.parts)
+        out = []
+        for t in ts:
+            if t["name"] in _ALL_SPACES:
+                out.append(t)
+                continue
+            sc = dict(t["inputSchema"])
+            props = {**sc.get("properties", {}), "space": _p("string", f"optional space id to target ({sp_list}); defaults to '{self.default_space}' unless path starts with '<space>/'")}
+            out.append({**t, "inputSchema": {**sc, "properties": props}})
+        return out
     async def call(self, name, args):
         if self.one: return await self.one.call(name, args)
-        if not args.get("path") and name in ("read_symbol", "replace_symbol"):
+        explicit_sp = str(args.get("space") or "").strip()
+        if not args.get("path") and not explicit_sp and name in ("read_symbol", "replace_symbol"):
             hits = [n for n, f in self.parts.items() if f.index.span(str(args.get("name", "")), "")]
-            if len(hits) != 1: raise ToolError(f"""{args.get("name")!r} is defined in {", ".join(hits) if hits else "none of the folders"} - give path (starting with the folder)""")
+            if len(hits) != 1: raise ToolError(f"""{args.get("name")!r} is defined in {", ".join(hits) if hits else "none of the folders"} - give path (starting with the folder) or space""")
             return await self.parts[hits[0]].call(name, args)
-        if name == "list_files" and not args.get("path"): return True, "\n".join(f"{n}/" for n in self.parts)
-        if name in _ALL_SPACES or (name in ("grep", "check_files") and not args.get("path")):
+        if name == "list_files" and not args.get("path") and not explicit_sp: return True, "\n".join(f"{n}/" for n in self.parts)
+        if (name in _ALL_SPACES or (name in ("grep", "check_files") and not args.get("path"))) and not explicit_sp:
             said = [(n, *(await f.call(name, args))) for n, f in self.parts.items()]
             return all(ok for _, ok, _ in said), "\n\n".join(f"== {n} (its paths start with {n}/) ==\n{_under(n, name, t)}" for n, _, t in said)
-        f, rest = self._split(args.get("path"))
+        f, rest, sp_name = self._split(args.get("path"), explicit_sp)
         ok, said = await f.call(name, {**args, "path": rest})
-        return ok, _under(args["path"].strip("/").partition("/")[0], name, said)
+        return ok, _under(sp_name, name, said)
     async def close(self, status) -> dict: return {"proposed": [p if self.one else f"{n}/{p}" for n, f in self.parts.items() for p in (await f.close(status))["proposed"]]}
 
 class PipelineTools:
@@ -634,8 +653,9 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
                 except (KeyError, OSError, providers.ProviderError) as e:   # a fault inside a tool ends this call, not the run; the traceback goes to the server log
                     traceback.print_exc()
                     ok, res = False, f"tool fault {type(e).__name__}: {e} - a problem in the tool, not in your request; try another way, and say so at the end"
-                results.append((c, ("" if ok else "error: ") + await _fit(cfg, ctx, c["name"], res)))
-                state["calls"].append({"round": n, "name": c["name"], "arguments": c["arguments"], "ok": ok})
+                fitted_res = ("" if ok else "error: ") + await _fit(cfg, ctx, c["name"], res)
+                results.append((c, fitted_res))
+                state["calls"].append({"round": n, "name": c["name"], "arguments": c["arguments"], "ok": ok, **({"error": fitted_res[:300]} if not ok else {})})
             _trace(me, sid, n, t0, got, thinking, text, calls, {c["id"]: t for c, t in results})
             if finished:
                 passed, feedback = await _check(cfg, ctx, owner, str(finished["arguments"].get("summary", "")), inputs)
@@ -650,7 +670,20 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
             failed_all = bool(results) and all(t.startswith("error") for _, t in results) and not finished
             sig = json.dumps([[c["name"], c["arguments"]] for c in calls], sort_keys=True, default=str) if failed_all else None
             stuck, last_sig = (stuck + 1 if failed_all and sig == last_sig else 0), sig
-            if stuck >= 2: out.update(status="stuck", text=f"""stopped: the same failing tool call came 3 times ({calls[0]["name"] or "unreadable"}) - likely a malformed call or a tool this model may not use"""); break
+            if stuck >= 2 and stuck % 3 == 2:
+                # Emit visible notice to journal + live["notices"] (insight + executive stoppability) without prematurely killing fault-tolerant loops
+                err_sample = "; ".join(f"{c['name']}: {t[:180]}" for c, t in results[:2])
+                me.note("stuck_notice", step=sid, round=n, repeats=stuck + 1, name=calls[0]["name"] or "unreadable", error=err_sample)
+                notices = list(me.live.get("notices") or [])[-9:]
+                notices.append({"at": round(time.time(), 1), "round": n, "repeats": stuck + 1, "tool": calls[0]["name"] or "unreadable", "error": err_sample})
+                me.keep_live("notices", notices)
+                # Append a gentle in-band notice to the last result message so the agent sees its own repeat count
+                if messages and messages[-1].get("role") in ("tool", "user"):
+                    messages[-1]["content"] = f"""{messages[-1]["content"]}\n\n[Notice: This exact call has failed {stuck + 1} times in a row. Check arguments, space prefix, or whether the target exists yet; continue waiting only if intentional, or change approach / call finish.]"""
+            max_stuck = int(cfg.get("stuck_limit") or 0)
+            if max_stuck > 0 and stuck >= max_stuck:
+                out.update(status="stuck", text=f"""stopped at configured safety ceiling ({max_stuck} repeated failing calls on {calls[0]["name"] or "unreadable"}): {results[0][1][:240]}""")
+                break
             state["notes"] = core.notes
             kept.parent.mkdir(exist_ok=True)
             kept.write_text(json.dumps(state, ensure_ascii=False, default=str))

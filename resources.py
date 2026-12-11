@@ -121,7 +121,7 @@ class Resources:
     async def _sync_one(self, p: dict) -> dict:
         """One provider's machine as a group of parts, its models and copies. Answers what was found, or the error."""
         g = p["id"]
-        try: node, locs, ms = await asyncio.gather(providers.machine(p, "GET", "/node", timeout=10.0), providers.machine(p, "GET", "/locations", timeout=10.0), providers.machine(p, "GET", "/models", timeout=20.0))
+        try: node, locs, ms = await asyncio.gather(providers.machine(p, "GET", "/node", timeout=25.0), providers.machine(p, "GET", "/locations", timeout=25.0), providers.machine(p, "GET", "/models", timeout=30.0))
         except providers.ProviderError as e: return {"group": g, "error": str(e)}
         hw = node.get("hardware") or {}
         with self._db() as db:

@@ -53,10 +53,12 @@ def masked(aviary, have: dict, mask: dict) -> dict:
 
 def part_of(space: dict) -> str: return space.get("part") or ("portal" if str(space.get("root", "")).replace("\\", "/").lstrip("./").startswith("data/_") and not str(space.get("root", "")).replace("\\", "/").lstrip("./").startswith("data/_users") else "shared")
 
+_NON_AGENT_TOOLS = frozenset({"hear", "speak", "attend", "executive_tick"})
+
 def items(aviary, cat: str) -> list:
     lib = aviary.lib
     if cat in ("common", "shared"): return [(s["id"], s.get("name") or s["id"], "") for s in lib.list("space") if s["id"] != "agent_spaces" and part_of(s) == CATEGORIES[cat]["part"]]
-    if cat == "tools": return [(p["id"], p.get("name") or p["id"], f"""{"yours" if lib.origin("pipeline", p["id"]) == "mine" else "common"} / {p.get("group") or "other"}""") for p in lib.list("pipeline") if "messages" not in (p.get("params") or {})]
+    if cat == "tools": return [(p["id"], p.get("name") or p["id"], f"""{"yours" if lib.origin("pipeline", p["id"]) == "mine" else "common"} / {p.get("group") or "other"}""") for p in lib.list("pipeline") if "messages" not in (p.get("params") or {}) and p["id"] not in _NON_AGENT_TOOLS]
     return []
 
 def _picked(s: dict, all_: list) -> list:

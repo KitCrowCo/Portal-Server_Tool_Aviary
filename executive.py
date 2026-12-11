@@ -43,12 +43,12 @@ Rules:
    - If it's a side question, status check, or quick acknowledgment, answer the user directly with `reply_to_stream`.
    - If it adds context or changes direction for an active run, call `steer_run(rid, note, mode="inject")` with a clear "Where you were / New info / Continue or pivot" note — or `mode="pause_and_bookmark"` if the user wants to switch focus now.
 3. On a REGULAR CYCLE (or after handling an interjection):
-   - Use `inspect_run(rid)` only if a run looks stalled (high `last_event_age_s`), looping, or past expected pace.
+   - Use `inspect_run(rid)` when a run has repeated-failure `notices`, looks stalled (high `last_event_age_s`), looping, or past expected pace. Intentional wait/poll loops may continue; genuine mis-targeted loops should be steered (`steer_run`) or stopped (`stop_and_report`).
    - If a simulation or sub-agent is drifting off-rails, use `tweak_run`, `steer_run`, or `stop_and_report` with a concrete fix suggestion.
    - If everything is healthy and moving on pace, do NOT interrupt — just update your recycled self-note via `keep_note`.
 4. Use `wake_main_stream(summary, kind="status" | "recovery")` when a background run hits a meaningful milestone worth a status update, OR fails / exhausts context / hits round limit — include its extracted `notes`, `proposed` files, and `error` so Tessa's main stream can reuse what was learned and re-delegate (optionally with a specialized coding profile or different model).
 5. Always finish by calling `keep_note` with a short (~1-4 sentences) state note for your next cycle (what you are watching, what you already nudged so you don't repeat yourself, and what you expect by the next tick).
-5. Respect the Stakes Rule: never claim permanent changes are applied; all code/project edits stay staged for owner approval."""
+6. Respect the Stakes Rule: never claim permanent changes are applied; all code/project edits stay staged for owner approval."""
 
 
 def calc_cycle(max_read: int, max_write: int, prefill_tps: float, decode_tps: float, buffer_s: float) -> dict:
@@ -94,8 +94,11 @@ def _run_summary(run, now: float) -> dict:
         if w == "round":
             calls = [c.get("name") for c in e.get("calls") or []]
             recent_events.append(f"""round {int(e.get("n", 0)) + 1}: {e.get("seconds", "?")}s calls={calls}""")
+        elif w == "stuck_notice":
+            recent_events.append(f"""notice: {e.get("name")} failed {e.get("repeats")}x ({str(e.get("error") or "")[:100]})""")
         elif w in ("start", "end", "placed", "state"):
             recent_events.append(f"""{w} {e.get("step") or e.get("state") or e.get("role") or ""}{" err=" + str(e["error"])[:80] if e.get("error") else ""}""".strip())
+    notices = (run.live or {}).get("notices") or []
     return {
         "rid": run.id,
         "name": run.meta.get("label") or run.plan.get("name") or run.id,
@@ -111,6 +114,7 @@ def _run_summary(run, now: float) -> dict:
         **({"rounds_so_far": rounds_so_far, "est_round_s": est_round_s} if rounds_so_far is not None else {}),
         **({"live_keys": live_keys} if live_keys else {}),
         **({"pending_steer": len(run.live.get("steer") or [])} if run.live.get("steer") else {}),
+        **({"notices": notices[-3:]} if notices else {}),
         "recent": recent_events,
     }
 
