@@ -22,10 +22,21 @@ def set_routes(pid: str, urls: list):
     else: ROUTES.pop(pid, None)
 
 def route_urls(p: dict) -> list:
-    """Ordered list of known route URLs for `p`: live measured route order first, then persisted `p['routes']`, then `p['url']`."""
+    """Ordered list of known route URLs for `p`.
+    If the configured `p['url']` changed (e.g. edited in Connections) and no longer matches the head of
+    persisted `p['routes']` or live `ROUTES[pid]`, stale cached routes (like an old localhost:8790) are
+    discarded automatically so `p['url']` is ALWAYS tried first."""
     pid = p.get("id", "")
-    raw = [*(ROUTES.get(pid) or []), *(p.get("routes") or []), p.get("url") or ""]
-    return [u for u in dict.fromkeys(str(x).rstrip("/") for x in raw if str(x or "").strip())]
+    cfg_url = str(p.get("url") or "").rstrip("/")
+    saved = [str(x).rstrip("/") for x in (p.get("routes") or []) if str(x or "").strip()]
+    live = [str(x).rstrip("/") for x in (ROUTES.get(pid) or []) if str(x or "").strip()]
+    if cfg_url and saved and saved[0] != cfg_url:
+        saved = []
+    if cfg_url and live and cfg_url not in live:
+        ROUTES.pop(pid, None)
+        live = []
+    raw = [*(live if live else []), *([cfg_url] if cfg_url else []), *saved]
+    return [u for u in dict.fromkeys(raw) if u]
 
 def _promote_route(pid: str, good_url: str):
     """Moves a responsive failover route to the front of ROUTES[pid] so subsequent calls do not re-hit a dead route."""
@@ -45,9 +56,14 @@ def _slow(p: dict, what: str, t0: float):
     if (dt := time.monotonic() - t0) > SLOW_S: print(f"""[aviary] {p.get("name") or p["id"]} took {dt:.1f} s to answer {what}""", flush=True)
 
 def forget(pid = ""):
-    """Tries a provider (every one, with no id) again on the next call, whatever its wait: after it was woken, or when a person asks the machines again."""
+    """Tries a provider (every one, with no id) again on the next call, clearing BOTH backoff (DOWN) and cached route overrides (ROUTES)."""
     key = pid["id"] if isinstance(pid, dict) else str(pid or "")
-    DOWN.pop(key, None) if key else DOWN.clear()
+    if key:
+        DOWN.pop(key, None)
+        ROUTES.pop(key, None)
+    else:
+        DOWN.clear()
+        ROUTES.clear()
 
 def _lost(p: dict, e: Exception, what: str, url: str = ""):
     """A failed request said as it was: not answering at all (marked down for DOWN_S, Unreachable), or lost on the way (ProviderError)."""
@@ -91,7 +107,9 @@ async def _foreign(p: dict, method: str, path: str, body=None, timeout=60.0):
             DOWN.pop(p["id"], None)
             _promote_route(p["id"], u)
             break
-        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as e:
+            if isinstance(e, httpx.ReadTimeout) and u == urls[-1]:
+                _lost(p, e, "cannot be reached", u)
             last_e = e
             continue
         except httpx.HTTPError as e:
@@ -236,29 +254,38 @@ async def run(p: dict, capability: str, body: dict, rid: str = "", on_event=None
     urls, last_e, last_u = route_urls(p), None, p.get("url", "")
     for u in urls:
         last_u = u
-        try:
-            async with _client(p, HEARD_S, 60.0) as c:
-                async with c.stream("POST", f"{u}/run/{capability}?shape=events", headers={**_head(p), **({"X-Request-Id": rid} if rid else {})}, json=body) as r:
-                    DOWN.pop(p["id"], None); _promote_route(p["id"], u)
-                    if r.status_code != 200: _fail(p, f"""refused {capability} with {r.status_code}: {(await r.aread()).decode(errors="replace")}""")
-                    async for line in r.aiter_lines():
-                        if not line.strip(): continue
-                        ev = json.loads(line)
-                        if on_event: on_event(ev)
-                        t = ev.get("type")
-                        if t in ("text", "thinking"): out[t] += ev["text"]
-                        elif t == "tool_calls": out["tool_calls"] += ev["calls"]
-                        elif t == "result": out["result"] = ev["data"]
-                        elif t == "usage": out["usage"].update({k: v for k, v in ev.items() if k != "type"})
-                        elif t == "job": out["job"] = ev.get("id", "")
-                        elif t == "done": out["reason"] = ev.get("reason", "")
-                        elif t == "error": _fail(p, f"""{capability}: {ev.get("message")}""")
-            return out
-        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
-            last_e = e
-            continue
-        except httpx.ReadTimeout: _fail(p, f"""lost during {capability}: no sign from it for {HEARD_S:.0f} s (it says every 15 s that work is going on); the machine or the way to it went away""")
-        except httpx.HTTPError as e: _lost(p, e, f"lost during {capability}", u)
+        for proto_try in range(2):
+            try:
+                async with _client(p, HEARD_S, 60.0) as c:
+                    async with c.stream("POST", f"{u}/run/{capability}?shape=events", headers={**_head(p), **({"X-Request-Id": rid} if rid else {})}, json=body) as r:
+                        DOWN.pop(p["id"], None); _promote_route(p["id"], u)
+                        if r.status_code != 200: _fail(p, f"""refused {capability} with {r.status_code}: {(await r.aread()).decode(errors="replace")}""")
+                        async for line in r.aiter_lines():
+                            if not line.strip(): continue
+                            ev = json.loads(line)
+                            if on_event: on_event(ev)
+                            t = ev.get("type")
+                            if t in ("text", "thinking"): out[t] += ev["text"]
+                            elif t == "tool_calls": out["tool_calls"] += ev["calls"]
+                            elif t == "result": out["result"] = ev["data"]
+                            elif t == "usage": out["usage"].update({k: v for k, v in ev.items() if k != "type"})
+                            elif t == "job": out["job"] = ev.get("id", "")
+                            elif t == "done": out["reason"] = ev.get("reason", "")
+                            elif t == "error": _fail(p, f"""{capability}: {ev.get("message")}""")
+                return out
+            except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+                last_e = e
+                break
+            except httpx.RemoteProtocolError as e:
+                if proto_try == 0 and not (out["text"] or out["thinking"] or out["tool_calls"] or out["result"]):
+                    await asyncio.sleep(1.5)
+                    continue
+                if u != urls[-1] and not (out["text"] or out["thinking"] or out["tool_calls"] or out["result"]):
+                    last_e = e
+                    break
+                _lost(p, e, f"lost during {capability}", u)
+            except httpx.ReadTimeout: _fail(p, f"""lost during {capability}: no sign from it for {HEARD_S:.0f} s (it says every 15 s that work is going on); the machine or the way to it went away""")
+            except httpx.HTTPError as e: _lost(p, e, f"lost during {capability}", u)
     _lost(p, last_e or httpx.ConnectError("no routes"), f"lost during {capability}", last_u)
 
 async def _tr_run(p: dict, tr: dict, capability: str, body: dict, out: dict, on_event) -> dict:

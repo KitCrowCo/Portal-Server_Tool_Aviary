@@ -81,7 +81,18 @@ class Resources:
     # --- Groups, parts, models, copies ---
 
     def groups(self) -> list:
-        with self._db() as db: return [dict(zip(("id", "kind", "name", "provider"), r)) for r in db.execute("SELECT id, kind, name, provider FROM groups ORDER BY name")]
+        with self._db() as db: rows = [dict(zip(("id", "kind", "name", "provider"), r)) for r in db.execute("SELECT id, kind, name, provider FROM groups ORDER BY name")]
+        if self.lib is not None:
+            out = []
+            for g in rows:
+                pid = g.get("provider") or g.get("id")
+                if pid and pid != PORTAL and self.lib.has("provider", pid):
+                    p = self.lib.get("provider", pid)
+                    g["name"] = p.get("name") or g["name"]
+                    g["kind"] = "server" if p.get("speaks") else "machine"
+                out.append(g)
+            return sorted(out, key=lambda x: str(x.get("name") or "").lower())
+        return rows
 
     def parts(self, grp: str = "") -> list:
         with self._db() as db: return [{**dict(zip(("id", "grp", "kind", "name"), r[:4])), "attrs": json.loads(r[4] or "{}")} for r in db.execute("SELECT id, grp, kind, name, attrs FROM parts" + (" WHERE grp=?" if grp else ""), (grp,) if grp else ())]
