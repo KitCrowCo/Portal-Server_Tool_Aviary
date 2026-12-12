@@ -21,14 +21,14 @@ DEFAULTS = {
     "account": "tessa",
     "role_pin": {},           # optional {"provider": ..., "asset": ...} or {"pool": "Tessa"}; empty = auto / identity model
     "max_read_tokens": 3000,  # fixed prefix + recycled self-note + telemetry + optional tail
-    "max_write_tokens": 300,  # short executive decision + tool calls + self-note
+    "max_write_tokens": 180,  # short executive decision + tool call + self-note (prevents 300-tok runaway on Slot 0)
     "buffer_s": 10.0,         # small deterministic buffer added to read + write windows
     "prefill_tps": None,      # None -> resolved from Aviary.resources or conservative APU default (120 t/s)
     "decode_tps": None,       # None -> resolved from Aviary.resources or conservative APU default (4.0 t/s)
     "cycle_s": None,          # deterministically calculated & persisted on first calibrate()
     "cycle_source": "",       # records how cycle_s was calculated
     "priority": -1,           # background priority on normal ticks; interjection ticks run at priority 2
-    "max_rounds": 4,          # executive tick stays tight: inspect, steer/reply, keep_note
+    "max_rounds": 2,          # 1 inspect/action round + 1 keep_note round (prevents back-to-back Slot 0 loops)
     "think": False,
 }
 FALLBACK_PREFILL_TPS = 120.0
@@ -322,6 +322,9 @@ class Executive:
         if lc == "off" and not interjections: return {"skipped": "off"}
         interjections = list(interjections or [])
         runs = self.active_runs()
+        # Never launch a routine Slot 0 prefill while a live Slot 1 interactive turn (`ai_user_turn`) is actively answering!
+        if not interjections and any(r.plan.get("id") in ("ai_user_turn", "chat_turn") for r in runs):
+            return {"skipped": "interactive_turn_active"}
         just_started = self._just_started
         self._just_started = False
         if not interjections and not runs and not idle_check and not just_started: return {"skipped": "idle"}

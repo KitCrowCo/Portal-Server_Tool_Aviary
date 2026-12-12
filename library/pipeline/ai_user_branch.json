@@ -68,7 +68,7 @@
   "kv_clone_from": {
    "label": "Clone KV from slot before running (-1 = none)",
    "type": "integer",
-   "default": -1,
+   "default": 1,
    "internal": true
   },
   "session": {
@@ -84,6 +84,12 @@
   },
   "kv_pool": {
    "label": "KV pool mode",
+   "default": "",
+   "internal": true
+  },
+  "branch_note": {
+   "label": "Appended branch directive",
+   "type": "long",
    "default": "",
    "internal": true
   }
@@ -145,7 +151,8 @@
     "id_slot",
     "kv_clone_from",
     "session",
-    "kv_pool"
+    "kv_pool",
+    "branch_note"
    ],
    "gives": [
     "text",
@@ -179,7 +186,9 @@
      "proposed": "proposed",
      "notes": "notes"
     },
-    "branch_notify": true
+    "branch_notify": true,
+    "branch_note": "{branch_note}",
+    "append_context": true
    }
   }
  ]

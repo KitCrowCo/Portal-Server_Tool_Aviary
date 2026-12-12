@@ -178,7 +178,8 @@ async def step_ingress_route(config: dict, inputs: dict, ctx) -> dict:
     pics = list(inputs.get("pictures") or [])
     standing = str(inputs.get("standing") or "")
     last_user = next((str(m.get("content") or "") for m in reversed(msgs) if m.get("role") == "user"), "")
-    static_sys = f"{standing}\n\n{STATIC_INTERACTIVE_ROLE}".strip()
+    # Keep messages[0] pure `standing` (identical across Slot 1 and cloned Slot 2+ branches; Slot 1 is the default stream in entity_architecture.json)
+    static_sys = standing.strip()
 
     av = ctx.director.aviary
     cid = ctx.run.meta.get("notify_cid") or ""
@@ -224,13 +225,14 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
     route = tp.get("route") or {}
     slot = _next_branch_slot()
     kind = "task+reasoning" if route.get("needs_task") and route.get("needs_reasoning") else ("task" if route.get("needs_task") else "reasoning")
-    standing = str(inputs.get("standing") or "")
-    branch_sys = f"""{standing}\n\n[Stream role: PARALLEL {kind.upper()} BRANCH (Slot {slot}, thinking enabled, full granted tools). Slot 1 already acknowledged the user and remains free. Execute granted tools directly, use `delegate` (async background by default) if granted for heavy/specialized sub-tasks, use `notify_main` for notable starts or mid-stream milestones, and finish cleanly with concrete verified paths, proposals, and open questions—completion automatically wakes Slot 1.]""".strip()
+    standing = str(inputs.get("standing") or "").strip()
+    branch_note = f"""[Stream role: PARALLEL {kind.upper()} BRANCH (Slot {slot}, thinking enabled, full granted tools). Cloned from Slot 1's prepared conversation state; Slot 1 already acknowledged the user and remains free. Execute granted tools directly, use `delegate` (async background by default) if granted for heavy/specialized sub-tasks, use `notify_main` for notable starts or mid-stream milestones, Work incrementally: every 2-4 reads, save verified findings into `notes` / `LOG.md` or stage an incremental in-place edit (`propose_edit` / `project_propose`) and refine it across rounds instead of waiting until the end. Call `finish` with concrete verified paths, proposals, and open questions - completion automatically wakes Slot 1.]"""
 
     b_ctx = int(inputs.get("branch_num_ctx") or 0) or int(inputs.get("num_ctx") or 32768)
     b_in = {
         "messages": list(inputs.get("talk") or inputs.get("messages") or []),
-        "system": branch_sys,
+        "system": standing,
+        "branch_note": branch_note,
         "blocks": [],
         "fill": dict(inputs.get("fill") or {}),
         "known": list(inputs.get("known") or []),
@@ -240,13 +242,13 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
         "kv_pool": str(inputs.get("kv_pool") or ""),
         "think": True,
         "id_slot": slot,
-        "kv_clone_from": -1,
+        "kv_clone_from": 1,
         "session": f"""{inputs.get("session") or "entity"}-b{slot}""",
     }
     plan_id = "ai_user_branch" if av.lib.has("pipeline", "ai_user_branch") else "tessa_branch"
     plan = av.lib.get("pipeline", plan_id)
     rid = f"""br-{me.id[-8:]}-s{slot}-{int(time.time() * 1000) % 10000}"""
-    prio = max(0, int(me.meta.get("priority", 0)) - 1)
+    prio = 0   # background/parallel branches stay in normal class (0) so Slot 1 interactive (>=1) always outranks them
     label = f"""{kind}: {tp.get("last_user", "")[:45]}"""
     st = await av.beside(me, rid, plan, b_in, {"main": "main"}, label=label, priority=prio)
     r = av.director.runs[rid]
