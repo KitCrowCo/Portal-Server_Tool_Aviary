@@ -1,7 +1,7 @@
 {
  "name": "AI as User: Entity Turn (sDAG ingress -> interactive + branch + vision)",
  "group": "conversation",
- "objective": "True sDAG pipeline for a continuing AI-as-User entity stream: arranges identity + architecture blocks, runs the 4-question ingress router (emitting only active keys), replies immediately on Slot 0 (non-thinking, no inline tools), optionally reads attached images only if image_payload exists, and launches a parallel branch on Slot 2+ only if task_payload exists.",
+ "objective": "True sDAG pipeline for a continuing AI-as-User entity stream: arranges identity + architecture blocks, replies immediately on Slot 1 with 0 ms ingress wait using lightweight inline trigger commands (<trigger:state> for <1s live state blocks, <trigger:task>/<trigger:reason> to spawn Slot 2+ parallel branches, <trigger:steer>/<trigger:stop>/<trigger:nudge>), and optionally reads attached images only if image_payload exists.",
  "roles": {
   "main": {
    "needs": [
@@ -194,24 +194,28 @@
    "label": "Decision node method",
    "pick_from": [
     [
+     "triggers",
+     "Live Slot 1 trigger commands (default - 0ms ingress, instant state blocks)"
+    ],
+    [
      "auto",
-     "Auto (fast script + decision model if set)"
+     "Auto (uses Live Slot 1 trigger commands)"
     ],
     [
      "script",
-     "Fast script only (<1 ms)"
+     "Legacy fast regex script only"
     ],
     [
      "model",
-     "Dedicated decision model (e.g. Kev-9B on N3)"
+     "Legacy external decision model (e.g. Kev-4B on N3)"
     ],
     [
      "self",
-     "Entity's own model (slower)"
+     "Legacy self-decide pre-pass (slower)"
     ]
    ],
-   "default": "auto",
-   "hint": "How the <3s ingress node decides whether a message needs a parallel task/reasoning branch."
+   "default": "triggers",
+   "hint": "Default 'triggers' lets Slot 1 decide directly via lightweight inline trigger tags (zero external router delay, instant <1s state blocks)."
   },
   "decision_model": {
    "label": "Decision model (node|model)",
@@ -369,10 +373,15 @@
     "known",
     "fill",
     "branch_num_ctx",
-    "kv_pool"
+    "kv_pool",
+    "framed",
+    "temperature",
+    "max_tokens"
    ],
    "gives": [
-    "branch_rid"
+    "branch_rid",
+    "final_text",
+    "triggers"
    ],
    "config": {}
   },
