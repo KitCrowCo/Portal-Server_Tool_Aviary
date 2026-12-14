@@ -340,14 +340,14 @@ async def step_ingress_route(config: dict, inputs: dict, ctx) -> dict:
     av = ctx.director.aviary
     cid = ctx.run.meta.get("notify_cid") or ""
 
-    is_bg_wake = last_user.lstrip().startswith("[Background task update") or last_user.lstrip().startswith("[Progress from ")
+    is_bg_wake = last_user.lstrip().startswith(("[Background task update", "[Progress from ", "[State block ("))
     if is_bg_wake:
         route = {"has_attachment": False, "has_image": False, "interject": False, "needs_task": False, "needs_reasoning": False, "mode": "bg_wake", "choice": "chat", "reason": "background task update (reply only)", "ms": 0.0}
         ctx.run.note("ingress_route", step=ctx.step["id"], **route)
         return {
             "route": route,
             "interactive_system": static_sys,
-            "turn_note": "[Turn note: A parallel branch or sub-agent just reported its result/progress above. Summarize it clearly and concisely for the user (including exact files created/proposed and open questions). Do not emit <trigger:task> unless follow-up work is needed.]",
+            "turn_note": "[Turn note: A parallel branch or state block just reported above. Reply concisely if helpful, or reply empty if the report already said everything needed. Do not emit <trigger:task> unless follow-up work is clearly needed.]",
         }
 
     active_branches = sum(1 for r in av.director.runs.values() if r.meta.get("state") in ("running", "stopping") and r.meta.get("notify_cid") == cid and r.plan.get("id") in ("ai_user_branch", "tessa_branch"))
@@ -423,62 +423,28 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
     cid = str(me.meta.get("notify_cid") or "")
     acct = str(inputs.get("reach") or "tessa")
 
+    # Parse triggers strictly from THIS turn's newly generated raw_text (historical messages are NEVER re-triggered!)
     fired = []
     branch_rid = ""
     triggers = parse_triggers(raw_text)
-    visible_parts = [p for p in [strip_triggers(raw_text)] if p]
-    state_exchange = None
     fork_msgs = list(inputs.get("talk") or inputs.get("messages") or [])
     if raw_text.strip():
         fork_msgs.append({"role": "assistant", "content": raw_text})
 
-    # 1. Instant <1s State-Block Trigger (Slot 1 may speak naturally before it; max 1 continuation per turn)
+    # 1. Non-blocking State-Block Trigger: builds compact state block in <5 ms and queues it visibly into chat (Slot 1 finishes immediately!)
     st_trigs = [t for t in triggers if t["kind"] == "state"]
     if st_trigs:
         scope = st_trigs[0]["arg"] or "all"
         t_sb0 = time.perf_counter()
         state_txt = build_state_block(av, owner, cid, acct, scope=scope, talk=inputs.get("talk") or [])
         sb_ms = round((time.perf_counter() - t_sb0) * 1000, 1)
-        framed = list(inputs.get("framed") or [])
-        if framed and "main" in (me.meta.get("bound") or {}):
-            from . import providers
-            b = me.meta["bound"]["main"]
-            p = av.lib.get("provider", b["provider"])
-            state_msg = f"[Live state block ({scope})]:\n{state_txt}\n\n[Continue your response to the user directly from these live facts. Do not repeat <trigger:state>.]"
-            cont_msgs = [
-                *framed,
-                {"role": "assistant", "content": raw_text},
-                {"role": "user", "content": state_msg},
-            ]
-            opts = {
-                "id_slot": 1, "cache_prompt": True, "reasoning_budget": 0,
-                **({"num_ctx": int(inputs["num_ctx"])} if inputs.get("num_ctx") else {}),
-                **({"cache_session": str(inputs["session"])} if inputs.get("session") else {}),
-                **({"kv_pool": str(inputs["kv_pool"])} if inputs.get("kv_pool") else {}),
-                **({"temperature": inputs["temperature"]} if inputs.get("temperature") is not None else {}),
-                **({"num_predict": int(inputs["max_tokens"])} if inputs.get("max_tokens") else {}),
-            }
-            if visible_parts:
-                me.emit(ctx.step, {"type": "text", "text": "\n\n"})
-            t_c0 = time.perf_counter()
-            c_out = await providers.run(
-                p, "chat",
-                {**(b.get("body") or {}), "model": b["asset"], "messages": cont_msgs, "think": False, "options": opts},
-                f"{me.id}.state_cont",
-                on_event=lambda ev: me.emit(ctx.step, ev),
-            )
-            cont_ms = round((time.perf_counter() - t_c0) * 1000, 1)
-            cont_raw = str(c_out.get("text") or "")
-            cont_clean = strip_triggers(cont_raw)
-            if cont_clean:
-                visible_parts.append(cont_clean)
-            state_exchange = {"first_raw": raw_text, "state_msg": state_msg, "cont_raw": cont_raw}
-            fork_msgs.extend([{"role": "user", "content": state_msg}, {"role": "assistant", "content": cont_raw}])
-            fired.append({"kind": "state", "scope": scope, "build_ms": sb_ms, "cont_ms": cont_ms, "chars": len(state_txt)})
-            me.note("trigger_state", step=ctx.step["id"], scope=scope, build_ms=sb_ms, cont_ms=cont_ms, usage=c_out.get("usage") or {})
-            triggers = [t for t in triggers if t["kind"] != "state"] + [t for t in parse_triggers(cont_raw) if t["kind"] != "state"]
+        ex = getattr(av, "executive", None)
+        if ex and ex.wake_main_cb and owner and cid:
+            await ex.wake_main_cb(owner, cid, f"[State block ({scope})]:\n{state_txt}", "state_block")
+        fired.append({"kind": "state", "scope": scope, "build_ms": sb_ms, "chars": len(state_txt)})
+        me.note("trigger_state", step=ctx.step["id"], scope=scope, build_ms=sb_ms, chars=len(state_txt))
 
-    # 2. Execute Action Triggers (task -> self-branch onto Slot 2+, steer, stop, nudge)
+    # 2. Non-blocking Action Triggers (task -> independent Slot 2+ self-branch, steer, stop, nudge)
     for tr in triggers:
         k, arg, attrs = tr["kind"], tr["arg"], tr["attrs"]
         if k == "task" and not branch_rid:
@@ -512,16 +478,15 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
         branch_rid = await _launch_branch(av, me, inputs, fork_msgs, label_hint=str(tp.get("last_user") or ""))
         fired.append({"kind": "task", "source": route.get("mode", "pre"), "rid": branch_rid})
 
-    final_text = "\n\n".join(visible_parts).strip() or strip_triggers(raw_text)
-    if not final_text and branch_rid:
-        final_text = f"Started a parallel branch (`{branch_rid}`) — I'll update you as it progresses."
+    # Keep triggers VISIBLE in chat (TTS strips them separately in media.py) so Stream 1 chat matches exact model history 1:1!
+    final_text = raw_text.strip()
     if fired:
         me.note("triggers_fired", step=ctx.step["id"], triggers=fired)
     return {
         "branch_rid": branch_rid,
         "final_text": final_text,
         "model_raw_text": raw_text,
-        "state_exchange": state_exchange,
+        "state_exchange": None,
         "triggers": fired,
     }
 
