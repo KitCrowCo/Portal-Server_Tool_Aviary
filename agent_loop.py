@@ -684,6 +684,14 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
                 _trace(me, sid, n, t0, got, thinking, text)
                 if cfg["mode"] == "answer" and (text.strip() or idle >= 2): out.update(status="answered", text=text if text.strip() else _NO_ANSWER + (thinking.strip() or "(none)")); break   # an answer with only reasoning is asked for twice before the reasoning is given as the answer
                 idle += 1
+                ever_saved = any(c.get("ok") and c.get("name") in saving for c in state["calls"])
+                if cfg["mode"] == "task" and ever_saved and text.strip():
+                    if idle >= 2:
+                        # Model already staged/saved real work and wrote a complete prose summary twice: finish cleanly instead of looping!
+                        out.update(status="done", text=text.strip())
+                        break
+                    messages.append({"role": "user", "content": "You are in a headless background worker branch - the user CANNOT see or reply to plain text you write here. You already staged/saved changes; if your work is done, call `finish(status='done', summary='...')` right now (put any follow-up questions or next options for the user inside `summary` so the main chat stream can ask them).", "_nudge": True})
+                    continue
                 if idle > 2: out.update(status="stalled", text=text); break
                 messages.append({"role": "user", "content": _nudge(text, thinking, offered) if cfg["mode"] == "task" else _ANSWER_NUDGE, "_nudge": True})
                 continue
@@ -703,6 +711,11 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
                 fitted_res = ("" if ok else "error: ") + await _fit(cfg, ctx, c["name"], res)
                 results.append((c, fitted_res))
                 state["calls"].append({"round": n, "name": c["name"], "arguments": c["arguments"], "ok": ok, **({"error": fitted_res[:300]} if not ok else {})})
+                if ok and c["name"] in ("project_create", "project_propose", "propose_edit", "propose_file", "propose_from_space", "project_issue_status", "project_issue_add"):
+                    _push_fn = (getattr(ctx.director.aviary, "env", None) or {}).get("push_to_client")
+                    _ow_u = me.meta.get("owner") or ""
+                    if _push_fn and _ow_u:
+                        asyncio.ensure_future(_push_fn(_ow_u, {"t": "trigger", "event": "cv-changed", "detail": {"tags": ["approvals", "review", "projects"]}}))
             _trace(me, sid, n, t0, got, thinking, text, calls, {c["id"]: t for c, t in results})
             if finished:
                 passed, feedback = await _check(cfg, ctx, owner, str(finished["arguments"].get("summary", "")), inputs)

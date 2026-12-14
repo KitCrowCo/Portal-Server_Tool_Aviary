@@ -43,9 +43,9 @@ _ATTR_RE = re.compile(r"""([a-z_]+)\s*=\s*["']([^"']*)["']""", re.I)
 _TRIG_TAIL_RE = re.compile(r"<trigger\b[^>]*$", re.I | re.S)
 
 def parse_triggers(text: str) -> list:
-    """Extracts lightweight trigger commands from Slot 1 output: [{"kind", "arg", "attrs"}]."""
+    """Extracts lightweight trigger commands from Slot 1 output in exact textual order: [{"kind", "arg", "attrs"}]."""
     raw = str(text or "")
-    out, spans = [], []
+    found, spans = [], []
     for m in _TRIG_CLOSED_RE.finditer(raw):
         spans.append((m.start(), m.end()))
         kind = (m.group(1) or m.group(2) or "").strip().lower()
@@ -58,7 +58,7 @@ def parse_triggers(text: str) -> list:
             kind = "task"
         if kind in ("state", "task", "steer", "stop", "nudge"):
             arg = body or attrs.get("brief") or attrs.get("scope") or attrs.get("value") or ""
-            out.append({"kind": kind, "arg": arg, "attrs": attrs})
+            found.append((m.start(), {"kind": kind, "arg": arg, "attrs": attrs}))
     for m in _TRIG_BARE_RE.finditer(raw):
         if any(a <= m.start() < b for a, b in spans):
             continue
@@ -67,8 +67,8 @@ def parse_triggers(text: str) -> list:
         if kind == "reason":
             kind = "task"
         arg = attrs.get("brief") or attrs.get("scope") or attrs.get("value") or ""
-        out.append({"kind": kind, "arg": arg, "attrs": attrs})
-    return out
+        found.append((m.start(), {"kind": kind, "arg": arg, "attrs": attrs}))
+    return [item for _, item in sorted(found, key=lambda x: x[0])]
 
 def strip_triggers(text: str) -> str:
     """Removes all complete, bare, or partial `<trigger...>` tags for human UI display & TTS (never used to alter model history)."""
@@ -98,6 +98,14 @@ _INTERJECT_RE = re.compile(
 )
 
 _BRANCH_SEQ = [0]
+_BG_TASKS: set = set()
+
+def _spawn_bg(coro):
+    """Fire-and-forget background task holder (strong reference until done; never blocks Slot 1)."""
+    t = asyncio.create_task(coro)
+    _BG_TASKS.add(t)
+    t.add_done_callback(_BG_TASKS.discard)
+    return t
 
 def _next_branch_slot() -> int:
     _BRANCH_SEQ[0] += 1
@@ -323,6 +331,14 @@ def build_state_block(av, owner: str, cid: str, account: str, scope: str = "all"
                 except Exception:
                     pass
             parts.append(c_txt)
+        try:
+            tp_dir = Path("./data/corvid/temp_pool") / Path(str(owner or "guest")).name
+            if tp_dir.is_dir():
+                tfs = sorted((x for x in tp_dir.iterdir() if x.is_file() and not x.name.startswith(".")), key=lambda x: x.stat().st_mtime, reverse=True)
+                if tfs:
+                    parts.append("Center Temp Pool (" + str(len(tfs)) + " file(s)): " + ", ".join(f"{x.name} ({max(1, x.stat().st_size // 1024)}KB)" for x in tfs[:12]))
+        except Exception:
+            pass
 
     return "\n\n".join(parts)[:1800] or "(no state data available)"
 
@@ -367,15 +383,16 @@ async def step_ingress_route(config: dict, inputs: dict, ctx) -> dict:
 step_ingress_route.warm = True
 
 
-async def _launch_branch(av, me, inputs: dict, fork_msgs: list, label_hint: str = "") -> str:
-    """Forks the stream itself onto Slot 2+ (cloning Slot 1's KV cache INCLUDING Slot 1's triggering message)
-    and gives the branch a brief confirmation that it is now in the parallel loop slot with its full tools."""
+def _launch_branch(av, me, inputs: dict, fork_msgs: list, label_hint: str = "") -> str:
+    """TRUE fire-and-forget branch fork onto Slot 2+: returns `rid` immediately (<0.5 ms) so NOTHING blocks Slot 1.
+    Any launch/placement failure is handed cleanly to Slot 0 Executive (`on_run_failed`)."""
     slot = _next_branch_slot()
     standing = str(inputs.get("standing") or "").strip()
     branch_confirm = (
         f"[Stream role: PARALLEL BRANCH (Slot {slot}, cloned from Slot 1). "
-        f"Confirmed: you are now in the parallel tool/reasoning loop slot with your full granted tools while Slot 1 stays free for conversation. "
-        f"Continue directly from your trigger; work incrementally and call finish when done.]"
+        f"Confirmed: you are now in a headless background tool/reasoning loop slot with your full granted tools while Slot 1 stays free for conversation. "
+        f"IMPORTANT: The user CANNOT see or reply to plain text you write here - NEVER ask the user follow-up questions in plain text. "
+        f"Work incrementally, and as soon as your work/proposals are done, call finish(status='done', summary='...') immediately (put any questions or next-step suggestions for the user inside summary).]"
     )
     b_ctx = int(inputs.get("branch_num_ctx") or 0) or int(inputs.get("num_ctx") or 32768)
     b_in = {
@@ -398,10 +415,27 @@ async def _launch_branch(av, me, inputs: dict, fork_msgs: list, label_hint: str 
     plan = av.lib.get("pipeline", plan_id)
     rid = f"""br-{me.id[-8:]}-s{slot}-{int(time.time() * 1000) % 10000}"""
     label = f"""branch: {(label_hint or (inputs.get("task_payload") or {}).get("last_user") or "")[:45]}"""
-    st = await av.beside(me, rid, plan, b_in, {"main": "main"}, label=label, priority=0)
-    r = av.director.runs[rid]
-    r.meta.update(by=f"""ai:{inputs.get("reach") or "tessa"}""", tool="ai_user_branch", branch_slot=slot)
-    me.note("branch_spawned", branch_rid=rid, slot=slot, label=label, state=st)
+    owner = str(me.meta.get("owner") or "")
+    cid = str(me.meta.get("notify_cid") or "")
+    acct = str(inputs.get("reach") or "tessa")
+
+    async def _do_launch():
+        try:
+            st = await av.beside(me, rid, plan, b_in, {"main": "main"}, label=label, priority=0)
+            if (r := av.director.runs.get(rid)):
+                r.meta.update(by=f"ai:{acct}", tool="ai_user_branch", branch_slot=slot)
+            me.note("branch_spawned", branch_rid=rid, slot=slot, label=label, state=st)
+            _push = (getattr(av, "env", None) or {}).get("push_to_client")
+            if _push and owner:
+                await _push(owner, {"t": "trigger", "event": "cv-changed", "detail": {"tags": ["tessa:tasks", "tessa:status"]}})
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            me.note("branch_launch_failed", branch_rid=rid, slot=slot, error=err)
+            ex = getattr(av, "executive", None)
+            if ex and hasattr(ex, "on_run_failed"):
+                ex.on_run_failed(rid, label, f"Branch launch failed: {err}", user=owner, cid=cid)
+
+    _spawn_bg(_do_launch())
     return rid
 
 
@@ -440,15 +474,15 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
         sb_ms = round((time.perf_counter() - t_sb0) * 1000, 1)
         ex = getattr(av, "executive", None)
         if ex and ex.wake_main_cb and owner and cid:
-            await ex.wake_main_cb(owner, cid, f"[State block ({scope})]:\n{state_txt}", "state_block")
+            _spawn_bg(ex.wake_main_cb(owner, cid, f"[State block ({scope})]:\n{state_txt}", "state_block"))
         fired.append({"kind": "state", "scope": scope, "build_ms": sb_ms, "chars": len(state_txt)})
         me.note("trigger_state", step=ctx.step["id"], scope=scope, build_ms=sb_ms, chars=len(state_txt))
 
-    # 2. Non-blocking Action Triggers (task -> independent Slot 2+ self-branch, steer, stop, nudge)
-    for tr in triggers:
+    # 2. Non-blocking Action Triggers (max 1 trigger executed per Slot 1 turn; task -> independent Slot 2+ self-branch, steer, stop, nudge)
+    for tr in ([] if fired else triggers[:1]):
         k, arg, attrs = tr["kind"], tr["arg"], tr["attrs"]
         if k == "task" and not branch_rid:
-            branch_rid = await _launch_branch(av, me, inputs, fork_msgs, label_hint=arg or str(tp.get("last_user") or ""))
+            branch_rid = _launch_branch(av, me, inputs, fork_msgs, label_hint=arg or str(tp.get("last_user") or ""))
             fired.append({"kind": "task", "rid": branch_rid, **({"note": arg[:80]} if arg else {})})
         elif k == "steer":
             ex = getattr(av, "executive", None)
@@ -475,7 +509,7 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
 
     # 3. Honor explicit one-shot override / legacy script / legacy model route if no trigger already launched a branch
     if not branch_rid and (route.get("needs_task") or route.get("needs_reasoning")):
-        branch_rid = await _launch_branch(av, me, inputs, fork_msgs, label_hint=str(tp.get("last_user") or ""))
+        branch_rid = _launch_branch(av, me, inputs, fork_msgs, label_hint=str(tp.get("last_user") or ""))
         fired.append({"kind": "task", "source": route.get("mode", "pre"), "rid": branch_rid})
 
     # Keep triggers VISIBLE in chat (TTS strips them separately in media.py) so Stream 1 chat matches exact model history 1:1!
@@ -530,12 +564,131 @@ class BranchNotifyTools:
         return {}
 
 
+
+
+# --- Center Collab Temp Pool Toolset (for Slot 2+ branches & delegated sub-agents; never on Slot 0 Executive) ---
+
+_TPOOL_IMG_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+
+class TempPoolTools:
+    """Gives Slot 2+ branches & delegated sub-agents direct access to the user's Center Collab Temp Staged Pool (`data/corvid/temp_pool/<owner>/`)."""
+    def __init__(self, cfg, ctx):
+        self.cfg, self.ctx = cfg, ctx
+        self.owner = str(ctx.run.meta.get("owner") or "")
+        self.root = (Path("./data/corvid/temp_pool") / Path(self.owner or "guest").name).resolve()
+
+    def _safe(self, name: str) -> Path:
+        clean = Path(str(name or "").strip()).name
+        if not clean or clean in (".", ".."):
+            raise ValueError("give a file name inside the temp pool")
+        p = (self.root / clean).resolve()
+        if p.parent != self.root:
+            raise ValueError("path outside temp pool")
+        return p
+
+    def _read_text(self, p: Path) -> str:
+        bi = ((getattr(self.ctx.director.aviary, "env", None) or {}).get("tools") or {}).get("built_ins")
+        if bi and hasattr(bi, "extract_file_text"):
+            t = bi.extract_file_text(p)
+            if t: return t
+        try: return p.read_bytes().decode("utf-8")
+        except UnicodeDecodeError: return "[binary file - no plain text could be extracted]"
+
+    async def open(self) -> str:
+        if not self.root.is_dir():
+            return ""
+        fs = sorted(x.name for x in self.root.iterdir() if x.is_file() and not x.name.startswith("."))
+        if not fs:
+            return ""
+        return f"""Center Temp Pool (staged in-process files): {", ".join(fs[:16])}. Use temp_pool_list, temp_pool_read, temp_pool_search, temp_pool_see (for images), or temp_pool_write."""
+
+    async def tools(self) -> list:
+        from . import agent_loop as AL
+        return [
+            AL._tool("temp_pool_list", "List all staged files in the user's Center Collab Temp Pool with sizes and token estimates.", {}, [], read_only=True),
+            AL._tool("temp_pool_read", "Read extracted text of a file in the Center Collab Temp Pool (supports start/chars slicing for large files).", {"name": AL._p("string", "file name from temp_pool_list"), "start": AL._p("integer", "start character offset (default 0)"), "chars": AL._p("integer", "characters to read (default 12000)")}, ["name"], read_only=True),
+            AL._tool("temp_pool_search", "Search lines in one or all text files in the Center Collab Temp Pool (case-insensitive).", {"query": AL._p("string", "text to find"), "name": AL._p("string", "optional file name (empty = search all temp pool files)")}, ["query"], read_only=True),
+            AL._tool("temp_pool_write", "Write or update an in-process working file/artifact in the Center Collab Temp Pool (immediately visible in Center Workspace).", {"name": AL._p("string", "file name, e.g. analysis.md"), "content": AL._p("string", "full text content")}, ["name", "content"]),
+            AL._tool("temp_pool_see", "Inspect an image file in the Center Collab Temp Pool using the vision (eyes) model.", {"name": AL._p("string", "image file name from temp_pool_list"), "question": AL._p("string", "what to inspect or read in the image")}, ["name"], read_only=True),
+        ]
+
+    async def call(self, name: str, a: dict):
+        if name == "temp_pool_list":
+            if not self.root.is_dir(): return True, "[]"
+            out = []
+            for f in sorted((x for x in self.root.iterdir() if x.is_file() and not x.name.startswith(".")), key=lambda x: x.stat().st_mtime, reverse=True):
+                st = f.stat()
+                is_img = f.suffix.lower() in _TPOOL_IMG_EXT
+                out.append({"name": f.name, "bytes": st.st_size, "kind": "image" if is_img else "text", "est_tokens": 0 if is_img else max(1, st.st_size // 4)})
+            return True, json.dumps(out, ensure_ascii=False)
+        if name == "temp_pool_read":
+            p = self._safe(a.get("name"))
+            if not p.is_file(): return False, f"no file {p.name!r} in temp pool"
+            if p.suffix.lower() in _TPOOL_IMG_EXT: return False, f"{p.name} is an image - call temp_pool_see(name={p.name!r}) instead"
+            txt = self._read_text(p)
+            st_i, ch_n = max(0, int(a.get("start") or 0)), max(1, int(a.get("chars") or 12000))
+            return True, f"{txt[st_i:st_i + ch_n]}\n[{max(0, len(txt) - st_i - ch_n)} more chars after this; total {len(txt)} chars]"
+        if name == "temp_pool_search":
+            q = str(a.get("query") or "").strip().lower()
+            if not q: return False, "query is empty"
+            if not self.root.is_dir(): return True, "(temp pool empty)"
+            targets = [self._safe(a["name"])] if a.get("name") else sorted(x for x in self.root.iterdir() if x.is_file() and not x.name.startswith(".") and x.suffix.lower() not in _TPOOL_IMG_EXT)
+            hits = []
+            for p in targets:
+                if not p.is_file(): continue
+                for ln_no, ln in enumerate(self._read_text(p).splitlines(), 1):
+                    if q in ln.lower():
+                        hits.append(f"{p.name}:{ln_no}: {ln[:220]}")
+                        if len(hits) >= 60: break
+                if len(hits) >= 60: break
+            return True, "\n".join(hits) or "(no matches)"
+        if name == "temp_pool_write":
+            p = self._safe(a.get("name"))
+            self.root.mkdir(parents=True, exist_ok=True)
+            txt = str(a.get("content") or "")
+            p.write_text(txt, encoding="utf-8")
+            _push = (getattr(self.ctx.director.aviary, "env", None) or {}).get("push_to_client")
+            if _push and self.owner:
+                _spawn_bg(_push(self.owner, {"t": "trigger", "event": "cv-changed", "detail": {"tags": ["temp_pool"]}}))
+            return True, json.dumps({"written": p.name, "chars": len(txt), "location": "center_temp_pool"})
+        if name == "temp_pool_see":
+            p = self._safe(a.get("name"))
+            if not p.is_file(): return False, f"no file {p.name!r} in temp pool"
+            if p.suffix.lower() not in _TPOOL_IMG_EXT: return False, f"{p.name} is not an image - call temp_pool_read instead"
+            import io as _io, base64 as _b64
+            from PIL import Image, ImageOps
+            im = ImageOps.exif_transpose(Image.open(p)).convert("RGB")
+            im.thumbnail((1600, 1600))
+            buf = _io.BytesIO(); im.save(buf, "JPEG", quality=90)
+            img_b64 = _b64.b64encode(buf.getvalue()).decode()
+            av = self.ctx.director.aviary
+            from . import roles, providers
+            try:
+                b = await roles.place(av.lib, "eyes", {"needs": ["vision"]}, roles.candidates(av.lib, "eyes", ["default"]), None, {}, self.owner)
+            except Exception:
+                b = (self.ctx.run.meta.get("bound") or {}).get("main")
+            if not b: return False, "no vision-capable model available right now"
+            pr_node = av.lib.get("provider", b["provider"])
+            q = str(a.get("question") or "Describe everything concretely visible in this image, including any readable text.")
+            res = await providers.run(pr_node, "vision", {"model": b["asset"], "messages": [{"role": "user", "content": q, "images": [img_b64]}], "think": False})
+            return True, str(res.get("text") or "(vision returned empty)")
+        return False, f"unknown tool {name!r}"
+
+    async def close(self, status) -> dict:
+        return {}
+
+
 try:
     from . import agent_loop as _AL
     _AL.register_toolset(
         "branch_notify",
         BranchNotifyTools,
         lambda cfg: bool(cfg.get("branch_notify")) and not (cfg.get("_profile") or cfg.get("delegate") or cfg.get("background")),
+    )
+    _AL.register_toolset(
+        "temp_pool",
+        TempPoolTools,
+        lambda cfg: not cfg.get("executive") and bool(cfg.get("reach") or cfg.get("branch_notify") or cfg.get("temp_pool")),
     )
 except Exception:
     pass
