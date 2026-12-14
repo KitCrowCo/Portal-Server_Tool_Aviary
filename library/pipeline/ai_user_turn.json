@@ -1,7 +1,7 @@
 {
  "name": "AI as User: Entity Turn (sDAG ingress -> interactive + branch + vision)",
  "group": "conversation",
- "objective": "True sDAG pipeline for a continuing AI-as-User entity stream: arranges identity + architecture blocks, replies immediately on Slot 1 with 0 ms ingress wait using lightweight inline trigger commands (<trigger:state> for <1s live state blocks, <trigger:task>/<trigger:reason> to spawn Slot 2+ parallel branches, <trigger:steer>/<trigger:stop>/<trigger:nudge>), and optionally reads attached images only if image_payload exists.",
+ "objective": "True sDAG pipeline for a continuing AI-as-User entity stream: arranges identity + architecture blocks, replies immediately on Slot 1 with 0 ms ingress wait using lightweight inline trigger commands (<trigger:state> for <1s live state blocks, bare <trigger:task> to self-branch onto Slot 2+ with cloned KV, <trigger:steer>/<trigger:stop>/<trigger:nudge>), preserving triggers in the conversation tree so Slot 1 KV stays warm.",
  "roles": {
   "main": {
    "needs": [
@@ -381,6 +381,8 @@
    "gives": [
     "branch_rid",
     "final_text",
+    "model_raw_text",
+    "state_exchange",
     "triggers"
    ],
    "config": {}

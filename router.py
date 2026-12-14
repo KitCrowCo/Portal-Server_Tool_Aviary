@@ -1,59 +1,79 @@
-"""router.py - Live Slot 1 Trigger Commands & Parallel Branch Launcher for an AI-as-User entity (ai_user_turn.json).
+"""router.py - True Inline Trigger Commands & Self-Branching Launcher for an AI-as-User entity (ai_user_turn.json).
 
 Slot layout:
   - Slot 0: Executive Function Loop (independent timed loop)
-  - Slot 1: Primary Interaction Stream (interactive, non-thinking, no heavy tool schemas, static prefix for warm KV reuse)
-  - Slot 2+: Parallel Task / Reasoning Branches (thinking enabled, full granted tools, KV-cloned from Slot 1 on round 0)
+  - Slot 1: Primary Interaction Stream (interactive, non-thinking, lightweight inline trigger tags)
+  - Slot 2+: Parallel Task / Reasoning Branches (forked directly from Slot 1's KV cache with full granted tools)
 
-Decision architecture (`decision_method = "triggers"`, default):
-  1. Zero-delay ingress (<1 ms): no external Kev/decide model stall before Slot 1 begins replying.
-  2. Slot 1 itself has full conversation + project context warm in KV and emits lightweight inline trigger tags only when needed:
-       - `<trigger:state>status|projects|approvals|grants|center|all</trigger:state>` -> deterministic <5ms compact state block + 1 fast Slot 1 continuation (<1s read on warm KV!)
-       - `<trigger:task>concise brief</trigger:task>` -> spawns Slot 2+ parallel task/tool branch
-       - `<trigger:reason>concise brief</trigger:reason>` -> spawns Slot 2+ parallel deep-reasoning branch
-       - `<trigger:steer target="rid|latest">note</trigger:steer>` -> injects live course correction into a running branch
-       - `<trigger:stop>rid|all</trigger:stop>` -> stops a running branch (or all)
-       - `<trigger:nudge/>` -> wakes Slot 0 executive loop immediately
-  3. Trigger tags are stripped cleanly from visible chat text & TTS (`strip_triggers` / `media.plain`).
-  4. Legacy `script` / `model` modes and one-shot `route_override` remain supported when explicitly selected."""
+How triggers work (not tool calls):
+  - `<trigger:task>` (bare, `<trigger:task/>`, or `<trigger:task>...</trigger:task>`):
+    Forks the stream itself onto Slot 2+ (cloning Slot 1's live KV cache INCLUDING the assistant turn that emitted `<trigger:task>`).
+    Slot 1 finishes talking freely; Slot 2+ receives a brief confirmation that it is now in a parallel loop slot with its tools and continues directly.
+  - `<trigger:state>SCOPE</trigger:state>`:
+    Slot 1 may speak naturally before it (e.g. "Let me check what's running... <trigger:state>status</trigger:state>").
+    Portal builds a deterministic compact state block (<5 ms) and immediately runs the continuing Slot 1 turn (<1 s read on warm KV).
+  - `<trigger:steer target="latest">note</trigger:steer>`, `<trigger:stop>all</trigger:stop>`, `<trigger:nudge/>`:
+    Immediate control triggers for running branches and Slot 0.
+  - Conversation Tree Preservation:
+    `model_raw_text` and `state_exchange` keep exact trigger tokens & state blocks inside the model's conversation history so Slot 1's KV cache never invalidates between turns, while `final_text` / `media.plain` hide raw tags from human display and TTS."""
 import re, json, time, asyncio
 from pathlib import Path
 
 STATIC_INTERACTIVE_ROLE = (
     "[Stream role: PRIMARY INTERACTIVE STREAM (Slot 1, non-thinking, lightweight inline triggers only). "
-    "Respond concisely and directly. Use `<trigger:state>...</trigger:state>` when you need live status/projects/approvals/grants/center-file facts before answering, "
-    "and `<trigger:task>brief</trigger:task>` or `<trigger:reason>brief</trigger:reason>` when tools, file/project edits, or deep work are needed.]"
+    "Respond concisely and directly. Use `<trigger:state>...</trigger:state>` when you need live status/projects/approvals/grants/center-file facts, "
+    "and `<trigger:task>` when tools, file/project edits, or deeper work are needed.]"
 )
 
-# --- Trigger Tag Parser & Stripper (forgiving of canonical and shorthand XML forms) ---
+# --- Trigger Tag Parser & Stripper ---
+# Supports:
+#   1. Paired tags:      <trigger:state>status</trigger:state>, <trigger:steer target="latest">note</trigger:steer>
+#   2. Self-closing:     <trigger:task/>, <trigger:nudge/>
+#   3. Bare open tags:   <trigger:task>, <trigger:nudge>, <trigger:stop> (no closing tag needed!)
 
-_TRIG_RE = re.compile(
+_TRIG_CLOSED_RE = re.compile(
     r"""<trigger(?:\s*:\s*([a-z_]+)|\s+name\s*=\s*["']([a-z_]+)["'])([^>]*?)(?:/>|>(.*?)</trigger(?:\s*:\s*[a-z_]+)?>)""",
     re.I | re.S,
 )
+_TRIG_BARE_RE = re.compile(
+    r"""<trigger(?:\s*:\s*(task|reason|nudge|stop|state|steer)|\s+name\s*=\s*["'](task|reason|nudge|stop|state|steer)["'])([^>]*?)>""",
+    re.I,
+)
 _ATTR_RE = re.compile(r"""([a-z_]+)\s*=\s*["']([^"']*)["']""", re.I)
-_TRIG_TAIL_RE = re.compile(r"<trigger\b[^>]*$|<trigger(?::[a-z_]*)?[^>]*>[^<]*$", re.I | re.S)
+_TRIG_TAIL_RE = re.compile(r"<trigger\b[^>]*$", re.I | re.S)
 
 def parse_triggers(text: str) -> list:
     """Extracts lightweight trigger commands from Slot 1 output: [{"kind", "arg", "attrs"}]."""
-    out = []
-    for m in _TRIG_RE.finditer(str(text or "")):
+    raw = str(text or "")
+    out, spans = [], []
+    for m in _TRIG_CLOSED_RE.finditer(raw):
+        spans.append((m.start(), m.end()))
         kind = (m.group(1) or m.group(2) or "").strip().lower()
         attr_s = m.group(3) or ""
         body = (m.group(4) or "").strip()
         attrs = {k.lower(): v.strip() for k, v in _ATTR_RE.findall(attr_s)}
         if not kind and "name" in attrs:
             kind = attrs["name"].lower()
-        if kind in ("branch", "tool", "tools"):
-            kind = "reason" if attrs.get("kind", "").lower().startswith("reason") else "task"
-        if kind in ("state", "task", "reason", "steer", "stop", "nudge"):
+        if kind in ("branch", "tool", "tools", "reason"):
+            kind = "task"
+        if kind in ("state", "task", "steer", "stop", "nudge"):
             arg = body or attrs.get("brief") or attrs.get("scope") or attrs.get("value") or ""
             out.append({"kind": kind, "arg": arg, "attrs": attrs})
+    for m in _TRIG_BARE_RE.finditer(raw):
+        if any(a <= m.start() < b for a, b in spans):
+            continue
+        kind = (m.group(1) or m.group(2) or "").strip().lower()
+        attrs = {k.lower(): v.strip() for k, v in _ATTR_RE.findall(m.group(3) or "")}
+        if kind == "reason":
+            kind = "task"
+        arg = attrs.get("brief") or attrs.get("scope") or attrs.get("value") or ""
+        out.append({"kind": kind, "arg": arg, "attrs": attrs})
     return out
 
 def strip_triggers(text: str) -> str:
-    """Removes all complete or trailing partial `<trigger...>` tags so raw tags never reach visible chat or TTS."""
-    s = _TRIG_RE.sub("", str(text or ""))
+    """Removes all complete, bare, or partial `<trigger...>` tags for human UI display & TTS (never used to alter model history)."""
+    s = _TRIG_CLOSED_RE.sub("", str(text or ""))
+    s = _TRIG_BARE_RE.sub("", s)
     s = _TRIG_TAIL_RE.sub("", s)
     return re.sub(r"\n{3,}", "\n\n", s).strip()
 
@@ -117,7 +137,7 @@ def classify_fast(content: str, files: list = None, main_busy: bool = False, act
 
 
 async def route_message(aviary, content: str, files: list = None, main_busy: bool = False, active_branches: int = 0, use_model: bool = True, timeout_s: float = 2.2, decision_method: str = "triggers", decision_model: str = "", main_binding: dict = None, route_override: str = "") -> dict:
-    """Routes incoming turn. Default `triggers` / `auto` mode completes in <1 ms and delegates decisions to Slot 1's live inline trigger commands."""
+    """Routes incoming turn. Default `triggers` / `auto` mode completes in <1 ms and delegates decisions to Slot 1's live inline triggers."""
     t0_all = time.perf_counter()
     txt = str(content or "").strip()
     files = list(files or [])
@@ -125,14 +145,11 @@ async def route_message(aviary, content: str, files: list = None, main_busy: boo
     method = str(decision_method or "triggers").strip().lower()
 
     ov = str(route_override or "").strip().lower()
-    if ov in ("task", "tool", "tools"):
-        return {"has_attachment": bool(files), "has_image": has_img, "interject": False, "needs_task": True, "needs_reasoning": False, "method": method, "mode": "override", "model": "", "choice": "task", "reason": "user override: force tool branch", "ms": 0.0, "input_preview": txt[:160], "instructions": "", "choices": {}, "probabilities": None, "confidence": None, "error": ""}
-    if ov in ("reason", "reasoning"):
-        return {"has_attachment": bool(files), "has_image": has_img, "interject": False, "needs_task": False, "needs_reasoning": True, "method": method, "mode": "override", "model": "", "choice": "reason", "reason": "user override: force reasoning branch", "ms": 0.0, "input_preview": txt[:160], "instructions": "", "choices": {}, "probabilities": None, "confidence": None, "error": ""}
+    if ov in ("task", "tool", "tools", "reason", "reasoning"):
+        return {"has_attachment": bool(files), "has_image": has_img, "interject": False, "needs_task": True, "needs_reasoning": False, "method": method, "mode": "override", "model": "", "choice": "task", "reason": "user override: force parallel branch", "ms": 0.0, "input_preview": txt[:160], "instructions": "", "choices": {}, "probabilities": None, "confidence": None, "error": ""}
     if ov in ("chat", "reply"):
         return {"has_attachment": bool(files), "has_image": has_img, "interject": False, "needs_task": False, "needs_reasoning": False, "method": method, "mode": "override", "model": "", "choice": "chat", "reason": "user override: chat only", "ms": 0.0, "input_preview": txt[:160], "instructions": "", "choices": {}, "probabilities": None, "confidence": None, "error": ""}
 
-    # Default: Live Slot 1 Inline Trigger Commands (0 ms ingress wait!)
     if method in ("", "triggers", "auto"):
         return {
             "has_attachment": bool(files), "has_image": has_img,
@@ -144,20 +161,18 @@ async def route_message(aviary, content: str, files: list = None, main_busy: boo
             "probabilities": None, "confidence": None, "error": "",
         }
 
-    # Legacy modes: script / model / self
     base = classify_fast(content, files=files, main_busy=main_busy, active_branches=active_branches)
     base.update(method=method, model="", mode="fast_script", input_preview=txt[:160], instructions="", choices={}, choice="", probabilities=None, confidence=None, error="")
     if method == "script" or not use_model or base["needs_task"] or base["needs_reasoning"]:
-        base["choice"] = "task" if base["needs_task"] else ("reason" if base["needs_reasoning"] else "chat")
+        base["choice"] = "task" if (base["needs_task"] or base["needs_reasoning"]) else "chat"
         base["ms"] = round((time.perf_counter() - t0_all) * 1000, 2)
         return base
 
     instructions = "How should the AI assistant route this incoming user message?"
     state_str = f"Active parallel branches: {active_branches}. User message: {txt[:800]}"
     choices = {
-        "chat": "Normal conversation, greeting, clarification, or quick question needing no tools or deep reasoning.",
-        "task": "Requires tools, checking/creating/editing files or Muninn projects, searching memory, checking background status, or delegating work.",
-        "reason": "Requires deep multi-step analysis, architecture design, math/physics, or careful trade-off evaluation before answering.",
+        "chat": "Normal conversation, greeting, clarification, or quick question needing no tools or parallel branch.",
+        "task": "Requires tools, checking/creating/editing files or Muninn projects, deep multi-step reasoning, or delegating work.",
     }
     base.update(instructions=instructions, state=state_str[:240], choices=choices)
     t0 = time.perf_counter()
@@ -186,7 +201,6 @@ async def route_message(aviary, content: str, files: list = None, main_busy: boo
         choice = str(rd.get("choice") or "").strip().lower()
         base.update(mode=str(rd.get("mode") or "decide"), choice=choice, probabilities=rd.get("probabilities"), confidence=rd.get("confidence"), node_ms=rd.get("ms"))
         if choice == "task": base.update(needs_task=True, reason=f"decide({base['mode']}): task")
-        elif choice == "reason": base.update(needs_reasoning=True, reason=f"decide({base['mode']}): reasoning")
         elif choice == "chat": base.update(reason=f"decide({base['mode']}): chat")
         base["ms"] = round((time.perf_counter() - t0) * 1000, 2)
     except Exception as e:
@@ -313,12 +327,10 @@ def build_state_block(av, owner: str, cid: str, account: str, scope: str = "all"
     return "\n\n".join(parts)[:1800] or "(no state data available)"
 
 
-# --- sDAG Step Types (data-wired ordering; omitted keys leave downstream nodes unreached!) ---
+# --- sDAG Step Types ---
 
 async def step_ingress_route(config: dict, inputs: dict, ctx) -> dict:
-    """sDAG ingress node:
-    - In default `triggers` / `auto` mode: <1 ms ingress (no external decide model delay!), lets Slot 1 decide via inline trigger commands.
-    - Emits `task_payload` in `triggers` mode so `branch_launch` runs right after `reply` to inspect & execute any emitted triggers."""
+    """Zero-delay ingress node: in default `triggers` / `auto` mode, finishes in <1 ms and lets Slot 1 trigger branches/state directly."""
     msgs = list(inputs.get("talk") or inputs.get("messages") or [])
     pics = list(inputs.get("pictures") or [])
     standing = str(inputs.get("standing") or "")
@@ -335,7 +347,7 @@ async def step_ingress_route(config: dict, inputs: dict, ctx) -> dict:
         return {
             "route": route,
             "interactive_system": static_sys,
-            "turn_note": "[Turn note: A parallel branch or sub-agent just reported its result/progress above. Summarize it clearly and concisely for the user (including exact files created/proposed and open questions). Do not emit a task trigger unless follow-up work is clearly needed.]",
+            "turn_note": "[Turn note: A parallel branch or sub-agent just reported its result/progress above. Summarize it clearly and concisely for the user (including exact files created/proposed and open questions). Do not emit <trigger:task> unless follow-up work is needed.]",
         }
 
     active_branches = sum(1 for r in av.director.runs.values() if r.meta.get("state") in ("running", "stopping") and r.meta.get("notify_cid") == cid and r.plan.get("id") in ("ai_user_branch", "tessa_branch"))
@@ -344,8 +356,7 @@ async def step_ingress_route(config: dict, inputs: dict, ctx) -> dict:
 
     turn_note = ""
     if route["needs_task"] or route["needs_reasoning"]:
-        kind = "task+reasoning" if route["needs_task"] and route["needs_reasoning"] else ("task/tool" if route["needs_task"] else "deep reasoning")
-        turn_note = f"[Turn note: The sDAG is launching a parallel {kind} branch (with full tools) asynchronously. Reply in 1-2 natural sentences confirming you started it and will report back when it finishes.]"
+        turn_note = "[Turn note: A parallel branch (with full tools and thinking) is launching asynchronously on Slot 2+. Reply briefly confirming you are working on it and will report back.]"
 
     out = {"route": route, "interactive_system": static_sys, "turn_note": turn_note}
     if pics:
@@ -356,17 +367,21 @@ async def step_ingress_route(config: dict, inputs: dict, ctx) -> dict:
 step_ingress_route.warm = True
 
 
-async def _launch_branch(av, me, inputs: dict, kind: str, brief: str) -> str:
+async def _launch_branch(av, me, inputs: dict, fork_msgs: list, label_hint: str = "") -> str:
+    """Forks the stream itself onto Slot 2+ (cloning Slot 1's KV cache INCLUDING Slot 1's triggering message)
+    and gives the branch a brief confirmation that it is now in the parallel loop slot with its full tools."""
     slot = _next_branch_slot()
     standing = str(inputs.get("standing") or "").strip()
-    brief_line = f" Task brief from Slot 1: {brief}" if brief else ""
-    branch_note = f"""[Stream role: PARALLEL {kind.upper()} BRANCH (Slot {slot}, thinking enabled, full granted tools). Cloned from Slot 1's prepared conversation state; Slot 1 already acknowledged the user and remains free.{brief_line} Execute granted tools directly, use `delegate` (async background by default) if granted for heavy/specialized sub-tasks, use `notify_main` for notable starts or mid-stream milestones. Work incrementally: every 2-4 reads, save verified findings into `notes` / `LOG.md` or stage an incremental in-place edit (`propose_edit` / `project_propose`) and refine it across rounds instead of waiting until the end. Call `finish` with concrete verified paths, proposals, and open questions - completion automatically wakes Slot 1.]"""
-
+    branch_confirm = (
+        f"[Stream role: PARALLEL BRANCH (Slot {slot}, cloned from Slot 1). "
+        f"Confirmed: you are now in the parallel tool/reasoning loop slot with your full granted tools while Slot 1 stays free for conversation. "
+        f"Continue directly from your trigger; work incrementally and call finish when done.]"
+    )
     b_ctx = int(inputs.get("branch_num_ctx") or 0) or int(inputs.get("num_ctx") or 32768)
     b_in = {
-        "messages": list(inputs.get("talk") or inputs.get("messages") or []),
+        "messages": list(fork_msgs),
         "system": standing,
-        "branch_note": branch_note,
+        "branch_note": branch_confirm,
         "blocks": [],
         "fill": dict(inputs.get("fill") or {}),
         "known": list(inputs.get("known") or []),
@@ -382,20 +397,24 @@ async def _launch_branch(av, me, inputs: dict, kind: str, brief: str) -> str:
     plan_id = "ai_user_branch" if av.lib.has("pipeline", "ai_user_branch") else "tessa_branch"
     plan = av.lib.get("pipeline", plan_id)
     rid = f"""br-{me.id[-8:]}-s{slot}-{int(time.time() * 1000) % 10000}"""
-    label = f"""{kind}: {(brief or (inputs.get("task_payload") or {}).get("last_user") or "")[:45]}"""
+    label = f"""branch: {(label_hint or (inputs.get("task_payload") or {}).get("last_user") or "")[:45]}"""
     st = await av.beside(me, rid, plan, b_in, {"main": "main"}, label=label, priority=0)
     r = av.director.runs[rid]
     r.meta.update(by=f"""ai:{inputs.get("reach") or "tessa"}""", tool="ai_user_branch", branch_slot=slot)
-    me.note("branch_spawned", branch_rid=rid, slot=slot, kind=kind, brief=brief[:160], state=st)
+    me.note("branch_spawned", branch_rid=rid, slot=slot, label=label, state=st)
     return rid
 
 
 async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
-    """Post-reply trigger dispatcher & branch launcher (runs immediately after Slot 1 `reply`):
-    1. Parses inline `<trigger:...>` commands emitted by Slot 1 (`state`, `task`, `reason`, `steer`, `stop`, `nudge`).
-    2. If `<trigger:state>SCOPE</trigger:state>` was emitted, builds the compact deterministic state block (<5 ms)
-       and runs ONE fast continuation call on Slot 1 (<1 s read on warm KV!), streaming directly to chat.
-    3. Executes all action triggers (`task`/`reason` -> Slot 2+ branch, `steer`, `stop`, `nudge`) and returns `final_text` cleanly stripped of tags."""
+    """Post-reply trigger dispatcher & self-branching launcher:
+    1. Parses inline triggers emitted by Slot 1 (`state`, bare `task`, `steer`, `stop`, `nudge`).
+    2. On `<trigger:state>SCOPE</trigger:state>`: builds compact deterministic state block (<5 ms),
+       runs ONE fast continuation on Slot 1 (<1 s warm KV read), and preserves the full `state_exchange`
+       so Slot 1's KV tree stays byte-exact on future turns.
+    3. On `<trigger:task>` (bare or paired): forks Slot 2+ directly from the EXACT conversation tree
+       including Slot 1's triggering assistant message (cloned KV from Slot 1!).
+    4. Returns `final_text` (clean for human/TTS), `model_raw_text` (exact raw text for model history),
+       and `state_exchange` (exact multi-turn state continuation for model history)."""
     av, me = ctx.director.aviary, ctx.run
     tp = inputs.get("task_payload") or {}
     route = tp.get("route") or {}
@@ -408,8 +427,12 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
     branch_rid = ""
     triggers = parse_triggers(raw_text)
     visible_parts = [p for p in [strip_triggers(raw_text)] if p]
+    state_exchange = None
+    fork_msgs = list(inputs.get("talk") or inputs.get("messages") or [])
+    if raw_text.strip():
+        fork_msgs.append({"role": "assistant", "content": raw_text})
 
-    # 1. Instant <1s State-Block Trigger (max 1 continuation per turn!)
+    # 1. Instant <1s State-Block Trigger (Slot 1 may speak naturally before it; max 1 continuation per turn)
     st_trigs = [t for t in triggers if t["kind"] == "state"]
     if st_trigs:
         scope = st_trigs[0]["arg"] or "all"
@@ -421,10 +444,11 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
             from . import providers
             b = me.meta["bound"]["main"]
             p = av.lib.get("provider", b["provider"])
+            state_msg = f"[Live state block ({scope})]:\n{state_txt}\n\n[Continue your response to the user directly from these live facts. Do not repeat <trigger:state>.]"
             cont_msgs = [
                 *framed,
                 {"role": "assistant", "content": raw_text},
-                {"role": "user", "content": f"[Live state block ({scope})]:\n{state_txt}\n\n[Reply concisely to the user using these live facts. Do NOT repeat <trigger:state>. You may end with <trigger:task>, <trigger:reason>, <trigger:steer>, or <trigger:stop> if action is needed.]"},
+                {"role": "user", "content": state_msg},
             ]
             opts = {
                 "id_slot": 1, "cache_prompt": True, "reasoning_budget": 0,
@@ -448,18 +472,18 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
             cont_clean = strip_triggers(cont_raw)
             if cont_clean:
                 visible_parts.append(cont_clean)
+            state_exchange = {"first_raw": raw_text, "state_msg": state_msg, "cont_raw": cont_raw}
+            fork_msgs.extend([{"role": "user", "content": state_msg}, {"role": "assistant", "content": cont_raw}])
             fired.append({"kind": "state", "scope": scope, "build_ms": sb_ms, "cont_ms": cont_ms, "chars": len(state_txt)})
             me.note("trigger_state", step=ctx.step["id"], scope=scope, build_ms=sb_ms, cont_ms=cont_ms, usage=c_out.get("usage") or {})
             triggers = [t for t in triggers if t["kind"] != "state"] + [t for t in parse_triggers(cont_raw) if t["kind"] != "state"]
 
-    # 2. Execute Action Triggers (task / reason / steer / stop / nudge)
-    launched_kind = ""
+    # 2. Execute Action Triggers (task -> self-branch onto Slot 2+, steer, stop, nudge)
     for tr in triggers:
         k, arg, attrs = tr["kind"], tr["arg"], tr["attrs"]
-        if k in ("task", "reason") and not branch_rid:
-            launched_kind = k
-            branch_rid = await _launch_branch(av, me, inputs, k, arg)
-            fired.append({"kind": k, "brief": arg[:120], "rid": branch_rid})
+        if k == "task" and not branch_rid:
+            branch_rid = await _launch_branch(av, me, inputs, fork_msgs, label_hint=arg or str(tp.get("last_user") or ""))
+            fired.append({"kind": "task", "rid": branch_rid, **({"note": arg[:80]} if arg else {})})
         elif k == "steer":
             ex = getattr(av, "executive", None)
             target = attrs.get("target") or attrs.get("rid") or "latest"
@@ -483,18 +507,23 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
                 ex.interject(owner, cid, arg or "[Slot 1 trigger nudge] Check active branches/tasks now.", active_rid=me.id, priority=2)
                 fired.append({"kind": "nudge", "ok": True})
 
-    # 3. Honor explicit override / legacy script / legacy model route if no trigger already launched a branch
+    # 3. Honor explicit one-shot override / legacy script / legacy model route if no trigger already launched a branch
     if not branch_rid and (route.get("needs_task") or route.get("needs_reasoning")):
-        kind = "task+reasoning" if route.get("needs_task") and route.get("needs_reasoning") else ("task" if route.get("needs_task") else "reasoning")
-        branch_rid = await _launch_branch(av, me, inputs, kind, str(tp.get("last_user") or ""))
-        fired.append({"kind": kind, "source": route.get("mode", "pre"), "rid": branch_rid})
+        branch_rid = await _launch_branch(av, me, inputs, fork_msgs, label_hint=str(tp.get("last_user") or ""))
+        fired.append({"kind": "task", "source": route.get("mode", "pre"), "rid": branch_rid})
 
     final_text = "\n\n".join(visible_parts).strip() or strip_triggers(raw_text)
     if not final_text and branch_rid:
-        final_text = f"Started a parallel {launched_kind or 'task'} branch (`{branch_rid}`) — I'll update you as it progresses."
+        final_text = f"Started a parallel branch (`{branch_rid}`) — I'll update you as it progresses."
     if fired:
         me.note("triggers_fired", step=ctx.step["id"], triggers=fired)
-    return {"branch_rid": branch_rid, "final_text": final_text, "triggers": fired}
+    return {
+        "branch_rid": branch_rid,
+        "final_text": final_text,
+        "model_raw_text": raw_text,
+        "state_exchange": state_exchange,
+        "triggers": fired,
+    }
 
 
 # --- Fallback notify_main toolset for restricted identities (delegate & background disabled) ---
