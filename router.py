@@ -678,6 +678,218 @@ class TempPoolTools:
         return {}
 
 
+
+
+# --- Office & Vision Toolset (Excel read/write/edit + universal image inspect on Slot 2+ branches & sub-agents) ---
+
+class OfficeTools:
+    """Gives Slot 2+ branches & delegated sub-agents native Excel (.xlsx) read/write/edit (via openpyxl, with Shadow Staging on Spaces!) and universal image inspection via the `eyes` (vision) role."""
+    def __init__(self, cfg, ctx):
+        self.cfg, self.ctx = cfg, ctx
+        self.owner = str(ctx.run.meta.get("owner") or "")
+        self.acct = str(cfg.get("reach") or cfg.get("space") or "tessa")
+        self.author = f"ai:{self.acct}"
+        self.allowed_spaces = list(cfg.get("files")) if isinstance(cfg.get("files"), list) else ([cfg["files"]] if isinstance(cfg.get("files"), str) and cfg["files"] else [])
+
+    def _resolve_loc(self, location: str, rel: str, for_write: bool = False) -> tuple:
+        """Returns (Path, shadow_or_None, rel_clean, kind) for `location` in ('temp_pool', 'own_space', '<space_id>')."""
+        loc = str(location or "temp_pool").strip()
+        rel_s = str(rel or "").strip().replace("\\", "/").lstrip("/")
+        if not rel_s:
+            raise ValueError("path is required")
+        if loc in ("temp_pool", "temp", "pool"):
+            root = (Path("./data/corvid/temp_pool") / Path(self.owner or "guest").name).resolve()
+            p = (root / Path(rel_s).name).resolve()
+            if p.parent != root: raise ValueError("path escapes temp_pool")
+            return p, None, p.name, "temp_pool"
+        if loc in ("own_space", "own", "private"):
+            root = (Path("./data/_users") / Path(self.acct).name).resolve()
+            p = (root / rel_s).resolve()
+            if p != root and root not in p.parents: raise ValueError("path escapes own_space")
+            return p, None, str(p.relative_to(root)), "own_space"
+        av = self.ctx.director.aviary
+        if self.allowed_spaces and loc not in self.allowed_spaces and loc != "media":
+            raise PermissionError(f"space {loc!r} is not granted to this run (granted: {', '.join(self.allowed_spaces)})")
+        if not av.lib.has("space", loc):
+            raise ValueError(f"unknown space {loc!r} - use temp_pool, own_space, or a granted space like mine / common / media")
+        fm, shadow = av.space(loc, self.owner)
+        p = Path(fm.resolve(rel_s)).resolve()
+        root = Path(fm.resolve("")).resolve()
+        if p != root and root not in p.parents: raise ValueError(f"path escapes space {loc}")
+        return p, shadow, str(p.relative_to(root)).replace("\\", "/"), loc
+
+    def _push_ui(self, tags: list):
+        _push = (getattr(self.ctx.director.aviary, "env", None) or {}).get("push_to_client")
+        if _push and self.owner:
+            _spawn_bg(_push(self.owner, {"t": "trigger", "event": "cv-changed", "detail": {"tags": tags}}))
+
+    def _save_workbook(self, wb, loc: str, p: Path, shadow, rel_clean: str) -> dict:
+        import io as _io
+        buf = _io.BytesIO()
+        wb.save(buf)
+        data = buf.getvalue()
+        if shadow is not None and not bool(self.ctx.director.aviary.lib.get("space", loc).get("direct")):
+            shadow.stage_binary(rel_clean, data, author=self.author)
+            self._push_ui(["approvals", "review"])
+            return {"status": "staged_for_approval", "location": loc, "path": rel_clean, "bytes": len(data), "sheets": wb.sheetnames}
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        if loc == "temp_pool":
+            self._push_ui(["temp_pool"])
+        return {"status": "written", "location": loc, "path": rel_clean, "bytes": len(data), "sheets": wb.sheetnames}
+
+    async def open(self) -> str:
+        return "Office & Vision tools available: `excel_read`, `excel_write`, `excel_edit` (real .xlsx with formulas; writes directly to `temp_pool`/`own_space` or Shadow-Stages into Spaces like `mine`/`common`), and `inspect_image` (vision/eyes on images in `temp_pool`, `mine`, `common`, or `media`)."
+
+    async def tools(self) -> list:
+        from . import agent_loop as AL
+        return [
+            AL._tool("excel_read", "Read sheets, cells, values, and formulas from an Excel (.xlsx) file.", {"location": AL._p("string", "temp_pool, own_space, or space id (mine, common)"), "path": AL._p("string", "file name or relative path ending in .xlsx"), "sheet": AL._p("string", "optional sheet name (empty = all sheets)"), "max_rows": AL._p("integer", "max rows per sheet (default 150)")}, ["location", "path"], read_only=True),
+            AL._tool("excel_write", "Create a formatted Excel (.xlsx) workbook with styled headers, auto-widths, and optional formulas. Writes directly in temp_pool/own_space or stages for approval in mine/common.", {"location": AL._p("string", "temp_pool, own_space, or space id (mine, common)"), "path": AL._p("string", "output .xlsx file path"), "sheets": AL._p("string", "JSON object mapping sheet name -> list of row objects (e.g. {\"Summary\": [{\"Item\": \"A\", \"Qty\": 2, \"Total\": \"=B2*10\"}]}) OR list of row lists"), "formulas": AL._p("string", "optional JSON object mapping sheet name -> {cell_ref: formula}, e.g. {\"Summary\": {\"C4\": \"=SUM(C2:C3)\"}}")}, ["location", "path", "sheets"]),
+            AL._tool("excel_edit", "Edit an existing Excel (.xlsx) workbook in place (preserving existing sheets/formatting), updating cells/formulas and/or appending rows. Saves directly in temp_pool/own_space or stages for approval in mine/common.", {"location": AL._p("string", "temp_pool, own_space, or space id (mine, common)"), "path": AL._p("string", "existing .xlsx path"), "cell_updates": AL._p("string", "optional JSON object mapping sheet name -> {cell_ref: value_or_formula}, e.g. {\"Sheet1\": {\"B2\": 99, \"C2\": \"=B2*2\"}}"), "append_rows": AL._p("string", "optional JSON object mapping sheet name -> list of row lists to append, e.g. {\"Sheet1\": [[\"New Item\", 5, \"=B5*2\"]]}")}, ["location", "path"]),
+            AL._tool("inspect_image", "Inspect an image file in temp_pool, own_space, mine, common, or media using a vision-capable model (eyes role / projector).", {"location": AL._p("string", "temp_pool, own_space, mine, common, or media"), "path": AL._p("string", "image file name or relative path"), "question": AL._p("string", "what to read or inspect in the image")}, ["location", "path"], read_only=True),
+        ]
+
+    async def call(self, name: str, a: dict):
+        if name == "excel_read":
+            import openpyxl
+            p, shadow, rel_clean, loc = self._resolve_loc(a.get("location"), a.get("path"))
+            src_bytes = None
+            if shadow is not None:
+                ent = shadow.get(rel_clean)
+                if ent and ent.get("status") == "pending" and ent.get("kind") == "binary":
+                    bp = shadow._bp(rel_clean)
+                    if bp.is_file(): src_bytes = bp.read_bytes()
+            if src_bytes is None:
+                if not p.is_file(): return False, f"no Excel file {rel_clean!r} in {loc}"
+                src_bytes = p.read_bytes()
+            import io as _io
+            wb_f = openpyxl.load_workbook(_io.BytesIO(src_bytes), data_only=False)
+            wb_v = openpyxl.load_workbook(_io.BytesIO(src_bytes), data_only=True)
+            want_s = str(a.get("sheet") or "").strip()
+            max_r = max(1, int(a.get("max_rows") or 150))
+            names_s = [want_s] if (want_s and want_s in wb_f.sheetnames) else wb_f.sheetnames
+            out_lines = [f"Workbook: {loc}/{rel_clean} | Sheets: {', '.join(wb_f.sheetnames)}"]
+            for sn in names_s:
+                ws_f, ws_v = wb_f[sn], wb_v[sn]
+                out_lines.append(f"\n=== Sheet: {sn} ({ws_f.max_row} rows x {ws_f.max_column} cols) ===")
+                for r_idx in range(1, min(ws_f.max_row, max_r) + 1):
+                    cells = []
+                    for c_idx in range(1, ws_f.max_column + 1):
+                        cf, cv = ws_f.cell(r_idx, c_idx), ws_v.cell(r_idx, c_idx)
+                        if cf.value is None and cv.value is None:
+                            cells.append("")
+                        elif isinstance(cf.value, str) and cf.value.startswith("="):
+                            cells.append(f"{cf.coordinate}:{cf.value} (={cv.value})")
+                        else:
+                            cells.append(f"{cf.coordinate}:{cf.value}")
+                    if any(cells):
+                        out_lines.append(" | ".join(cells))
+                if ws_f.max_row > max_r:
+                    out_lines.append(f"... ({ws_f.max_row - max_r} more rows; pass max_rows to read more)")
+            return True, "\n".join(out_lines)
+
+        if name == "excel_write":
+            import openpyxl
+            from openpyxl.styles import Font, PatternFill, Alignment
+            from openpyxl.utils import get_column_letter
+            rel_raw = str(a.get("path") or "").strip()
+            if not rel_raw.lower().endswith(".xlsx"): rel_raw += ".xlsx"
+            p, shadow, rel_clean, loc = self._resolve_loc(a.get("location"), rel_raw, for_write=True)
+            sheets_raw = a.get("sheets")
+            sheets = sheets_raw if isinstance(sheets_raw, dict) else json.loads(str(sheets_raw or "{}"))
+            if not isinstance(sheets, dict) or not sheets:
+                return False, "sheets must be a non-empty JSON object mapping sheet_name -> list of rows"
+            f_raw = a.get("formulas")
+            formulas = f_raw if isinstance(f_raw, dict) else (json.loads(str(f_raw)) if str(f_raw or "").strip() else {})
+            wb = openpyxl.Workbook()
+            wb.remove(wb.active)
+            h_font = Font(bold=True, color="FFFFFF")
+            h_fill = PatternFill(start_color="1B365D", end_color="1B365D", fill_type="solid")
+            for sn, rows in sheets.items():
+                ws = wb.create_sheet(title=str(sn)[:31])
+                if isinstance(rows, list) and rows:
+                    if isinstance(rows[0], dict):
+                        headers = list(dict.fromkeys(k for r in rows if isinstance(r, dict) for k in r.keys()))
+                        ws.append(headers)
+                        for r in rows:
+                            if isinstance(r, dict):
+                                ws.append([json.dumps(r.get(h)) if isinstance(r.get(h), (dict, list)) else r.get(h, "") for h in headers])
+                    else:
+                        for r in rows:
+                            ws.append(list(r) if isinstance(r, (list, tuple)) else [r])
+                    for c_i in range(1, ws.max_column + 1):
+                        c = ws.cell(1, c_i)
+                        c.font, c.fill, c.alignment = h_font, h_fill, Alignment(horizontal="center")
+                    ws.auto_filter.ref = ws.dimensions
+                for cref, fval in (formulas.get(sn) or {}).items():
+                    ws[str(cref)] = fval
+                for col_i, col_cells in enumerate(ws.columns, 1):
+                    w = max((len(str(c.value or "")) for c in col_cells), default=10)
+                    ws.column_dimensions[get_column_letter(col_i)].width = min(max(w + 2, 10), 48)
+            res = self._save_workbook(wb, loc, p, shadow, rel_clean)
+            return True, json.dumps(res, ensure_ascii=False)
+
+        if name == "excel_edit":
+            import openpyxl, io as _io
+            p, shadow, rel_clean, loc = self._resolve_loc(a.get("location"), a.get("path"), for_write=True)
+            src_bytes = None
+            if shadow is not None:
+                ent = shadow.get(rel_clean)
+                if ent and ent.get("status") == "pending" and ent.get("kind") == "binary":
+                    bp = shadow._bp(rel_clean)
+                    if bp.is_file(): src_bytes = bp.read_bytes()
+            if src_bytes is None:
+                if not p.is_file(): return False, f"no Excel file {rel_clean!r} in {loc} to edit (use excel_write to create one)"
+                src_bytes = p.read_bytes()
+            wb = openpyxl.load_workbook(_io.BytesIO(src_bytes))
+            cu_raw = a.get("cell_updates")
+            cu = cu_raw if isinstance(cu_raw, dict) else (json.loads(str(cu_raw)) if str(cu_raw or "").strip() else {})
+            ar_raw = a.get("append_rows")
+            ar = ar_raw if isinstance(ar_raw, dict) else (json.loads(str(ar_raw)) if str(ar_raw or "").strip() else {})
+            changed = 0
+            for sn, edits in cu.items():
+                ws = wb[sn] if sn in wb.sheetnames else wb.create_sheet(title=str(sn)[:31])
+                for cref, val in (edits or {}).items():
+                    ws[str(cref)] = val
+                    changed += 1
+            for sn, rows in ar.items():
+                ws = wb[sn] if sn in wb.sheetnames else wb.create_sheet(title=str(sn)[:31])
+                for r in (rows or []):
+                    ws.append(list(r) if isinstance(r, (list, tuple)) else [r])
+                    changed += 1
+            res = self._save_workbook(wb, loc, p, shadow, rel_clean)
+            res["changes_applied"] = changed
+            return True, json.dumps(res, ensure_ascii=False)
+
+        if name == "inspect_image":
+            p, _, rel_clean, loc = self._resolve_loc(a.get("location"), a.get("path"))
+            if not p.is_file(): return False, f"no image {rel_clean!r} in {loc}"
+            if p.suffix.lower() not in _TPOOL_IMG_EXT: return False, f"{p.name} is not a supported image ({', '.join(sorted(_TPOOL_IMG_EXT))})"
+            import io as _io, base64 as _b64
+            from PIL import Image, ImageOps
+            im = ImageOps.exif_transpose(Image.open(p)).convert("RGB")
+            im.thumbnail((1600, 1600))
+            buf = _io.BytesIO(); im.save(buf, "JPEG", quality=90)
+            img_b64 = _b64.b64encode(buf.getvalue()).decode()
+            av = self.ctx.director.aviary
+            from . import roles, providers
+            try:
+                b = await roles.place(av.lib, "eyes", {"needs": ["vision"]}, roles.candidates(av.lib, "eyes", ["default"]), None, {}, self.owner)
+            except Exception:
+                b = (self.ctx.run.meta.get("bound") or {}).get("main")
+            if not b: return False, "no vision-capable model (or projector) is available on any node right now"
+            pr_node = av.lib.get("provider", b["provider"])
+            q = str(a.get("question") or "Describe everything concretely visible in this image, including any readable text, numbers, labels, or layout.")
+            res = await providers.run(pr_node, "vision", {"model": b["asset"], "messages": [{"role": "user", "content": q, "images": [img_b64]}], "think": False})
+            return True, f"[Vision via {b.get('asset')}@{pr_node.get('name') or pr_node['id']}]:\n" + str(res.get("text") or "(vision returned empty)")
+
+        return False, f"unknown tool {name!r}"
+
+    async def close(self, status) -> dict:
+        return {}
+
+
 try:
     from . import agent_loop as _AL
     _AL.register_toolset(
@@ -689,6 +901,11 @@ try:
         "temp_pool",
         TempPoolTools,
         lambda cfg: not cfg.get("executive") and bool(cfg.get("reach") or cfg.get("branch_notify") or cfg.get("temp_pool")),
+    )
+    _AL.register_toolset(
+        "office_and_vision",
+        OfficeTools,
+        lambda cfg: not cfg.get("executive") and bool(cfg.get("reach") or cfg.get("branch_notify") or cfg.get("files") or cfg.get("temp_pool")),
     )
 except Exception:
     pass

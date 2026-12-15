@@ -138,8 +138,15 @@ class FilesTools:
         return e if e and e["status"] == "pending" and e.get("author") == self.author else None
     def _text(self, rel: str) -> str:
         p = self._path(rel)
-        if e := self._mine(self._rel(p)): return e["proposed"]
+        if e := self._mine(self._rel(p)):
+            if e.get("kind") != "binary": return e["proposed"]
         if not p.is_file(): raise ToolError(f"no file {rel}")
+        if p.suffix.lower() in (".xlsx", ".xls", ".pdf", ".docx"):
+            try:
+                from core_files.ui.text import extract_file_text
+                if (ext_t := extract_file_text(p)): return ext_t
+            except Exception:
+                pass
         return p.read_text(errors="replace")
     def _original(self, rel: str) -> str:
         p = self._path(rel)
