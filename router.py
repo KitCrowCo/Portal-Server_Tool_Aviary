@@ -374,9 +374,49 @@ async def step_ingress_route(config: dict, inputs: dict, ctx) -> dict:
     if route["needs_task"] or route["needs_reasoning"]:
         turn_note = "[Turn note: A parallel branch (with full tools and thinking) is launching asynchronously on Slot 2+. Reply briefly confirming you are working on it and will report back.]"
 
-    out = {"route": route, "interactive_system": static_sys, "turn_note": turn_note}
+    direct_images = []
+    seen_text = ""
     if pics:
-        out["image_payload"] = pics
+        main_b = (ctx.run.meta.get("bound") or {}).get("main") or {}
+        main_pid, main_asset = str(main_b.get("provider") or ""), str(main_b.get("asset") or "")
+        main_has_vision = False
+        try:
+            for ast_m in ((getattr(av.seen, "rows", {}) or {}).get(f"{main_pid}:assets", {}).get("value") or []):
+                if isinstance(ast_m, dict) and ast_m.get("name") == main_asset and "vision" in [str(c).lower() for c in (ast_m.get("capabilities") or [])]:
+                    main_has_vision = True
+                    break
+            if not main_has_vision and hasattr(av, "resources"):
+                for m_r in av.resources.models():
+                    if "vision" in [str(c).lower() for c in ((m_r.get("facts") or {}).get("capabilities") or [])]:
+                        if any(cp.get("grp") == main_pid and cp.get("name") == main_asset for cp in (m_r.get("copies") or [])):
+                            main_has_vision = True
+                            break
+        except Exception:
+            pass
+        if main_has_vision:
+            # Native projector on main model: pass images directly into Slot 1's user message on Turn 1!
+            direct_images = pics
+            ctx.run.note("direct_vision", step=ctx.step["id"], count=len(pics), asset=main_asset)
+        else:
+            # No projector on main model: run `eyes` (vision) role now so Slot 1 sees the description on Turn 1!
+            try:
+                from . import roles as _R, providers as _PR
+                eb = (ctx.run.meta.get("bound") or {}).get("eyes")
+                if not eb:
+                    eb = await _R.place(av.lib, "eyes", {"needs": ["vision"]}, _R.candidates(av.lib, "eyes", ["default"]), None, {}, str(ctx.run.meta.get("owner") or ""))
+                if eb:
+                    ep = av.lib.get("provider", eb["provider"])
+                    vr = await _PR.run(ep, "vision", {"model": eb["asset"], "messages": [{"role": "user", "content": "Describe everything concretely visible in the attached image(s), including any readable text, labels, or numbers.", "images": pics}], "think": False})
+                    seen_text = str(vr.get("text") or "").strip()
+                    if seen_text:
+                        note_v = f"[As read from attached image(s) via {eb.get('asset')}]: {seen_text}"
+                        turn_note = f"{turn_note}\n\n{note_v}".strip() if turn_note else note_v
+            except Exception as e:
+                ctx.run.note("direct_vision_fallback_err", step=ctx.step["id"], error=f"{type(e).__name__}: {e}")
+
+    out = {"route": route, "interactive_system": static_sys, "turn_note": turn_note, "direct_images": direct_images}
+    if seen_text:
+        out["seen_text"] = seen_text
     if route.get("mode") == "triggers" or route["needs_task"] or route["needs_reasoning"]:
         out["task_payload"] = {"mode": route.get("mode") or "pre", "route": route, "last_user": last_user[:300]}
     return out
@@ -890,6 +930,266 @@ class OfficeTools:
         return {}
 
 
+
+
+# --- Autonomous Setup & Orchestration Toolset (AI-as-a-User resource discovery, pipeline/setup creation, role binding & execution) ---
+
+def _norm_pin_val(v):
+    """Normalizes a role pin string ('n0|Qwen3.8-9B', '~pool|subagents', 'pool~subagents') or dict into Aviary's canonical pin dict."""
+    if isinstance(v, dict): return {k: val for k, val in v.items() if val not in (None, "")}
+    s = str(v or "").strip()
+    if not s: return {}
+    if s.startswith("~pool|"): return {"pool": s.split("|", 1)[1].strip()}
+    if s.startswith("pool~"): return {"pool": s[5:].strip()}
+    if "|" in s:
+        prov, asset = s.split("|", 1)
+        return {"provider": prov.strip(), "asset": asset.strip()}
+    return {"asset": s}
+
+class OrchestrationTools:
+    """Gives Slot 2+ branches & delegated sub-agents full AI-as-a-User discovery and setup tools strictly within their owner's access & Reach limits:
+    discover nodes/models/pools (`list_resources`), inspect pipelines/setups/skills/profiles (`list_library`, `get_library_item`),
+    design or customize pipelines & reusable setups (`save_pipeline`, `save_setup`), and launch pipelines with per-role model pins (`run_pipeline`)."""
+    def __init__(self, cfg, ctx):
+        self.cfg, self.ctx = cfg, ctx
+        self.owner = str(ctx.run.meta.get("owner") or "")
+        self.acct = str(cfg.get("reach") or cfg.get("space") or "tessa")
+        self.cid = str(ctx.run.meta.get("notify_cid") or "")
+        self.saved_pipelines = set()
+
+    def _push_ui(self, tags: list):
+        _push = (getattr(self.ctx.director.aviary, "env", None) or {}).get("push_to_client")
+        if _push and self.owner:
+            _spawn_bg(_push(self.owner, {"t": "trigger", "event": "cv-changed", "detail": {"tags": tags}}))
+
+    def _can_run_pipeline(self, pid: str) -> bool:
+        av = self.ctx.director.aviary
+        granted = list(self.cfg.get("tools") or [])
+        if pid in granted: return True
+        if pid in self.saved_pipelines: return True
+        try:
+            from . import reach as _R
+            rec = _R.record(av, self.acct)
+            st = _R.setting(rec, "tools")
+            if st.get("how") == "open" and pid not in (st.get("except") or []):
+                return True
+        except Exception:
+            pass
+        return False
+
+    async def open(self) -> str:
+        return (
+            "Autonomous Setup & Orchestration tools available: `list_resources` (discover exact `provider|model` IDs, nodes, RAM/slots, and `~pool|...` pools), "
+            "`list_library` / `get_library_item` (inspect pipelines, setups, skills, agent profiles), `save_pipeline` / `save_setup` (create or bind multi-role sDAG pipelines), "
+            "and `run_pipeline` (launch any granted pipeline or setup with per-role model pins). Never ask the user for exact `node|model` strings or manual Lab setup when you can discover and configure them yourself."
+        )
+
+    async def tools(self) -> list:
+        from . import agent_loop as AL
+        out = [
+            AL._tool("list_resources", "Discover available Magpie nodes, exact `provider|model` IDs, capabilities (chat, vision, embed, web_search, image_generate, etc.), live RAM/slots, and pools accessible to this user. Call this BEFORE delegating or binding models to a pipeline.", {"capability": AL._p("string", "optional capability filter, e.g. chat, vision, web_search, image_generate"), "node_filter": AL._p("string", "optional substring filter on node id or name, e.g. N0, N2, WorkDev")}, [], read_only=True),
+            AL._tool("list_library", "List Aviary library objects (pipeline, setup, agent, skill, context, pool) with ids, names, roles, and params.", {"kind": AL._p("string", "library kind: pipeline, setup, agent, skill, context, or pool (default pipeline)"), "query": AL._p("string", "optional keyword filter")}, [], read_only=True),
+            AL._tool("get_library_item", "Read the full JSON/text definition of one library object (pipeline, setup, agent, skill, context, pool).", {"kind": AL._p("string", "library kind: pipeline, setup, agent, skill, context, pool"), "id": AL._p("string", "exact item id")}, ["kind", "id"], read_only=True),
+        ]
+        if self.cfg.get("background") or self.cfg.get("delegate") or self.cfg.get("tools"):
+            out += [
+                AL._tool("save_pipeline", "Validate and save a custom or updated sDAG pipeline JSON in the library (versioned automatically; earlier versions kept in history). Use this to build or adapt multi-step/multi-agent pipelines (e.g. simulations, batch jobs).", {"id": AL._p("string", "slug id for the pipeline, e.g. world_sim_migration"), "pipeline_json": AL._p("string", "complete pipeline JSON object with name, roles, params, steps")}, ["id", "pipeline_json"]),
+                AL._tool("save_setup", "Save a reusable named Setup binding a pipeline, default inputs, and per-role model pins (e.g. {\"dm\": \"n0|Qwen3.8-9B\", \"native\": \"n0|Qwen3.8-9B\", \"migrant\": \"n0|Qwen3.8-9B\"}).", {"id": AL._p("string", "slug id for the setup"), "name": AL._p("string", "human display name"), "pipeline": AL._p("string", "pipeline id"), "inputs_json": AL._p("string", "optional JSON object of default pipeline inputs"), "pins_json": AL._p("string", "optional JSON object mapping role -> 'provider|model' or '~pool|name'")}, ["id", "name", "pipeline"]),
+                AL._tool("run_pipeline", "Launch a granted pipeline or saved Setup with optional inputs and explicit per-role model pins (runs asynchronously in background by default so Slot 1 stays free; wakes Slot 1 on finish).", {"pipeline": AL._p("string", "pipeline id (or omit if naming setup)"), "setup": AL._p("string", "optional saved setup id whose pipeline/inputs/pins are used as defaults"), "inputs_json": AL._p("string", "optional JSON object of pipeline input values"), "pins_json": AL._p("string", "optional JSON object mapping role -> 'provider|model' or '~pool|name' (e.g. from list_resources)"), "background": AL._p("boolean", "default true (async non-blocking); false waits for completion"), "label": AL._p("string", "short label shown in task_status and runs")}, []),
+            ]
+        return out
+
+    async def call(self, name: str, a: dict):
+        av = self.ctx.director.aviary
+        lib = av.lib
+
+        if name == "list_resources":
+            cap_f = str(a.get("capability") or "").strip().lower()
+            node_f = str(a.get("node_filter") or "").strip().lower()
+            provs = {p["id"]: p for p in lib.list("provider")}
+            nodes_out = []
+            for pid, p in provs.items():
+                pname = str(p.get("name") or pid)
+                if node_f and node_f not in pid.lower() and node_f not in pname.lower():
+                    continue
+                seen_node = (getattr(av.seen, "rows", {}) or {}).get(f"{pid}:node", {}).get("value") or {}
+                seen_svcs = (getattr(av.seen, "rows", {}) or {}).get(f"{pid}:services", {}).get("value") or {}
+                hw = seen_node.get("hardware") or {}
+                now_hw = seen_node.get("now") or {}
+                svcs = seen_svcs.get("services") or seen_node.get("services") or []
+                up_svcs = [{"service": s.get("name"), "model": s.get("model"), "slots": s.get("slots") or (s.get("meta") or {}).get("parallel"), "ctx": (s.get("meta") or {}).get("ctx")} for s in svcs if s.get("status") == "up"]
+                nodes_out.append({
+                    "provider_id": pid,
+                    "name": pname,
+                    "ram_gb": hw.get("ram_gb"),
+                    "ram_avail_gb": now_hw.get("ram_avail_gb"),
+                    "running": up_svcs,
+                })
+            # Gather accessible models from resources.db + seen offers
+            models_out, seen_keys = [], set()
+            def _add_m(pid: str, mname: str, caps: list, size_gb=None, live_slots=None, speed_tps=None):
+                if not mname or mname.startswith("pool~") or "/" in mname: return
+                if pid not in provs: return
+                pname = str(provs[pid].get("name") or pid)
+                if node_f and node_f not in pid.lower() and node_f not in pname.lower(): return
+                caps_l = [str(c).lower() for c in (caps or [])]
+                if cap_f and cap_f not in caps_l: return
+                if hasattr(av, "access") and not av.access.allowed(lib, self.owner, pid, mname): return
+                k = (pid, mname)
+                if k in seen_keys: return
+                seen_keys.add(k)
+                models_out.append({
+                    "model_id": f"{pid}|{mname}",
+                    "provider_id": pid,
+                    "node_name": pname,
+                    "asset": mname,
+                    "capabilities": caps_l,
+                    **({"size_gb": round(float(size_gb), 2)} if size_gb else {}),
+                    **({"slots": live_slots} if live_slots else {}),
+                    **({"decode_tps": round(float(speed_tps), 1)} if speed_tps else {}),
+                })
+
+            try:
+                for m in (av.resources.models() if hasattr(av, "resources") else []):
+                    fx = m.get("facts") or {}
+                    caps = fx.get("capabilities") or []
+                    sz_gb = (fx.get("size") or 0) / 1e9 if fx.get("size") else None
+                    for cp in m.get("copies") or []:
+                        _add_m(cp.get("grp", ""), cp.get("name", ""), caps, size_gb=sz_gb)
+            except Exception:
+                pass
+            for key_s, row_s in list((getattr(av.seen, "rows", {}) or {}).items()):
+                if not key_s.endswith(":assets"): continue
+                pid = key_s[:-7]
+                for ast_m in (row_s.get("value") or []):
+                    if isinstance(ast_m, dict):
+                        _add_m(pid, ast_m.get("name", ""), ast_m.get("capabilities") or [], size_gb=(ast_m.get("size") or 0) / 1e9 if ast_m.get("size") else None, live_slots=ast_m.get("slots"))
+
+            pools_out = []
+            for pl in lib.list("pool"):
+                us = pl.get("users") or []
+                if us and self.owner not in us: continue
+                pools_out.append({"pool_id": f"~pool|{pl['id']}", "name": pl.get("name") or pl["id"], "class": pl.get("class", ""), "members": pl.get("members") or []})
+
+            return True, json.dumps({"nodes": nodes_out, "models": sorted(models_out, key=lambda x: (x["node_name"].lower(), x["asset"].lower())), "pools": pools_out}, ensure_ascii=False)
+
+        if name == "list_library":
+            kind = str(a.get("kind") or "pipeline").strip().lower()
+            if kind not in ("pipeline", "setup", "agent", "skill", "context", "pool"):
+                return False, f"unsupported kind {kind!r} (use pipeline, setup, agent, skill, context, or pool)"
+            q = str(a.get("query") or "").strip().lower()
+            out = []
+            for obj in lib.list(kind):
+                blob = f"{obj.get('id', '')} {obj.get('name', '')} {obj.get('group', '')} {obj.get('about', '')}".lower()
+                if q and q not in blob: continue
+                rec = {"id": obj["id"], "name": obj.get("name") or obj["id"], "about": str(obj.get("about") or obj.get("objective") or "")[:180]}
+                if kind == "pipeline":
+                    rec["group"] = obj.get("group") or ""
+                    rec["roles"] = list((obj.get("roles") or {}).keys())
+                    rec["params"] = list((obj.get("params") or {}).keys())
+                elif kind == "setup":
+                    rec["pipeline"] = obj.get("pipeline") or ""
+                    rec["pins"] = obj.get("pins") or {}
+                out.append(rec)
+            return True, json.dumps(out[:60], ensure_ascii=False)
+
+        if name == "get_library_item":
+            kind = str(a.get("kind") or "").strip().lower()
+            oid = str(a.get("id") or "").strip()
+            if kind not in ("pipeline", "setup", "agent", "skill", "context", "pool"):
+                return False, f"unsupported kind {kind!r}"
+            if not lib.has(kind, oid):
+                return False, f"no {kind} named {oid!r} in library"
+            return True, json.dumps(lib.get(kind, oid), indent=1, ensure_ascii=False)
+
+        if name == "save_pipeline":
+            pid = re.sub(r"[^A-Za-z0-9_-]", "_", str(a.get("id") or "").strip())
+            if not pid: return False, "pipeline id is required"
+            raw_j = a.get("pipeline_json")
+            obj = raw_j if isinstance(raw_j, dict) else json.loads(str(raw_j or "{}"))
+            if not isinstance(obj, dict) or not obj.get("steps"):
+                return False, "pipeline_json must be a JSON object with a non-empty 'steps' list"
+            obj = {**obj, "id": pid}
+            from . import plan as _P
+            expanded = _P.expand(obj, lambda x: lib.get("pipeline", x))
+            _P.check(expanded, av.types)
+            lib.save("pipeline", obj, by=f"ai:{self.acct}")
+            self.saved_pipelines.add(pid)
+            self._push_ui(["library", "needs"])
+            return True, json.dumps({"saved": "pipeline", "id": pid, "roles": list((obj.get("roles") or {}).keys()), "params": list((obj.get("params") or {}).keys())}, ensure_ascii=False)
+
+        if name == "save_setup":
+            sid = re.sub(r"[^A-Za-z0-9_-]", "_", str(a.get("id") or "").strip())
+            pipe_id = str(a.get("pipeline") or "").strip()
+            if not sid or not pipe_id: return False, "id and pipeline are required"
+            if not lib.has("pipeline", pipe_id): return False, f"no pipeline named {pipe_id!r} in library"
+            ins_raw = a.get("inputs_json")
+            ins = ins_raw if isinstance(ins_raw, dict) else (json.loads(str(ins_raw)) if str(ins_raw or "").strip() else {})
+            pins_raw = a.get("pins_json")
+            pins_in = pins_raw if isinstance(pins_raw, dict) else (json.loads(str(pins_raw)) if str(pins_raw or "").strip() else {})
+            pins = {k: _norm_pin_val(v) for k, v in pins_in.items() if _norm_pin_val(v)}
+            obj = {"id": sid, "name": str(a.get("name") or sid), "pipeline": pipe_id, "inputs": ins, "pins": pins, "owner": self.owner}
+            lib.save("setup", obj, by=f"ai:{self.acct}")
+            self._push_ui(["library"])
+            return True, json.dumps({"saved": "setup", "id": sid, "pipeline": pipe_id, "pins": pins}, ensure_ascii=False)
+
+        if name == "run_pipeline":
+            setup_id = str(a.get("setup") or "").strip()
+            pipe_id = str(a.get("pipeline") or "").strip()
+            base_ins, base_pins = {}, {}
+            if setup_id:
+                if not lib.has("setup", setup_id): return False, f"no setup named {setup_id!r}"
+                so = lib.get("setup", setup_id)
+                pipe_id = pipe_id or str(so.get("pipeline") or "")
+                base_ins = dict(so.get("inputs") or {})
+                base_pins = {k: _norm_pin_val(v) for k, v in (so.get("pins") or {}).items() if _norm_pin_val(v)}
+            if not pipe_id: return False, "give either pipeline or setup id"
+            if not lib.has("pipeline", pipe_id): return False, f"no pipeline named {pipe_id!r}"
+            if not self._can_run_pipeline(pipe_id):
+                return False, f"pipeline {pipe_id!r} is outside this AI account's granted tools"
+            ins_raw = a.get("inputs_json")
+            ins_over = ins_raw if isinstance(ins_raw, dict) else (json.loads(str(ins_raw)) if str(ins_raw or "").strip() else {})
+            pins_raw = a.get("pins_json")
+            pins_over = pins_raw if isinstance(pins_raw, dict) else (json.loads(str(pins_raw)) if str(pins_raw or "").strip() else {})
+            pl = lib.get("pipeline", pipe_id)
+            merged_ins = {**{k: v.get("default") for k, v in (pl.get("params") or {}).items() if "default" in v}, **base_ins, **ins_over}
+            merged_pins = {**base_pins, **{k: _norm_pin_val(v) for k, v in pins_over.items() if _norm_pin_val(v)}}
+            # Verify access policy on every pinned provider|asset!
+            for rname, pv in merged_pins.items():
+                if pv.get("provider") and pv.get("asset") and hasattr(av, "access"):
+                    if not av.access.allowed(lib, self.owner, pv["provider"], pv["asset"]):
+                        return False, f"role {rname} pin {pv['provider']}|{pv['asset']} is not allowed for {self.owner}"
+            me = self.ctx.run
+            bg_cfg = self.cfg.get("background") if isinstance(self.cfg.get("background"), dict) else {}
+            prio = min(int(me.meta.get("priority", 0)), int(bg_cfg.get("priority_max", -1)))
+            bg = True if a.get("background") is None else bool(a.get("background"))
+            lbl = str(a.get("label") or setup_id or pl.get("name") or pipe_id)[:60]
+            rid = await av.start(
+                pl, merged_ins,
+                owner=self.owner,
+                profiles=list(me.meta.get("profiles") or ["default"]),
+                pins=merged_pins,
+                priority=prio,
+                may=list(me.meta.get("may") or []),
+                case=me.meta.get("case"),
+                notify_cid=self.cid,
+            )
+            r = av.director.runs[rid]
+            r.meta.update(started_by=me.id, by=f"ai:{self.acct}", tool=pipe_id, label=lbl)
+            self._push_ui(["runs", "tessa:tasks", "tessa:status"])
+            if not bg:
+                st = await av.director.wait(rid)
+                gives = [g for s in r.plan["steps"][-1:] for g in s.get("gives", [])]
+                res_d = {k: str(r.data.get(k))[:4000] for k in gives if k in r.data} if st == "done" else {"error": r.meta.get("error", st)}
+                return st == "done", json.dumps({"task": rid, "state": st, "pins": merged_pins, "results": res_d}, ensure_ascii=False, default=str)
+            return r.meta.get("state") not in ("failed", "unplaced"), json.dumps({"task": rid, "state": r.meta.get("state"), "label": lbl, "pipeline": pipe_id, "pins": merged_pins}, ensure_ascii=False)
+
+        return False, f"unknown tool {name!r}"
+
+    async def close(self, status) -> dict:
+        return {}
+
+
 try:
     from . import agent_loop as _AL
     _AL.register_toolset(
@@ -906,6 +1206,11 @@ try:
         "office_and_vision",
         OfficeTools,
         lambda cfg: not cfg.get("executive") and bool(cfg.get("reach") or cfg.get("branch_notify") or cfg.get("files") or cfg.get("temp_pool")),
+    )
+    _AL.register_toolset(
+        "orchestration",
+        OrchestrationTools,
+        lambda cfg: not cfg.get("executive") and bool(cfg.get("reach") or cfg.get("branch_notify") or cfg.get("delegate") or cfg.get("background")),
     )
 except Exception:
     pass

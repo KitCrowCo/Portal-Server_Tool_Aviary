@@ -36,7 +36,12 @@ def save(aviary, account: str, rec: dict):
     _file(aviary, account).parent.mkdir(exist_ok=True)
     _file(aviary, account).write_text(json.dumps(rec, indent=1, ensure_ascii=False))
 
-def setting(rec: dict, cat: str) -> dict: return {"how": rec.get("*") or CATEGORIES[cat]["default"], **(rec.get(cat) or (rec.get("files") if cat in ("common", "shared") else None) or {})}
+def setting(rec: dict, cat: str) -> dict:
+    base = {"how": rec.get("*") or CATEGORIES[cat]["default"]}
+    own = rec.get(cat) or (rec.get("files") if cat in ("common", "shared") else None)
+    if cat == "tools" and own is None:
+        return {**base, "except": sorted(_DEFAULT_OFF_TOOLS)}
+    return {**base, **(own or {})}
 
 def masked(aviary, have: dict, mask: dict) -> dict:
     """What a mask leaves of what its account has (effective): a mask can only take away."""
@@ -54,6 +59,7 @@ def masked(aviary, have: dict, mask: dict) -> dict:
 def part_of(space: dict) -> str: return space.get("part") or ("portal" if str(space.get("root", "")).replace("\\", "/").lstrip("./").startswith("data/_") and not str(space.get("root", "")).replace("\\", "/").lstrip("./").startswith("data/_users") else "shared")
 
 _NON_AGENT_TOOLS = frozenset({"hear", "speak", "attend", "executive_tick"})
+_DEFAULT_OFF_TOOLS = frozenset({"web_search", "web_read", "web_research"})
 
 def items(aviary, cat: str) -> list:
     lib = aviary.lib

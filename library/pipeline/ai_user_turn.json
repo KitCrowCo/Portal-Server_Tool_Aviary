@@ -323,39 +323,12 @@
     "route",
     "interactive_system",
     "turn_note",
-    "image_payload",
+    "direct_images",
+    "seen_text",
     "task_payload"
    ],
    "config": {
     "use_model": true
-   }
-  },
-  {
-   "id": "read_image",
-   "type": "capability",
-   "needs": [
-    "image_payload"
-   ],
-   "gives": [
-    "seen_text"
-   ],
-   "config": {
-    "role": "eyes",
-    "capability": "vision",
-    "severable": true,
-    "body": {
-     "messages": [
-      {
-       "role": "user",
-       "content": "Describe everything concretely visible in the attached image(s), including any readable text.",
-       "images": "{image_payload}"
-      }
-     ],
-     "think": false
-    },
-    "give": {
-     "seen_text": "text"
-    }
    }
   },
   {
@@ -393,13 +366,14 @@
    "needs": [
     "interactive_system",
     "talk",
-    "turn_note"
+    "turn_note",
+    "direct_images"
    ],
    "gives": [
     "framed"
    ],
    "config": {
-    "expr": "([{'role': 'system', 'content': interactive_system}] if interactive_system else []) + (list(talk[:-1]) + [{**talk[-1], 'content': (str(talk[-1].get('content') or '') + '\\n\\n' + str(turn_note)).strip()}] if (turn_note and talk and talk[-1].get('role') == 'user') else (list(talk) + ([{'role': 'user', 'content': str(turn_note)}] if turn_note else [])))",
+    "expr": "([{'role': 'system', 'content': interactive_system}] if interactive_system else []) + (list(talk[:-1]) + [{**talk[-1], 'content': (str(talk[-1].get('content') or '') + ('\\n\\n' + str(turn_note) if turn_note else '')).strip(), **({'images': direct_images} if direct_images else {})}] if (talk and talk[-1].get('role') == 'user') else (list(talk) + ([{'role': 'user', 'content': str(turn_note), **({'images': direct_images} if direct_images else {})}] if (turn_note or direct_images) else [])))",
     "give": "framed"
    }
   },
