@@ -234,14 +234,14 @@
      "Unified shared KV pool (dynamic per-stream sizes, if node supports)"
     ]
    ],
-   "default": "",
+   "default": "unified",
    "advanced": true,
    "hint": "Equal slots split total context evenly across parallel slots. Unified shares one KV pool dynamically across Executive, Primary Chat, and Task Branches when the node's engine reports --kv-unified support."
   },
   "branch_num_ctx": {
    "label": "Task branch context window (tokens, 0 = same as num_ctx)",
    "type": "integer",
-   "default": 0,
+   "default": 75000,
    "advanced": true,
    "hint": "With unified KV pool, lets Slot 2+ task branches use a larger context (e.g. 65536 or 90000) while Slot 1 chat stays at 32768."
   },

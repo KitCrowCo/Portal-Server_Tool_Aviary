@@ -38,7 +38,7 @@ class CoreTools:
     async def open(self) -> str: return ""
     async def tools(self) -> list: return self.catalog({"mode": "task" if self.task else "answer"})
     @staticmethod
-    def catalog(cfg: dict) -> list: return ([_tool("finish", "End the task. Call exactly once, when the task is done or you cannot progress further.", {"summary": _p("string", "what you did, what you verified, what is left undone or uncertain"), "status": _p("string", "done | blocked")}, ["summary"])] if cfg.get("mode") == "task" else []) + [_tool("notes", "Replace your working notes: what you found (files, names, line numbers), what you decided, what is left to do. They stay in your instructions for the whole run, even after older tool results are removed to save room.", {"text": _p("string", "the full notes (they replace the previous ones)")}, read_only=True)]
+    def catalog(cfg: dict) -> list: return ([_tool("finish", "End the task once the work is done, when handing off cleanly near the context limit, or when blocked.", {"summary": _p("string", "what you did, exact verified paths/proposals, and for handoff/blocked the remaining checklist and nuances"), "status": _p("string", "done | handoff | blocked")}, ["summary"])] if cfg.get("mode") == "task" else []) + [_tool("notes", "Replace your working notes: what you found (files, names, line numbers), what you decided, what is left to do. They stay in your instructions for the whole run, even after older tool results are removed to save room.", {"text": _p("string", "the full notes (they replace the previous ones)")}, read_only=True)]
     async def call(self, name, args):
         self.notes = str(args.get("text", "")).strip()[:6000]
         return True, f"notes kept ({len(self.notes)} chars)"
@@ -650,6 +650,7 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
         core.notes = state.get("notes", "")
         tool_of, saving, fixed = {t["name"]: t for t in offered}, _saving(offered), len(json.dumps(native_tools))
         idle = checks = stuck = looked = unnoted = 0
+        real_used_tok, write_warned, handoff_warned = 0, False, False
         last_sig, tight, remind, messages = None, 1.0, int(cfg.get("write_reminder", 4) or 0), state["messages"]
         while True:
             if state["round"] >= most: out["status"] = "rounds"; break
@@ -661,24 +662,46 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
                 if note:
                     messages.append({"role": "user", "content": note})
                     me.note("steered", step=sid, round=n, count=len(steers))
-            elided_now = _compact(messages, int(budget() * tight), fixed + len(system))
+            est_tok = int((fixed + len(system) + sum(_size(m) for m in messages)) / max(1.5, cpt))
+            cur_tok = max(real_used_tok, est_tok)
+            fill_pct = cur_tok / max(1, win)
+            # Only run destructive compaction as a last-resort safety net (>=90% fill or explicit overflow recovery) — preserve full nuance up to handoff!
+            elided_now = _compact(messages, int(budget() * tight), fixed + len(system)) if (fill_pct >= 0.90 or tight < 1.0 or overflows > 0) else 0
             if elided_now:
-                me.note("agent", step=sid, said="older tool results removed to fit the context window")
+                me.note("agent", step=sid, said=f"emergency compaction removed {elided_now} older tool result(s) at ~{round(fill_pct * 100)}% fill to prevent crash")
                 if core.notes:
-                    messages.append({"role": "user", "content": f"[Pinned working notes preserved after compaction]:\n{core.notes}"})
+                    messages.append({"role": "user", "content": f"[Pinned working notes preserved after emergency compaction]:\n{core.notes}"})
             # Keep system prompt (token 0) 100% STATIC across rounds so Slot 2+ KV cache stays warm instead of re-prefilling 25K tokens whenever `notes` updates!
             sent = ([{"role": "system", "content": system}] if system else []) + [{k: v for k, v in m.items() if not k.startswith("_")} for m in messages]
-            options = {k: v for k, v in {**(b.get("body", {}).get("options") or {}), **(cfg["body"].get("options") or {}), **({"num_ctx": int(cfg["num_ctx"])} if cfg.get("num_ctx") else {})}.items() if v not in ("", None, []) and not (k == "num_predict" and int(v or 0) <= 0)}   # the window asked of the program: a machine plans the model's context for it (each of its parallel slots gets this much); an option left empty is the machine's own
+            options = {k: v for k, v in {**(b.get("body", {}).get("options") or {}), **(cfg["body"].get("options") or {}), **({"num_ctx": int(cfg["num_ctx"])} if cfg.get("num_ctx") else {})}.items() if v not in ("", None, []) and not (k == "num_predict" and int(v or 0) <= 0)}
             if n > 0:
                 options.pop("kv_clone_from", None)   # clone from Slot 1 ONLY once at branch start; running branches stay 100% independent!
             try: got = await providers.run(p, "chat", {**b.get("body", {}), **cfg["body"], "options": options, "model": b["asset"], "messages": sent, **({"tools": native_tools} if native_tools else {})}, f"{me.id}.{sid}.{n}", on_event=lambda ev: me.emit(ctx.step, ev))
-            except providers.ProviderError as e:   # the conversation did not fit the window the model was loaded with: its real size is taken from the answer when it says, and the round asked again after compacting to it
-                if not steps.too_long(str(e)) or overflows >= 3: raise
-                overflows, win, tight = overflows + 1, min(win, steps.window_of(str(e)) or int(win * 0.7)), max(0.4, tight * 0.8)
-                me.note("agent", step=sid, said=f"the model's context window is {win} tokens where it runs: older tool results removed to fit, and the round asked again ({overflows} of 3)")
+            except providers.ProviderError as e:
+                if not steps.too_long(str(e)): raise
+                overflows += 1
+                win = min(win, steps.window_of(str(e)) or int(win * 0.78))
+                tight = max(0.4, tight * 0.75)
+                if overflows >= 3:
+                    # NEVER hard-crash and lose work! Exit cleanly with status='context_limit' preserving notes, staged proposals, and round state.
+                    saved_calls = [c["name"] for c in state["calls"] if c.get("ok") and c.get("name") in saving]
+                    out.update(
+                        status="context_limit",
+                        text=(
+                            f"Reached context window limit (~{win} tok) after {state['round']} rounds without crashing.\n"
+                            f"- Staged/saved actions kept: {len(saved_calls)} ({', '.join(saved_calls[-8:]) or 'none'})\n"
+                            f"- Preserved working notes:\n{core.notes or '(none saved in notes)'}\n\n"
+                            f"Resume or start a continuation branch from these notes and already-staged proposals."
+                        ),
+                    )
+                    me.note("agent", step=sid, said=f"graceful context_limit exit at {win} tok after {state['round']} rounds (zero work lost)")
+                    break
+                me.note("agent", step=sid, said=f"context limit {win} tok hit: compacting older tool outputs to recover ({overflows} of 3)")
                 continue
             overflows, u = 0, got.get("usage") or {}
-            if u.get("prompt_n"): cpt = max(1.5, min(6.0, (fixed + len(system) + sum(_size(m) for m in messages)) / (int(u["prompt_n"]) + int(u.get("cache_n") or 0))))   # tokens the program counted for what was sent, its cached part included
+            if u.get("prompt_n"):
+                real_used_tok = int(u["prompt_n"]) + int(u.get("cache_n") or 0) + int(u.get("gen_n") or 0)
+                cpt = max(1.5, min(6.0, (fixed + len(system) + sum(_size(m) for m in messages)) / max(1, int(u["prompt_n"]) + int(u.get("cache_n") or 0))))
             me.note("work", step=sid, role=cfg["role"], capability="chat", provider=p["id"], asset=b.get("asset", ""), usage={**(got.get("usage") or {}), "seconds": round(time.time() - t0, 3)})
             text, thinking = got.get("text") or "", got.get("thinking") or ""
             if "<tool_call>" in text and _repeats(text): text = text[:text.rindex("<tool_call>")]   # a block that repeats one already written in this reply: cut there
@@ -727,7 +750,10 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
             if finished:
                 passed, feedback = await _check(cfg, ctx, owner, str(finished["arguments"].get("summary", "")), inputs)
                 me.note("check", step=sid, n=n, passed=passed, feedback=feedback)
-                if passed: out.update(status="blocked" if finished["arguments"].get("status") == "blocked" else "done", text=str(finished["arguments"].get("summary", ""))); break
+                fin_st = str(finished["arguments"].get("status") or "done").strip().lower()
+                if fin_st == "handoff" or passed:
+                    out.update(status=fin_st if fin_st in ("blocked", "handoff") else "done", text=str(finished["arguments"].get("summary", "")))
+                    break
                 checks += 1
                 if checks >= int((cfg.get("check") or {}).get("attempts", 3)): out.update(status="check_failed", text=f"""{finished["arguments"].get("summary", "")}\n\nGoal check still failing:\n{feedback}"""); break
                 results.append((finished, f"The goal check failed, so the task is not finished:\n{feedback}\nFix this, then call finish again."))
@@ -735,11 +761,22 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
             did_note = did_save or any(c["name"] in ("notes", "space_write") for c in calls)
             looked = 0 if did_save else looked + 1
             unnoted = 0 if did_note else unnoted + 1
-            if cfg["mode"] == "task" and remind and results and not finished:
-                if unnoted and unnoted % remind == 0:
-                    results[-1] = (results[-1][0], f"""{results[-1][1]}\n\n[Incremental checkpoint ({unnoted} read rounds without saving): Do NOT hold everything for one big edit at the end. Right now, record your verified findings/plan with `notes(...)` (or update `LOG.md`) AND stage any partial change you already know with {" / ".join(saving) or "a writing tool"} - incremental proposals stay kept and can be refined in place across later rounds so context limits or crashes never lose your work.]""")
-                elif looked and looked >= remind * 2 and looked % remind == 0:
-                    results[-1] = (results[-1][0], f"""{results[-1][1]}\n\n[{looked} turns in a row without staging a real edit/proposal. Make an incremental in-place edit now with {" / ".join(saving) or "a tool that writes"} (later rounds can refine it), or call `finish` if nothing should change.]""")
+            if cfg["mode"] == "task" and results and not finished:
+                now_tok = max(real_used_tok, int((fixed + len(system) + sum(_size(m) for m in messages)) / max(1.5, cpt)))
+                now_pct = now_tok / max(1, win)
+                ever_saved_now = any(c.get("ok") and c.get("name") in saving for c in state["calls"])
+                if now_pct >= 0.82 and not handoff_warned:
+                    handoff_warned = True
+                    results[-1] = (results[-1][0], f"""{results[-1][1]}\n\n[CONTEXT {round(now_pct * 100)}% FULL ({now_tok}/{win} tok) - NUANCE-PRESERVING CHECKPOINT & HANDOFF: Do NOT read any more files. On your next turn: (1) stage any completed files/proposals right now with {" / ".join(saving) or "your writing tool"}, (2) call `notes(...)` with a dense high-nuance handoff (exact verified paths, line numbers, key findings, what is already staged, and exact remaining items), and (3) call `finish(status='handoff', summary='...')` so a fresh slot can continue seamlessly without destructive compaction or lost work.]""")
+                    me.note("agent", step=sid, said=f"context checkpoint triggered at {round(now_pct * 100)}% ({now_tok}/{win} tok)")
+                elif now_pct >= 0.68 and not ever_saved_now and not write_warned:
+                    write_warned = True
+                    results[-1] = (results[-1][0], f"""{results[-1][1]}\n\n[CONTEXT {round(now_pct * 100)}% FULL WITH 0 SAVED PROPOSALS YET: STOP reading new files immediately! Stage at least one completed file/proposal right now using {" / ".join(saving) or "your writing tool"} and record verified findings with `notes(...)` before reading anything else.]""")
+                elif remind:
+                    if unnoted and unnoted % remind == 0:
+                        results[-1] = (results[-1][0], f"""{results[-1][1]}\n\n[Incremental checkpoint ({unnoted} read rounds without saving): Do NOT hold everything for one big edit at the end. Right now, record your verified findings/plan with `notes(...)` (or update `LOG.md`) AND stage any partial change you already know with {" / ".join(saving) or "a writing tool"} - incremental proposals stay kept and can be refined in place across later rounds so context limits or crashes never lose your work.]""")
+                    elif looked and looked >= remind * 2 and looked % remind == 0:
+                        results[-1] = (results[-1][0], f"""{results[-1][1]}\n\n[{looked} turns in a row without staging a real edit/proposal. Make an incremental in-place edit now with {" / ".join(saving) or "a tool that writes"} (later rounds can refine it), or call `finish` if nothing should change.]""")
             messages.extend(_results(structured, results))
             failed_all = bool(results) and all(t.startswith("error") for _, t in results) and not finished
             sig = json.dumps([[c["name"], c["arguments"]] for c in calls], sort_keys=True, default=str) if failed_all else None
