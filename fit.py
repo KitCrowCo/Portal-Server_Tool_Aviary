@@ -196,7 +196,8 @@ def _solve_nvme_stream(m: dict, ns: dict, want: dict, alone: bool) -> dict:
 
 
 def _solve_vram_ram_split(m: dict, ns: dict, want: dict, cap_ram_gb: float) -> dict:
-    """Solves VRAM/GTT vs System RAM layer split (ngl), KV precision, and concurrent slots under Hard Floors -> Cost Function."""
+    """Solves VRAM/GTT vs System RAM layer split (ngl), KV precision, and concurrent slots under Hard Floors -> Cost Function.
+    Handles both split (isolated per-slot KV) and unified (shared KV pool across slots) cleanly without pre-multiplying max context across all slots into OOM."""
     fx = m["facts"]
     o = want.get("options") if isinstance(want.get("options"), dict) else {}
     L = int(fx.get("block_count") or 48)
@@ -204,12 +205,16 @@ def _solve_vram_ram_split(m: dict, ns: dict, want: dict, cap_ram_gb: float) -> d
     trained = int(fx.get("context_length") or 131072)
     weights_gb = (m["size_gb"] or 4.0) + float(m.get("mmproj_gb") or 0.0)
     kv_ratio = float(((m.get("measured") or {}).get("kv_ratio") or {}).get("best") or 1.0)
+    sw, full_l, swa_l = int(fx.get("sliding_window") or 0), fx.get("full_kv_layers"), fx.get("swa_layers")
 
     asked_ctx = int(o.get("num_ctx") or want.get("num_ctx") or 0)
-    ctx_each = min(trained, asked_ctx or DEFAULT_CTX_PER_SLOT)
+    want_ctx_each = min(trained, asked_ctx or DEFAULT_CTX_PER_SLOT)
+    min_ctx_each = min(want_ctx_each, int(o.get("min_ctx") or want.get("min_ctx") or 4096))
     asked_slots = int(o.get("parallel") or want.get("parallel") or 0)
     max_slots = asked_slots if asked_slots > 0 else 4
     asked_kv = o.get("kv_cache_type") or want.get("kv_cache_type") or ""
+    kv_pool = str(o.get("kv_pool") or want.get("kv_pool") or "").strip().lower()
+    is_uni = (kv_pool == "unified") and max_slots > 1
 
     gpu_budget = max(0.0, ns["gpu_total_gb"] * 0.92)
     host_budget = max(0.0, cap_ram_gb)
@@ -217,9 +222,9 @@ def _solve_vram_ram_split(m: dict, ns: dict, want: dict, cap_ram_gb: float) -> d
     integrated = ns["integrated"]
     wl = weights_gb / (L + 1)
 
-    def mem_for(slots: int, kv: str, ng: int):
-        ctx_tot = ctx_each * slots
-        kv_gb = (kvt * KV_FACTOR[kv] * kv_ratio * ctx_tot) / GB
+    def mem_for_tot(ctx_tot: int, kv: str, ng: int, slots: int = 1):
+        eff_c = ((full_l * ctx_tot + swa_l * min(ctx_tot, sw * slots)) / (full_l + swa_l)) if (sw > 0 and full_l is not None and swa_l is not None and (full_l + swa_l) > 0) else ctx_tot
+        kv_gb = (kvt * KV_FACTOR[kv] * kv_ratio * eff_c) / GB
         lay = wl + kv_gb / L
         b = min(ng, L)
         comp = 0.9 + 0.002 * (ctx_tot / 1024.0)
@@ -229,84 +234,123 @@ def _solve_vram_ram_split(m: dict, ns: dict, want: dict, cap_ram_gb: float) -> d
         ram_gb = host_gb + max(0.0, gpu_gb - vram_gb) if integrated else host_gb
         return round(gpu_gb, 2), round(host_gb, 2), round(ram_gb, 2), round(kv_gb, 2)
 
-    def best_for_slots(slots: int, kvs):
+    def max_ctx_fit(kv: str, ng: int, cap_tot: int, floor_tot: int, slots: int, step: int = 4096):
+        g0, h0, r0, kv0 = mem_for_tot(floor_tot, kv, ng, slots)
+        if g0 > gpu_budget or r0 > host_budget: return None
+        gc, hc, rc, kvc = mem_for_tot(cap_tot, kv, ng, slots)
+        if gc <= gpu_budget and rc <= host_budget: return cap_tot, gc, hc, rc, kvc
+        lo, hi, best = floor_tot, cap_tot, (floor_tot, g0, h0, r0, kv0)
+        while lo <= hi:
+            mid = ((lo + hi) // 2 // step) * step
+            if mid < floor_tot: mid = floor_tot
+            if mid <= best[0]:
+                if hi - lo < step: break
+                lo = mid + step
+                continue
+            gm, hm, rm, kvm = mem_for_tot(mid, kv, ng, slots)
+            if gm <= gpu_budget and rm <= host_budget:
+                best = (mid, gm, hm, rm, kvm)
+                lo = mid + step
+            else:
+                hi = mid - step
+        return best
+
+    def best_fit(slots: int, kvs, cap_tot: int, floor_tot: int, min_ngl: int = 0):
+        step = 4096 if is_uni else (4096 * max(1, slots))
         best = None
         for kv in kvs:
-            # Find highest ngl that fits gpu_budget and host_budget
-            for ng in range(L + 1, -1, -1):
-                g, h, r, kvg = mem_for(slots, kv, ng)
-                if g <= gpu_budget and r <= host_budget:
+            for ng in range(L + 1, max(-1, min_ngl - 1), -1):
+                got = max_ctx_fit(kv, ng, cap_tot, floor_tot, slots, step=min(step, max(4096, cap_tot)))
+                if got:
+                    ctx_tot, g, h, r, kvg = got
                     b = min(ng, L)
                     speed_cost = 1.0 - (L / max(b + (L - b) * 5.0, 1e-9))
                     qual_cost = KV_PENALTY[kv] * 4.0
-                    sc = 0.55 * speed_cost + 0.45 * qual_cost
-                    cand = (sc, -ng, kv, ng, g, h, r, kvg)
-                    if best is None or cand < best:
-                        best = cand
+                    ctx_cost = 1.0 - (math.log2(max(ctx_tot, 1)) / max(math.log2(max(cap_tot, 2)), 1.0))
+                    sc = 0.45 * speed_cost + 0.30 * qual_cost + 0.25 * ctx_cost
+                    cand = (sc, -ng, -ctx_tot, kv, ng, ctx_tot, g, h, r, kvg)
+                    if best is None or cand < best: best = cand
                     break
         return best
 
     kvs = (asked_kv,) if asked_kv in KV_FACTOR else KV_ORDER
-    base1 = best_for_slots(1, kvs)
+    base1 = best_fit(1, kvs, min(want_ctx_each, 32768), min(min_ctx_each, 4096), 0)
     if base1 is None:
-        # Even 1 slot at ctx_each doesn't fit cap_ram_gb — return minimum 1-slot CPU+GPU estimate for shortfall reporting
-        g, h, r, kvg = mem_for(1, "q8_0", 0)
+        g, h, r, kvg = mem_for_tot(min_ctx_each, "q8_0", 0, 1)
         return {
             "strategy": "vram_ram_split",
             "fits_cap": False,
             "need_gb": r,
             "gpu_gb": g,
-            "ctx_each": ctx_each,
+            "ctx_each": min_ctx_each,
             "slots": 1,
             "ngl": 0,
             "kv": "q8_0",
-            "parts": {"weights": weights_gb, f"KV q8_0 ({ctx_each} tok)": kvg, "overhead": round(max(0.0, r - weights_gb - kvg), 2)},
+            "parts": {"weights": weights_gb, f"KV q8_0 ({min_ctx_each} tok)": kvg, "overhead": round(max(0.0, r - weights_gb - kvg), 2)},
             "choices": [],
-            "loads_as": f"1 slot, {ctx_each} tok/slot needs ~{r:.1f} GB RAM (weights {weights_gb:.1f} GB + KV {kvg:.1f} GB)",
-            "override": {"portal_plan": True, "strategy": "vram_ram_split", "num_ctx": ctx_each, "portal_total_ctx": ctx_each, "parallel": 1, "ngl": 0, "kv_cache_type": "q8_0"},
+            "loads_as": f"1 slot, {min_ctx_each} tok/slot needs ~{r:.1f} GB RAM (weights {weights_gb:.1f} GB + KV {kvg:.1f} GB)",
+            "override": {"portal_plan": True, "strategy": "vram_ram_split", "num_ctx": min_ctx_each, "portal_total_ctx": min_ctx_each, "parallel": 1, "ngl": 0, "kv_cache_type": "q8_0", **({"kv_pool": kv_pool} if kv_pool else {})},
         }
 
-    base_ngl = base1[3]
+    base_ngl = base1[4]
     chosen_slots, chosen = 1, base1
-    if asked_slots > 1:
+    if is_uni:
+        chosen_slots = max_slots
+        pool_cap = min(trained * chosen_slots, int(o.get("portal_total_ctx") or 0) or (want_ctx_each * chosen_slots))
+        pool_floor = min(pool_cap, max(4096, min_ctx_each))
+        chosen = best_fit(chosen_slots, kvs, pool_cap, pool_floor, base_ngl) or best_fit(chosen_slots, kvs, pool_cap, pool_floor, 0) or base1
+    elif asked_slots > 1:
         for s in range(asked_slots, 0, -1):
-            c_req = best_for_slots(s, kvs)
-            if c_req and c_req[3] >= base_ngl:
+            c_req = best_fit(s, kvs, want_ctx_each * s, min_ctx_each * s, base_ngl)
+            if c_req:
                 chosen_slots, chosen = s, c_req
                 break
+        else:
+            for s in range(asked_slots, 0, -1):
+                c_req = best_fit(s, kvs, want_ctx_each * s, min_ctx_each * s, 0)
+                if c_req:
+                    chosen_slots, chosen = s, c_req
+                    break
     else:
+        full1 = best_fit(1, kvs, want_ctx_each, min_ctx_each, base_ngl) or base1
+        chosen_slots, chosen = 1, full1
         for s in range(2, max_slots + 1):
-            cs = best_for_slots(s, kvs)
-            if cs and cs[3] >= base_ngl:
-                chosen_slots, chosen = s, cs
-            else:
-                break
+            cs = best_fit(s, kvs, want_ctx_each * s, want_ctx_each * s, base_ngl)
+            if cs: chosen_slots, chosen = s, cs
+            else: break
 
-    _, _, kv, ng, g, h, r, kvg = chosen
+    _, _, _, kv, ng, ctx_tot, g, h, r, kvg = chosen
+    ctx_each_fit = min(want_ctx_each, ctx_tot) if is_uni else max(1, ctx_tot // max(1, chosen_slots))
     ngl_flag = 99 if ng > L else ng
     choices = []
     for k in KV_ORDER:
-        ck = best_for_slots(chosen_slots, (k,))
+        c_cap = (min(trained * chosen_slots, int(o.get("portal_total_ctx") or 0) or (want_ctx_each * chosen_slots)) if is_uni else (want_ctx_each * chosen_slots))
+        c_fl = min(c_cap, max(4096, min_ctx_each) if is_uni else (min_ctx_each * chosen_slots))
+        ck = best_fit(chosen_slots, (k,), c_cap, c_fl, 0)
         if ck:
+            ck_tot = ck[5]
+            ck_lbl = f"{chosen_slots} slots sharing {ck_tot} tok" if is_uni else f"{chosen_slots}x{ck_tot // max(1, chosen_slots)} tok"
             choices.append({
-                "kv": k, "ctx": ctx_each * chosen_slots, "ngl": min(ck[3], L), "of_layers": L,
-                "gpu_gb": ck[4], "ram_gb": ck[6], "kv_gb": ck[7], "chosen": k == kv,
-                "label": f"KV {k}: {chosen_slots}x{ctx_each} tok, {min(ck[3], L)}/{L} layers on GPU - {ck[4]} GB GPU, {ck[6]} GB RAM (KV {ck[7]} GB)" + (" - chosen" if k == kv else ""),
+                "kv": k, "ctx": ck_tot, "ngl": min(ck[4], L), "of_layers": L,
+                "gpu_gb": ck[6], "ram_gb": ck[8], "kv_gb": ck[9], "chosen": k == kv,
+                "label": f"KV {k}: {ck_lbl}, {min(ck[4], L)}/{L} layers on GPU - {ck[6]} GB GPU, {ck[8]} GB RAM (KV {ck[9]} GB)" + (" - chosen" if k == kv else ""),
             })
     split_note = "all layers on GPU" if ng > L else f"{ng}/{L} layers on GPU, {L - ng} on CPU RAM"
+    kv_part_lbl = f"KV {kv} ({ctx_tot} tok shared, {chosen_slots} slots)" if is_uni else f"KV {kv} ({chosen_slots}x{ctx_each_fit} tok)"
+    loads_lbl = f"{chosen_slots} slot(s) sharing {ctx_tot} tok unified pool ({kv}, {split_note})" if is_uni else f"{chosen_slots} request(s) at once, {ctx_each_fit} tok each ({kv}, {split_note})"
     return {
         "strategy": "vram_ram_split",
         "fits_cap": True,
         "need_gb": r,
         "gpu_gb": g,
-        "ctx_each": ctx_each,
+        "ctx_each": ctx_each_fit,
         "slots": chosen_slots,
         "ngl": ngl_flag,
         "kv": kv,
-        "parts": {"weights": weights_gb, f"KV {kv} ({chosen_slots}x{ctx_each} tok)": kvg, "compute & overhead": round(max(0.0, r - weights_gb - kvg), 2)},
+        "parts": {"weights": weights_gb, kv_part_lbl: kvg, "compute & overhead": round(max(0.0, r - weights_gb - kvg), 2)},
         "choices": choices,
-        "loads_as": f"{chosen_slots} request(s) at once, {ctx_each} tok each ({kv}, {split_note})",
-        "override": {"portal_plan": True, "strategy": "vram_ram_split", "num_ctx": ctx_each, "portal_total_ctx": ctx_each * chosen_slots, "parallel": chosen_slots, "ngl": ngl_flag, "kv_cache_type": kv},
+        "loads_as": loads_lbl,
+        "override": {"portal_plan": True, "strategy": "vram_ram_split", "num_ctx": ctx_each_fit, "portal_total_ctx": ctx_tot, "parallel": chosen_slots, "ngl": ngl_flag, "kv_cache_type": kv, **({"kv_pool": kv_pool} if kv_pool else {})},
     }
 
 
