@@ -9,7 +9,7 @@ Key design rules:
 - Recycled short-cycle context: each tick uses a compact fixed prefix + recycled self_note (~150-250 tokens) + deterministic live telemetry from Director.runs + wall clock, keeping KV footprint tiny and fast.
 - Time-awareness training log: every cycle appends actual_s vs cycle_s, run pace, and actions taken to <data>/executive_log.jsonl.
 - Stakes Rule intact: all executive actions are reversible (inject steering block, pause_and_bookmark, tweak tunable keys, stop_and_report, reply_to_stream, keep_note)."""
-import json, time, asyncio
+import os, json, time, asyncio
 from pathlib import Path
 
 DEFAULTS = {
@@ -18,8 +18,8 @@ DEFAULTS = {
     "restore_on_start": False,   # False = always boot Off/non-prepared after restart; True = assume last manual toggle
     "idle_cycle_s": 900.0,       # 15-minute lazy backlog/self-organization check when background & idle
     "id_slot": 0,                # pinned to llama-server Slot 0 (Executive Function; Slot 1 = Primary Stream, Slot 2+ = Branches)
-    "account": "tessa",
-    "role_pin": {},           # optional {"provider": ..., "asset": ...} or {"pool": "Tessa"}; empty = auto / identity model
+    "account": os.getenv("AI_USER", "aviary"),
+    "role_pin": {},           # optional {"provider": ..., "asset": ...} or {"pool": "<pool>"}; empty = auto / identity model
     "max_read_tokens": 3000,  # fixed prefix + recycled self-note + telemetry + optional tail
     "max_write_tokens": 180,  # short executive decision + tool call + self-note (prevents 300-tok runaway on Slot 0)
     "buffer_s": 10.0,         # small deterministic buffer added to read + write windows
@@ -47,7 +47,7 @@ Rules:
    - Use `inspect_run(rid)` when a run has repeated-failure `notices`, looks stalled (high `last_event_age_s`), looping, or past expected pace. Intentional wait/poll loops may continue; genuine mis-targeted loops should be steered (`steer_run`) or stopped (`stop_and_report`).
    - If a simulation or sub-agent is drifting off-rails, use `tweak_run`, `steer_run`, or `stop_and_report` with a concrete fix suggestion.
    - If everything is healthy and moving on pace, do NOT interrupt — just update your recycled self-note via `keep_note`.
-4. Use `wake_main_stream(summary, kind="status" | "recovery")` when a background run hits a meaningful milestone worth a status update, OR fails / exhausts context / hits round limit — include its extracted `notes`, `proposed` files, and `error` so Tessa's main stream can reuse what was learned and re-delegate (optionally with a specialized coding profile or different model).
+4. Use `wake_main_stream(summary, kind="status" | "recovery")` when a background run hits a meaningful milestone worth a status update, OR fails / exhausts context / hits round limit — include its extracted `notes`, `proposed` files, and `error` so the entity's main stream can reuse what was learned and re-delegate (optionally with a specialized coding profile or different model).
 5. Always finish by calling `keep_note` with a short (~1-4 sentences) state note for your next cycle (what you are watching, what you already nudged so you don't repeat yourself, and what you expect by the next tick).
 6. Respect the Stakes Rule: never claim permanent changes are applied; all code/project edits stay staged for owner approval."""
 
@@ -133,6 +133,7 @@ class Executive:
         self.log_path = self.data / "executive_log.jsonl"
         self.stream_reply_cb = None   # optional async fn(user, cid, text, badge) registered by Corvid
         self.wake_main_cb = None      # optional async fn(user, cid, text, kind) to wake the main stream for status/recovery
+        self.event_cb = None          # optional sync fn(event_dict) for decoupled UI/avatar observers
         self._wake = asyncio.Event()
         self._interject_q: list = []
         self._busy = False
@@ -226,14 +227,14 @@ class Executive:
         }
 
     def lifecycle(self) -> str:
-        """Current Tessa lifecycle state: focused | background | off."""
+        """Current entity lifecycle state: focused | background | off."""
         cfg = self.config()
         if not cfg.get("enabled", True): return "off"
         st = str(cfg.get("lifecycle") or "background")
         return st if st in ("focused", "background", "off") else "background"
 
     def set_lifecycle(self, state: str, user: str = "", cid: str = "") -> dict:
-        """Transitions Tessa between focused (Prepare), background (Let go), and off (Offload)."""
+        """Transitions the entity between focused (Prepare), background (Let go), and off (Offload)."""
         if state not in ("focused", "background", "off"): raise ValueError(f"invalid lifecycle {state!r}")
         was = self.lifecycle()
         cfg = self.save_config(lifecycle=state, enabled=(state != "off"))
@@ -245,7 +246,11 @@ class Executive:
         elif state == "off":
             self._interject_q.clear()
             self._wake.set()
-        self._log({"kind": "lifecycle", "from": was, "to": state, "by": user})
+        ev = {"kind": "lifecycle", "from": was, "to": state, "by": user, "user": user, "cid": cid, "account": cfg.get("account", "")}
+        self._log(ev)
+        if self.event_cb:
+            try: self.event_cb(ev)
+            except Exception: pass
         return {"lifecycle": state, "was": was, "cycle_s": cfg.get("cycle_s")}
 
     def on_run_failed(self, rid: str, label: str, error: str, user: str = "", cid: str = ""):
@@ -256,11 +261,17 @@ class Executive:
             "text": f"[AUTONOMOUS FAILURE ALERT] Run `{rid}` ({label}) failed: {error[:400]}. Inspect it (`inspect_run`), troubleshoot the cause (e.g. context window, parameters, or brief), and either tweak/restart it or call `wake_main_stream(..., kind='recovery')` with its recovery notes.",
         })
         self._wake.set()
+        if self.event_cb:
+            try: self.event_cb({"kind": "run_failed", "rid": rid, "label": label, "error": error[:200], "user": user, "cid": cid, "account": self.config().get("account", "")})
+            except Exception: pass
 
     def interject(self, user: str, cid: str, text: str, active_rid: str = "", priority: int = 2):
         """Queues an immediate user interjection and wakes the loop now (absorbing the next cycle into this special turn)."""
         self._interject_q.append({"t": time.time(), "user": user, "cid": cid, "text": text, "active_rid": active_rid, "priority": priority})
         self._wake.set()
+        if self.event_cb:
+            try: self.event_cb({"kind": "interjection", "user": user, "cid": cid, "active_rid": active_rid, "account": self.config().get("account", "")})
+            except Exception: pass
 
     # --- Executive Tool Actions (called by ExecutiveTools inside executive_tick) ---
 
@@ -286,7 +297,7 @@ class Executive:
         return {"ok": True, "mode": "inject", "rid": rid, "queued": len(q)}
 
     def act_tweak(self, rid: str, values: dict, actor: str = "") -> dict:
-        try: redo = self.av.director.tweak(rid, values, actor=actor or self.config().get("account", "tessa"))
+        try: redo = self.av.director.tweak(rid, values, actor=actor or self.config().get("account", os.getenv("AI_USER", "aviary")))
         except (ValueError, PermissionError, KeyError) as e: return {"error": str(e)}
         return {"ok": True, "rid": rid, "redo": redo}
 
@@ -348,7 +359,7 @@ class Executive:
                 "think": bool(cfg.get("think", False)),
                 "target_user": target_user,
                 "target_cid": target_cid,
-                "session": f"""exec-{cfg.get("account", "tessa")}""",
+                "session": f"""exec-{cfg.get("account", os.getenv("AI_USER", "aviary"))}""",
                 "id_slot": int(cfg.get("id_slot", 0)),
             }
             pins = {"main": cfg["role_pin"]} if cfg.get("role_pin") else self._identity_pin()
@@ -361,6 +372,9 @@ class Executive:
             self._last_tick_end = time.time()
             rec = {"kind": kind, "rid": rid, "state": state, "actual_s": elapsed, "cycle_s": cfg["cycle_s"], "active_runs": telem["active_count"], "interjections": len(interjections), "error": run.meta.get("error", "")}
             self._log(rec)
+            if self.event_cb:
+                try: self.event_cb({"kind": "tick_end", "user": target_user, "cid": target_cid, "account": cfg.get("account", ""), **rec})
+                except Exception: pass
             return rec
         except Exception as e:
             rec = {"kind": kind, "state": "error", "actual_s": round(time.time() - t0, 2), "cycle_s": cfg["cycle_s"], "error": f"{type(e).__name__}: {e}"}
@@ -432,7 +446,7 @@ class ExecutiveTools:
             AL._tool("tweak_run", "Update declared tunable parameters mid-run (Director.tweak), invalidating only downstream steps.", {"rid": AL._p("string", "run id"), "values": {"type": "object", "description": "key: new_value map"}}, ["rid", "values"]),
             AL._tool("stop_and_report", "Stop a stalled, looping, or drifting run immediately and post a summary + fix suggestion to the user's stream.", {"rid": AL._p("string", "run id"), "reason": AL._p("string", "why it was stopped"), "suggestion": AL._p("string", "concrete adjustment for restarting")}, ["rid", "reason"]),
             AL._tool("reply_to_stream", "Post an immediate concise reply or status update into the user's stream (use during user interjections when the main turn is busy).", {"text": AL._p("string", "concise message to the user")}, ["text"]),
-            AL._tool("wake_main_stream", "Wake the main stream (when free) to deliver a periodic status update or hand off a failed/context-limit sub-agent's notes & proposals so Tessa can tweak and re-delegate.", {"summary": AL._p("string", "status or recovery packet (include run id, notes, proposed files, error, and suggested next step)"), "kind": AL._p("string", "'status' or 'recovery'")}, ["summary"]),
+            AL._tool("wake_main_stream", "Wake the main stream (when free) to deliver a periodic status update or hand off a failed/context-limit sub-agent's notes & proposals so the entity can tweak and re-delegate.", {"summary": AL._p("string", "status or recovery packet (include run id, notes, proposed files, error, and suggested next step)"), "kind": AL._p("string", "'status' or 'recovery'")}, ["summary"]),
             AL._tool("keep_note", "Save your short recycled self-note (~1-4 sentences) for the next executive cycle.", {"note": AL._p("string", "what you are watching, what you nudged, what you expect next")}, ["note"]),
         ]
 

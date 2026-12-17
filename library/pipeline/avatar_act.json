@@ -1,0 +1,79 @@
+{
+ "name": "Avatar react (parallel branch)",
+ "group": "avatar",
+ "read_only": false,
+ "objective": "Updates any AI entity's local avatar action, emotion, gaze, thought bubble, or level (1-4) in a non-blocking severable parallel branch.",
+ "roles": {
+  "avatar": {
+   "needs": [
+    "avatar_command"
+   ],
+   "about": "Portal Avatar container or Magpie node"
+  }
+ },
+ "params": {
+  "stream_id": {
+   "label": "Avatar stream ID",
+   "default": "default"
+  },
+  "action": {
+   "label": "Action",
+   "default": "idle"
+  },
+  "emotion": {
+   "label": "Emotion",
+   "default": "neutral"
+  },
+  "thought": {
+   "label": "Thought bubble",
+   "default": ""
+  },
+  "level": {
+   "label": "Level (0 = unchanged, 1/2/3/4)",
+   "type": "integer",
+   "default": 0
+  }
+ },
+ "steps": [
+  {
+   "id": "build_cmd",
+   "type": "expr",
+   "needs": [
+    "stream_id",
+    "action",
+    "emotion",
+    "thought",
+    "level"
+   ],
+   "gives": [
+    "command"
+   ],
+   "config": {
+    "expr": "{k: v for k, v in {'stream_id': stream_id, 'action': action, 'emotion': emotion, 'thought': thought, 'level': (level if level in (1, 2, 3, 4) else None)}.items() if v is not None}",
+    "give": "command"
+   }
+  },
+  {
+   "id": "send",
+   "type": "capability",
+   "severable": true,
+   "needs": [
+    "command"
+   ],
+   "gives": [
+    "ack"
+   ],
+   "config": {
+    "role": "avatar",
+    "capability": "avatar_command",
+    "model": false,
+    "body": {
+     "command": "{command}"
+    },
+    "give": {
+     "ack": "result"
+    }
+   }
+  }
+ ]
+}

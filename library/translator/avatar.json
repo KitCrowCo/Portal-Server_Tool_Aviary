@@ -1,0 +1,61 @@
+{
+ "name": "Portal Avatar Service",
+ "about": "Local zero-telemetry Portal Avatar service (L1 2D SVG, L2/L3 2.5D cel puppet, L4 3D WebGL2 VRM/glTF, and multi-character RP stage).",
+ "describe": {
+  "path": "/health"
+ },
+ "assets": {
+  "path": "/api/presets",
+  "list": "presets",
+  "name": "id",
+  "capabilities": {
+   "default": [
+    "avatar_command",
+    "avatar_speak",
+    "avatar_state",
+    "avatar_pose",
+    "avatar_stage",
+    "avatar_render_svg"
+   ]
+  },
+  "models": false
+ },
+ "run": {
+  "avatar_command": {
+   "method": "POST",
+   "path": "/api/command",
+   "body": "{command}",
+   "result": ""
+  },
+  "avatar_speak": {
+   "method": "POST",
+   "path": "/api/speak",
+   "body": {
+    "stream_id": "{stream_id}",
+    "text": "{text}",
+    "emotion": "{emotion}"
+   },
+   "result": ""
+  },
+  "avatar_state": {
+   "method": "GET",
+   "path": "/api/state?stream_id={stream_id}",
+   "result": ""
+  },
+  "avatar_pose": {
+   "method": "POST",
+   "path": "/api/pose",
+   "body": {
+    "stream_id": "{stream_id}",
+    "pose_overrides": "{bones}"
+   },
+   "result": ""
+  },
+  "avatar_stage": {
+   "method": "POST",
+   "path": "/api/stage",
+   "body": "{stage_cmd}",
+   "result": ""
+  }
+ }
+}
