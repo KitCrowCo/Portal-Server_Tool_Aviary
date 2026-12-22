@@ -109,7 +109,7 @@ How changes work here: your own space is yours (write freely: notes, plans, what
                 live_rounds = wd.get("round")
                 live_notes = str(wd.get("notes") or "")[:2000]
             except Exception: pass
-        return {"task": r.id, "label": r.meta.get("label", ""), "tool": r.meta.get("tool", ""), "state": r.meta["state"], "for_s": round(time.time() - r.meta.get("created", time.time())), "working": v["busy"], **({"rounds_so_far": live_rounds} if live_rounds is not None else {}), **({"notes": live_notes} if live_notes else {}), **({"error": r.meta["error"]} if r.meta.get("error") else {}), **({"results": {k: str(r.data.get(k))[:4000] for k in gives if k in r.data}} if r.meta["state"] == "done" else {})}
+        return {"task": r.id, "label": r.meta.get("label", ""), "tool": r.meta.get("tool", ""), "state": r.meta["state"], "for_s": round(time.time() - r.meta.get("created", time.time())), "working": v["busy"], **({"rounds_so_far": live_rounds} if live_rounds is not None else {}), **({"notes": live_notes} if live_notes else {}), **({"error": r.meta["error"]} if r.meta.get("error") else {}), **({"results": {k: str(r.data[k])[:4000] for k in gives if r.data.get(k) and not (k == "notes" and live_notes)}} if r.meta["state"] == "done" else {})}
 
     async def _background(self, name, a):
         """start_task / task_status / stop_task / resume_task: manage background tools and background delegated sub-agents."""
@@ -242,7 +242,7 @@ How changes work here: your own space is yours (write freely: notes, plans, what
         rid = f"{me.id}~{sid}~d{n}"
         st = await self.ctx.director.lend(me, self.ctx.step, self.ctx.director.aviary.sub(me, rid, plan, {}, {} if model_pin else {"main": role}, priority=prio, pins={"main": model_pin} if model_pin else None))
         r = self.ctx.director.runs[rid]
-        return st == "done", json.dumps({"status": r.data.get("status", st), "summary": r.data.get("summary") or r.meta.get("error", ""), "notes": r.data.get("notes", ""), "proposed": r.data.get("proposed"), "run": rid}, ensure_ascii=False, default=str)
+        return st == "done", json.dumps({"status": r.data.get("status", st), "summary": r.data.get("summary") or r.meta.get("error", ""), **({"notes": r.data["notes"]} if r.data.get("notes") and r.data.get("status") != "done" else {}), "proposed": r.data.get("proposed"), "run": rid}, ensure_ascii=False, default=str)
 
     async def close(self, status) -> dict: return {"delegated": self.given}
 

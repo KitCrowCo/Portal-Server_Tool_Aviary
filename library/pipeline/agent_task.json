@@ -73,6 +73,13 @@
    "default": "",
    "hint": "Given task and summary; it gives ok and feedback."
   },
+  "think_tokens": {
+   "label": "Reasoning per round, at most (tokens, 0 = no limit)",
+   "type": "integer",
+   "default": 0,
+   "advanced": true,
+   "hint": "With a number the model has to stop reasoning there and act."
+  },
   "rounds": {
    "label": "Most rounds",
    "type": "integer",
@@ -159,6 +166,7 @@
     "check_tool",
     "check_pipeline",
     "rounds",
+    "think_tokens",
     "num_ctx",
     "written",
     "prompts",
@@ -190,6 +198,7 @@
      "pipeline": "{check_pipeline}"
     },
     "rounds": "{rounds}",
+    "think_tokens": "{think_tokens}",
     "num_ctx": "{num_ctx}",
     "written": "{written}",
     "give": {

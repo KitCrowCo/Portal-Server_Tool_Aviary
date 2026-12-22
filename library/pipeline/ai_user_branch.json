@@ -45,6 +45,20 @@
    "label": "AI account reach",
    "default": ""
   },
+  "think_tokens": {
+   "label": "Reasoning per round, at most (tokens, 0 = no limit)",
+   "type": "integer",
+   "default": 0,
+   "advanced": true,
+   "hint": "With a number the model has to stop reasoning there and act."
+  },
+  "reply_tokens": {
+   "label": "Written per round, reasoning included, at most (tokens, 0 = no limit)",
+   "type": "integer",
+   "default": 0,
+   "advanced": true,
+   "hint": "With a number a round is ended there and the model is told to go on with one smaller call."
+  },
   "rounds": {
    "label": "Max rounds",
    "type": "integer",
@@ -163,6 +177,8 @@
     "known_all",
     "reach",
     "rounds",
+    "think_tokens",
+    "reply_tokens",
     "num_ctx",
     "think",
     "id_slot",
@@ -174,6 +190,7 @@
    ],
    "gives": [
     "text",
+    "status",
     "calls",
     "rounds_used",
     "proposed",
@@ -187,6 +204,8 @@
     "known": "{known_all}",
     "reach": "{reach}",
     "rounds": "{rounds}",
+    "think_tokens": "{think_tokens}",
+    "reply_tokens": "{reply_tokens}",
     "num_ctx": "{num_ctx}",
     "body": {
      "think": "{think}",
@@ -199,6 +218,7 @@
     },
     "give": {
      "text": "text",
+     "status": "status",
      "calls": "calls",
      "rounds_used": "rounds",
      "proposed": "proposed",

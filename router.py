@@ -121,6 +121,10 @@ def build_state_block(av, owner: str, cid: str, account: str, scope: str = "all"
     now = time.time()
     parts = []
 
+    for r in [av.director.runs[x] for x in sorted(want) if x in av.director.runs and av.director.runs[x].meta.get("owner") == owner]:   # a run named by its id: all it came to
+        said, files = str(r.data.get("summary") or r.data.get("text") or "").strip(), r.data.get("proposed") if isinstance(r.data.get("proposed"), list) else []
+        parts.append("\n".join(x for x in (f"""Run {r.id} [{r.meta.get("state", "")}]: {r.meta.get("label") or r.plan.get("name") or r.id}""", said[:8000] or "(it wrote no summary)", f"""Proposed: {", ".join(map(str, files))}""" if files else "", f"""Error: {r.meta["error"]}""" if r.meta.get("error") else "") if x))
+
     if "status" in want:
         live, recent = [], []
         for r in sorted(av.director.runs.values(), key=lambda x: float(x.meta.get("created") or 0), reverse=True):
@@ -147,7 +151,7 @@ def build_state_block(av, owner: str, cid: str, account: str, scope: str = "all"
             pr = getattr(mn, "projects", None)
             if pr and owner:
                 ps = pr.projects(owner)
-                lines = [f"  - {p['slug']} ({p.get('title') or p['slug']}; access: {(p.get('users') or {}).get(f'ai:{account}', 'focus-only')})" for p in ps[:14]]
+                lines = [f"""  - {p["slug"]} ({p["name"] or p["slug"]}; access: {pr.mask_level(p["slug"], f"ai:{account}", owner)})""" for p in ps[:14]]
                 parts.append("Muninn projects:\n" + ("\n".join(lines) if lines else "  (none visible)"))
             else:
                 parts.append("Muninn projects: (not connected)")
@@ -326,6 +330,7 @@ def _launch_branch(av, me, inputs: dict, fork_msgs: list, label_hint: str = "", 
         "known": list(inputs.get("known") or []),
         "reach": str(inputs.get("reach") or PRIMARY),
         "rounds": int(inputs.get("branch_rounds") or 40),
+        **{k: int(inputs[f"branch_{k}"]) for k in ("think_tokens", "reply_tokens") if inputs.get(f"branch_{k}") is not None},
         "num_ctx": b_ctx,
         "kv_pool": str(inputs.get("kv_pool") or ""),
         "think": True,

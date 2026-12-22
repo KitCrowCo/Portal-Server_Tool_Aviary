@@ -38,7 +38,7 @@ class CoreTools:
     async def open(self) -> str: return ""
     async def tools(self) -> list: return self.catalog({"mode": "task" if self.task else "answer"})
     @staticmethod
-    def catalog(cfg: dict) -> list: return ([_tool("finish", "End the task once the work is done, when handing off cleanly near the context limit, or when blocked.", {"summary": _p("string", "what you did, exact verified paths/proposals, and for handoff/blocked the remaining checklist and nuances"), "status": _p("string", "done | handoff | blocked")}, ["summary"])] if cfg.get("mode") == "task" else []) + [_tool("notes", "Replace your working notes: what you found (files, names, line numbers), what you decided, what is left to do. They stay in your instructions for the whole run, even after older tool results are removed to save room.", {"text": _p("string", "the full notes (they replace the previous ones)")}, read_only=True)]
+    def catalog(cfg: dict) -> list: return ([_tool("finish", "End the task once the work is done, when handing off cleanly near the context limit, or when blocked.", {"summary": _p("string", "the outcome first, in a few sentences: what was found or changed and what the person has to decide. When the result of the task is itself a text (an analysis, an answer, a plan), give it here whole, however long. Then the paths of what you saved or proposed. For handoff or blocked: what is left, and what the next one must know. No retelling of your steps; they are kept in the log"), "status": _p("string", "done | handoff | blocked")}, ["summary"])] if cfg.get("mode") == "task" else []) + [_tool("notes", "Replace your working notes: what you found (files, names, line numbers), what you decided, what is left to do. They stay in your instructions for the whole run, even after older tool results are removed to save room.", {"text": _p("string", "the full notes (they replace the previous ones)")}, read_only=True)]
     async def call(self, name, args):
         self.notes = str(args.get("text", "")).strip()[:6000]
         return True, f"notes kept ({len(self.notes)} chars)"
@@ -566,6 +566,7 @@ def _nudge(text: str, thinking: str, offered: list) -> str:
 Tools that save work: {", ".join(writes) or "(none)"}. Tools that look: {", ".join(n for n in names if n not in writes)}. When the task is complete, call finish.
 If your tool calls are not arriving, write each one as a block: <tool_call>{{"name": "tool_name", "arguments": {{"arg": "value"}}}}</tool_call>"""
 
+_ENDED = "Your last reply was ended because {why}. Do not think it all through again: make the one next call now, and write long texts in several smaller calls.\n"
 _ANSWER_NUDGE = "Your reply had no text for the person - only reasoning, or nothing. Write your answer to them now: what you did, what you found, and anything they need to decide. Call a tool instead only if the work is not done yet."
 _NO_ANSWER = "[No answer was written, after being asked twice. The model's last reasoning, unedited:]\n\n"
 
@@ -576,10 +577,15 @@ def _trace(me, sid: str, n: int, t0: float, got: dict, thinking: str, text: str,
 
 def _size(m: dict) -> int: return len(str(m.get("content", ""))) + len(json.dumps(m.get("tool_calls") or "", default=str))
 _CUT_ARG = "[removed to fit the context window]"
+_COPIED = f"nothing was done: this call holds the mark {_CUT_ARG!r}. That mark stands in your own earlier calls where a long text was taken out to save room; it is not content. Send the call again with the text itself, written new. Your last working notes are unchanged."
+
+def _marked(args) -> bool:
+    """Whether a call carries the mark in place of its content: a model copies the shape of its own shortened calls, and notes or files would be overwritten with it."""
+    return isinstance(args, dict) and any(isinstance(v, str) and v.strip().endswith(_CUT_ARG) for v in args.values())
 
 def _shrink_args(m: dict):
-    if m.get("tool_calls"): m["tool_calls"] = [{**c, "function": {**c["function"], "arguments": {k: v if len(str(v)) <= 300 else _CUT_ARG for k, v in (c["function"]["arguments"] if isinstance(c["function"]["arguments"], dict) else {"_raw": c["function"]["arguments"]}).items()}}} for c in m["tool_calls"]]
-    if len(str(m.get("content", ""))) > 600: m["content"] = f"""{m["content"][:600]}\n{_CUT_ARG}"""
+    if m.get("tool_calls"): m["tool_calls"] = [{**c, "function": {**c["function"], "arguments": {k: v if len(str(v)) <= 300 else f"{str(v)[:160]} {_CUT_ARG}" for k, v in (c["function"]["arguments"] if isinstance(c["function"]["arguments"], dict) else {"_raw": c["function"]["arguments"]}).items()}}} for c in m["tool_calls"]]
+    if len(str(m.get("content", ""))) > 600: m["content"] = f"""{m["content"][:600]} ..."""
 
 def _compact(messages: list, budget: int, fixed: int = 0) -> int:
     """Elides the oldest tool results, then the bulky arguments of the oldest calls (never the first message or the last 4), until the conversation fits. Returns how many were elided."""
@@ -655,7 +661,7 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
     """config (each a template over the step's inputs where it is text):
       "role": the model's role; "messages": the conversation so far (an answer), or "task": the task (finish ends it); "mode": "answer" | "task" (default: task when "task" is given);
       "system"; "prompts" / "contexts": library ids whose texts go before / after it; "tools": pipelines as tools ([id or {"pipeline", "name", "about", "fixed", "give"}]); "space": an own space's name; "files": a library space read and changed by proposal; "files_skip"; any registered toolset's own key;
-      "allow" / "deny": tool names; "read_only"; "rounds" (40); "fit": how a long tool result is fitted to the context (see _fit; "result_chars" is its older length); "num_ctx" (32768: the window the conversation is kept inside); "write_reminder" (8 turns without saving, 0 = never); "written": the model is also told the written call form; "tools_at": "tail" - the tools are told in writing after the conversation instead of natively at the top, so a branch reuses the context it was cloned with;
+      "allow" / "deny": tool names; "read_only"; "rounds" (40); "think_tokens" / "reply_tokens": the most one round reasons / writes in all, reasoning included (0: as much as fits); "fit": how a long tool result is fitted to the context (see _fit; "result_chars" is its older length); "num_ctx" (32768: the window the conversation is kept inside); "write_reminder" (8 turns without saving, 0 = never); "written": the model is also told the written call form; "tools_at": "tail" - the tools are told in writing after the conversation instead of natively at the top, so a branch reuses the context it was cloned with;
       "profile": an AI's profile (agents.py: its grants, identity and standing instructions; what the config asks beyond them is refused); "check": see _check; "author": whose proposals these are in the review store (runs sharing one build on each other's); "body": more for each request; "give": {name: part}.
     Parts given: text (the answer, or finish's summary), status (answered, done, blocked, stalled, stuck, rounds, check_failed, stopped), messages, calls, rounds, open (no answer yet), notes, proposed, space."""
     me, sid = ctx.run, ctx.step["id"]
@@ -673,6 +679,7 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
     kept = me.dir / "agent" / f"{sid}.json"
     state = json.loads(kept.read_text()) if kept.exists() else None
     out, most = {"status": "rounds", "text": ""}, int(cfg.get("rounds") or 40)
+    most_out, think_most = int(cfg.get("reply_tokens") or 0), int(cfg.get("think_tokens") or 0)
     win, cpt, overflows = int(cfg.get("num_ctx") or 32768), 3.0, 0   # win: the context window in tokens (the setting, lowered when the program says its own is smaller); cpt: characters per token, learned from the program's own counts
     budget = lambda: int((win - min(win // 4, 8192)) * cpt)   # in characters; a quarter of the window (at most 8192 tokens) left for the reply
     try:
@@ -723,6 +730,8 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
             # Keep system prompt (token 0) 100% STATIC across rounds so Slot 2+ KV cache stays warm instead of re-prefilling 25K tokens whenever `notes` updates!
             sent = ([{"role": "system", "content": system}] if system else []) + [{k: v for k, v in m.items() if not k.startswith("_")} for m in messages]
             options = {k: v for k, v in {**(b.get("body", {}).get("options") or {}), **(cfg["body"].get("options") or {}), **({"num_ctx": int(cfg["num_ctx"])} if cfg.get("num_ctx") else {})}.items() if v not in ("", None, []) and not (k == "num_predict" and int(v or 0) <= 0)}
+            if most_out: options["num_predict"] = most_out
+            if think_most and cfg["body"].get("think"): options["reasoning_budget"] = think_most
             if n > 0 or native_tools:
                 options.pop("kv_clone_from", None)   # (never with native tools: their prompt shares no beginning with Slot 1's, so the copy would be thrown away) clone from Slot 1 ONLY once at branch start; running branches stay 100% independent!
             try: got = await providers.run(p, "chat", {**b.get("body", {}), **cfg["body"], "options": options, "model": b["asset"], "messages": sent, **({"tools": native_tools} if native_tools else {})}, f"{me.id}.{sid}.{n}", on_event=lambda ev: me.emit(ctx.step, ev))
@@ -756,9 +765,11 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
             if "<tool_call>" in text and _repeats(text): text = text[:text.rindex("<tool_call>")]   # a block that repeats one already written in this reply: cut there
             structured = bool(got.get("tool_calls"))
             calls = _unique([{"id": c.get("id") or f"c{n}_{i}", "name": c["name"], "arguments": (c["arguments"] if isinstance(c["arguments"], dict) else (_loads_call(c["arguments"])[0] or {"_raw": c["arguments"]})), **({"_error": _CUT_CALL} if not isinstance(c["arguments"], dict) and not _loads_call(c["arguments"])[0] else {})} for i, c in enumerate(map(_flat, got.get("tool_calls") or []))] or parsed_calls(text) or parsed_calls(thinking))   # thinking: a call some servers leave in the reasoning stream
+            calls = [{**c, "_error": _COPIED} if _marked(c["arguments"]) else c for c in calls]
             messages.append({"role": "assistant", "content": text, **({"tool_calls": [{"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]} if structured else {}), **({} if calls else {"_idle": True})})
             state["round"] = n + 1
-            if not calls or any(c.get("_error") == _CUT_CALL for c in calls): tight = max(0.4, tight * 0.7)   # an empty or cut-off reply usually means no room was left: compact harder next turn
+            ended = got.get("reason") in ("length", "repeating")   # stopped by a limit on the answer, not by a full window
+            if (not calls or any(c.get("_error") == _CUT_CALL for c in calls)) and not ended: tight = max(0.4, tight * 0.7)   # an empty or cut-off reply usually means no room was left: compact harder next turn
             if not calls:
                 _trace(me, sid, n, t0, got, thinking, text)
                 if cfg["mode"] == "answer" and (text.strip() or idle >= 2): out.update(status="answered", text=text if text.strip() else _NO_ANSWER + (thinking.strip() or "(none)")); break   # an answer with only reasoning is asked for twice before the reasoning is given as the answer
@@ -772,13 +783,13 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
                     messages.append({"role": "user", "content": "You are in a headless background worker branch - the user CANNOT see or reply to plain text you write here. You already staged/saved changes; if your work is done, call `finish(status='done', summary='...')` right now (put any follow-up questions or next options for the user inside `summary` so the main chat stream can ask them).", "_nudge": True})
                     continue
                 if idle > 2: out.update(status="stalled", text=text); break
-                messages.append({"role": "user", "content": _nudge(text, thinking, offered) if cfg["mode"] == "task" else _ANSWER_NUDGE, "_nudge": True})
+                messages.append({"role": "user", "content": (_ENDED.format(why="it went round in circles" if got["reason"] == "repeating" else f"""it reached the limit of {int(u.get("gen_n") or 0) or most_out} tokens""") + _nudge(text, thinking, offered) if ended else _nudge(text, thinking, offered)) if cfg["mode"] == "task" else _ANSWER_NUDGE, "_nudge": True})
                 continue
             idle, results, finished = 0, [], None
             fit = lambda c: not c.get("_error") and c["name"] in tool_of and not [k for k in tool_of[c["name"]]["inputSchema"].get("required", []) if k not in c["arguments"]]
             together = {c["id"]: asyncio.create_task(owner[c["name"]].call(c["name"], c["arguments"])) for c in calls if fit(c) and tool_of[c["name"]].get("together")} if not any(c["name"] == "finish" for c in calls) else {}   # several sub-agents asked in one reply start at once; each result is taken in its turn below
             for c in calls:
-                if c["name"] == "finish": finished = c; break
+                if c["name"] == "finish" and c.get("_error") != _COPIED: finished = c; break
                 if c.get("_error"): results.append((c, f"""error: {c["_error"]}""")); continue
                 if c["name"] not in tool_of: results.append((c, f"""error: unknown or disallowed tool '{c["name"]}'. Available: {", ".join(tool_of)}""")); continue
                 if missing := [k for k in tool_of[c["name"]]["inputSchema"].get("required", []) if k not in c["arguments"]]: results.append((c, f"""error: missing required argument(s): {", ".join(missing)} - send the call again with them""")); continue

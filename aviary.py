@@ -119,9 +119,6 @@ class Aviary:
         root = self.lib.get("space", sid)["root"]
         if "{owner}" in root and not owner: raise ValueError(f"the space {sid} is each person's own folder, and this work belongs to nobody")
         root, store = Path(root.replace("{owner}", Path(owner).name)), self.data / "proposals" / sid / (Path(owner).name if "{owner}" in root else "")
-        if (root / "_shadow").is_dir() and not store.exists():
-            store.parent.mkdir(parents=True, exist_ok=True)
-            (root / "_shadow").rename(store)
         fm = self.bi.FileManager(root)
         return fm, self.bi.ShadowStore(fm, store)
 
@@ -162,17 +159,8 @@ class Aviary:
             await asyncio.sleep(TIDY_S)
             await self.tidy()
 
-def _old_data(data: Path):
-    old = data.parent / "engine"
-    if not old.is_dir() or any(data.iterdir()): return
-    data.rmdir()
-    old.rename(data)
-    if (data / "library" / "policy" / "engine.json").exists(): (data / "library" / "policy" / "engine.json").rename(data / "library" / "policy" / "aviary.json")
-    print(f"--- aviary: data moved from {old} to {data} ---")
-
 def init_module(env):
     global AVIARY
-    _old_data(Path(env["data_dir"]))
     AVIARY = Aviary(Path(env["data_dir"]), [Path(__file__).parent / "library"])
     AVIARY.bi = env["tools"]["built_ins"]
     AVIARY.env = env   # what the portal gives its tools: the other tools, the push to a person's open pages

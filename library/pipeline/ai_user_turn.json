@@ -67,6 +67,20 @@
    "default": 40,
    "advanced": true
   },
+  "branch_think_tokens": {
+   "label": "Tasks: Reasoning per round, at most (tokens, 0 = no limit)",
+   "type": "integer",
+   "default": 0,
+   "advanced": true,
+   "hint": "With a number the model has to stop reasoning there and act."
+  },
+  "branch_reply_tokens": {
+   "label": "Tasks: Written per round, reasoning included, at most (tokens, 0 = no limit)",
+   "type": "integer",
+   "default": 0,
+   "advanced": true,
+   "hint": "With a number a round is ended there and the model is told to go on with one smaller call."
+  },
   "most_tasks": {
    "label": "Tasks one reply may start",
    "type": "integer",
@@ -323,6 +337,8 @@
     "reach",
     "num_ctx",
     "branch_rounds",
+    "branch_think_tokens",
+    "branch_reply_tokens",
     "session",
     "known",
     "fill",

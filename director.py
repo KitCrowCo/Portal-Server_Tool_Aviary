@@ -16,7 +16,7 @@ class Run:
     def __init__(self, folder: Path):
         self.dir, self.id, self.plan, self.meta = folder, folder.name, json.loads((folder / "plan.json").read_text()), json.loads((folder / "run.json").read_text())
         self.busy = {}
-        self.watchers, self.state_listeners, self.rest, self.now = [], [], asyncio.Event(), {}   # now: step id -> what it is writing at the moment {"t", "kind", "n", "text": its last part}
+        self.watchers, self.state_listeners, self.rest, self.now = [], [], asyncio.Event(), {}   # now: step id -> what it is doing at the moment {"t": since, "kind": text, thinking or the machine's own word, "say": its detail, "moved": when that last changed, "n": pieces, "text": the last part written}
         if self.meta["state"] not in LIVE: self.rest.set()
 
     def __getattr__(self, name: str):
@@ -38,9 +38,12 @@ class Run:
         with open(self.dir / "journal.jsonl", "a") as f: f.write(json.dumps({"t": round(time.time(), 3), "what": what, **more}, ensure_ascii=False) + "\n")
 
     def emit(self, step: dict, event: dict):
-        if (kind := event.get("type")) in ("text", "thinking"):
-            was = self.now.get(step["id"]) or {"t": time.time(), "n": 0, "text": ""}
-            self.now[step["id"]] = {"t": was["t"], "kind": kind, "n": was["n"] + 1, "text": (was["text"] + event["text"])[-6000:]}
+        t, kind = time.time(), event.get("type")
+        was = self.now.get(step["id"]) or {"t": t, "n": 0, "text": "", "kind": "", "say": "", "moved": t}
+        if kind in ("text", "thinking"): self.now[step["id"]] = {**was, "kind": kind, "say": "", "moved": t, "n": was["n"] + 1, "text": (was["text"] + event["text"])[-6000:]}
+        elif kind in ("progress", "heartbeat") and (phase := event.get("phase") or event.get("stage")) and not (kind == "heartbeat" and phase in ("reading", "writing", "running")):   # what the machine says it is doing; the same thing said again has not moved
+            say = str(event.get("detail") or "")
+            self.now[step["id"]] = {**was, "kind": phase, "say": say, "moved": was["moved"] if (was["kind"], was["say"]) == (phase, say) else t}
         elif kind in ("done", "error"): self.now.pop(step["id"], None)
         for fn in self.watchers: fn(step, event)
 

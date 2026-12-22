@@ -127,6 +127,7 @@ def _run_summary(run, now: float) -> dict:
         "done_steps": len(v["done"]),
         "total_steps": len(run.plan.get("steps") or []),
         "busy": v["busy"],
+        **({"now": [f"""{w["kind"]} {w["say"]} for {time.time() - w["t"]:.0f} s, last change {time.time() - w["moved"]:.0f} s ago""" for w in run.now.values()]} if run.now else {}),
         **({"rounds_so_far": rounds_so_far, "est_round_s": est_round_s} if rounds_so_far is not None else {}),
         **({"live_keys": live_keys} if live_keys else {}),
         **({"pending_steer": len(run.live.get("steer") or [])} if run.live.get("steer") else {}),
