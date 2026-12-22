@@ -1,6 +1,6 @@
 """aviary.py - Aviary, the portal's general sDAG workflow & AI resource tool: carries out plans for anyone in the portal, with no screens of its own.
 What it holds: a library (pipelines, binding profiles, providers, anything else kept as JSON objects), a director for runs (with sub-pipeline resolution, linked-list fast paths, and live tweak), step types, and measurements."""
-import json
+import json, time, asyncio
 from pathlib import Path
 from .providers import ProviderError
 from . import plan as P, roles, steps, providers, access, agent_loop, agents, reach, code_index, seen, catalog, fit, router as pre_router
@@ -13,6 +13,7 @@ from .executive import Executive, register as _register_exec
 
 TOOL_META = {"label": "Aviary", "icon": "&#x2699;", "description": "Carries out sDAG pipelines: general plans as data, roles bound to providers, resumable runs"}
 AVIARY = None
+TIDY_S = 3600   # how often what is older than the policy keeps is cleared; the first time that long after a start
 
 class Aviary:
     def __init__(self, data: Path, shipped: list = (), on_restart: str = "ask"):
@@ -31,7 +32,7 @@ class Aviary:
         roles.SPEED = self.resources.speed
         roles.RESOURCES = self.resources
         self.measure = Measure(Path(data) / "measure.db", self.director)
-        self.router = pre_router
+        self.router, self.tidied = pre_router, {}
         self.executive = Executive(self, Path(data))
         _register_exec()
 
@@ -87,22 +88,23 @@ class Aviary:
             if run.meta["state"] in ("running", "stopping"): self.director.stop(rid, now=True)
             if run.meta["state"] not in ("running", "stopping"): self.director.remove(rid)
 
-    async def sub(self, parent, rid: str, plan: dict, inputs: dict, roles: dict = None, priority: int = None) -> str:
+    async def sub(self, parent, rid: str, plan: dict, inputs: dict, roles: dict = None, priority: int = None, pins: dict = None) -> str:
         if roles and (todo := {m for m in roles.values() if m in (parent.plan.get("roles") or {}) and m not in (parent.meta.get("bound") or {})}): await self.bind(parent, todo)
-        if rid not in self.director.runs: self._made(parent, rid, plan, inputs, roles, priority=priority, parent=parent.id)
+        if rid not in self.director.runs: self._made(parent, rid, plan, inputs, roles, priority=priority, own_pins=pins, parent=parent.id)
         child = self.director.runs[rid]
         if parent.emit not in child.watchers: child.watchers.append(parent.emit)
         if child.meta["state"] != "done": await self.go(rid)
         return await self.director.wait(rid)
 
-    def _made(self, by, rid: str, plan: dict, inputs: dict, roles: dict = None, priority: int = None, **meta):
+    def _made(self, by, rid: str, plan: dict, inputs: dict, roles: dict = None, /, priority: int = None, own_pins: dict = None, **meta):
+        """A run made from another one (by), with its people, profiles and models; meta goes into the new run's own ("by" there is the account it works as). own_pins: models or pools of its own, which stand above what it would have from there."""
         prio = by.meta.get("priority", 0) if priority is None else int(priority)
         self.director.create(plan, inputs, by.meta.get("owner", ""), prio, rid=rid)
         same = {r: {k: by.meta["bound"][mine][k] for k in ("provider", "asset", "also") if k in by.meta["bound"][mine]} for r, mine in (roles or {}).items() if (by.meta.get("bound") or {}).get(mine)}
-        self.director.runs[rid].meta.update(profiles=by.meta.get("profiles", []), pins={**by.meta.get("pins", {}), **same}, may=by.meta.get("may", []), case=by.meta.get("case", {}), **({"notify_cid": by.meta["notify_cid"]} if by.meta.get("notify_cid") else {}), **meta)
+        self.director.runs[rid].meta.update(profiles=by.meta.get("profiles", []), pins={**by.meta.get("pins", {}), **same, **(own_pins or {})}, may=by.meta.get("may", []), case=by.meta.get("case", {}), **({"notify_cid": by.meta["notify_cid"]} if by.meta.get("notify_cid") else {}), **meta)
 
-    async def beside(self, parent, rid: str, plan: dict, inputs: dict, roles: dict = None, label: str = "", priority: int = None) -> str:
-        self._made(parent, rid, plan, inputs, roles, priority=priority, started_by=parent.id, label=label)
+    async def beside(self, parent, rid: str, plan: dict, inputs: dict, roles: dict = None, label: str = "", priority: int = None, pins: dict = None) -> str:
+        self._made(parent, rid, plan, inputs, roles, priority=priority, own_pins=pins, started_by=parent.id, label=label)
         await self.go(rid)
         return self.director.runs[rid].meta["state"]
 
@@ -140,6 +142,26 @@ class Aviary:
 
     def view(self, rid: str) -> dict: return self.director.runs[rid].view()
 
+    # --- What is kept, and for how long ---
+
+    async def tidy(self) -> dict:
+        """Clears what is older than the policy keeps (keep_runs_days, keep_figures_days; 0: for ever): the folders of runs that are over, then measurements and the executive's log. A run's figures are read before its folder goes. {"t", "runs", "work", "log"}."""
+        pol, now, out = self.policy(), time.time(), {"runs": 0, "work": 0, "log": 0}
+        if days := float(pol["keep_runs_days"]):
+            if old := self.director.ended_before(now - days * 86400): self.measure.sync()
+            for rid in old:
+                if rid in self.director.runs: self.director.remove(rid); out["runs"] += 1
+                await asyncio.sleep(0)   # one at a time: the portal goes on answering
+        if days := float(pol["keep_figures_days"]): out.update(work=self.measure.forget(now - days * 86400), log=self.executive.forget(now - days * 86400))
+        self.tidied = {"t": now, **out}
+        if any(out.values()): print(f"""[aviary] cleared by age: {out["runs"]} runs, {out["work"]} measurements, {out["log"]} log lines""", flush=True)
+        return self.tidied
+
+    async def keeping(self):
+        while True:
+            await asyncio.sleep(TIDY_S)
+            await self.tidy()
+
 def _old_data(data: Path):
     old = data.parent / "engine"
     if not old.is_dir() or any(data.iterdir()): return
@@ -153,8 +175,10 @@ def init_module(env):
     _old_data(Path(env["data_dir"]))
     AVIARY = Aviary(Path(env["data_dir"]), [Path(__file__).parent / "library"])
     AVIARY.bi = env["tools"]["built_ins"]
+    AVIARY.env = env   # what the portal gives its tools: the other tools, the push to a person's open pages
     env["register_startup"](AVIARY.open)
     env["register_startup"](AVIARY.schedule.loop)
     env["register_startup"](AVIARY.executive.loop)
+    env["register_startup"](AVIARY.keeping)
     print(f"""[aviary] ready | shipped pipelines: {sorted(f.stem for f in (Path(__file__).parent / "library" / "pipeline").glob("*.json")) or "NONE"}""")
     for f in AVIARY.lib.stale(): print(f"--- aviary: {f} is retired (no longer shipped) and ignored; it can be deleted ---")

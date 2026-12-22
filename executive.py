@@ -1,12 +1,12 @@
 """executive.py - Time-aware Executive Function Loop for Aviary.
-Runs as a lightweight, recycled short-cycle stream of the same model/identity alongside active runs (sub-agents, simulations, long turns) so the AI gains real time-and-pace awareness without blocking the main conversation.
+A short look of the same entity at its own live conversation, on Slot 0: a throwaway branch of Slot 1 made anew each time (the conversation as Slot 1 holds it, then the state of things: the time, what runs, its last note). It comes a small delay after each finished response, on a clock while branches run, and at once when a person writes into a busy stream. Nothing of a look goes into the conversation; what stays is the note it leaves and what it did.
 
 Key design rules:
 - Deterministic cycle calculation: cycle_s = round(max_read_tokens / prefill_tps + max_write_tokens / decode_tps + buffer_s, 1).
   Computed once from measured/estimated node speeds (Aviary resources) and persisted in <data>/executive.json so the heartbeat stays predictable and consistent until explicitly recalculated.
 - Active-only wake: consumes 0 tokens when no runs are live (except when explicitly triggered by an immediate interjection).
 - Immediate interjection = special turn that includes the next cycle: when a user sends a message while a stream is busy (or a high-priority event fires), the pending timer is absorbed and a special interjection turn runs immediately, handling both the user's input and the regular cycle check, then restarting the deterministic cycle_s timer from the end of that turn.
-- Recycled short-cycle context: each tick uses a compact fixed prefix + recycled self_note (~150-250 tokens) + deterministic live telemetry from Director.runs + wall clock, keeping KV footprint tiny and fast.
+- A look starts from Slot 1's own context (cloned slot to slot), so only the state block at the end is read. Its tools are told in that block too, as a chat template would put native tools at the very top and make it another prompt. Without a conversation yet (after a restart) it works from the short prompt EXEC_SYSTEM alone.
 - Time-awareness training log: every cycle appends actual_s vs cycle_s, run pace, and actions taken to <data>/executive_log.jsonl.
 - Stakes Rule intact: all executive actions are reversible (inject steering block, pause_and_bookmark, tweak tunable keys, stop_and_report, reply_to_stream, keep_note)."""
 import os, json, time, asyncio
@@ -16,12 +16,15 @@ DEFAULTS = {
     "enabled": False,
     "lifecycle": "off",          # default safe-off on fresh start/reset; set restore_on_start=True to resume prior state
     "restore_on_start": False,   # False = always boot Off/non-prepared after restart; True = assume last manual toggle
+    "off_by": "start",           # "start": off only because the portal started - the first response of a conversation brings it back; "person": Offload was pressed, it stays off
+    "after_reply": True,         # a look after each finished response of the live conversation
+    "after_reply_s": 4.0,        # how long after the response it starts; a new message in that time goes first
     "idle_cycle_s": 900.0,       # 15-minute lazy backlog/self-organization check when background & idle
     "id_slot": 0,                # pinned to llama-server Slot 0 (Executive Function; Slot 1 = Primary Stream, Slot 2+ = Branches)
     "account": os.getenv("AI_USER", "aviary"),
     "role_pin": {},           # optional {"provider": ..., "asset": ...} or {"pool": "<pool>"}; empty = auto / identity model
     "max_read_tokens": 3000,  # fixed prefix + recycled self-note + telemetry + optional tail
-    "max_write_tokens": 180,  # short executive decision + tool call + self-note (prevents 300-tok runaway on Slot 0)
+    "max_write_tokens": 220,  # short executive decision + tool call + self-note (prevents runaways on Slot 0)
     "buffer_s": 10.0,         # small deterministic buffer added to read + write windows
     "prefill_tps": None,      # None -> resolved from Aviary.resources or conservative APU default (120 t/s)
     "decode_tps": None,       # None -> resolved from Aviary.resources or conservative APU default (4.0 t/s)
@@ -50,6 +53,18 @@ Rules:
 4. Use `wake_main_stream(summary, kind="status" | "recovery")` when a background run hits a meaningful milestone worth a status update, OR fails / exhausts context / hits round limit — include its extracted `notes`, `proposed` files, and `error` so the entity's main stream can reuse what was learned and re-delegate (optionally with a specialized coding profile or different model).
 5. Always finish by calling `keep_note` with a short (~1-4 sentences) state note for your next cycle (what you are watching, what you already nudged so you don't repeat yourself, and what you expect by the next tick).
 6. Respect the Stakes Rule: never claim permanent changes are applied; all code/project edits stay staged for owner approval."""
+
+
+LOOK = """[Stream role: EXECUTIVE LOOK (Slot 0) - {kind}]
+You are still the same entity. This is a short look at your own conversation from the side, not a turn in it: nobody sees what you write here, and none of it is kept except your note and what your tools do. Judge how things stand and act only where it helps:
+- Nothing to do is the usual case: call keep_note with one or two sentences (what you watch for, what is still open) and stop.
+- A run that is stalled, looping or off its task: inspect_run, then steer_run, tweak_run or stop_and_report.
+- A person wrote while your answer was busy: answer a side question with reply_to_stream, or steer the run.
+- Something the person should hear about: wake_main_stream (respond=false when it only needs to be known by the next turn).
+- Slot 1's cache is said to be stale: refresh_cache.
+Never repeat what your last note says you already did. At most {rounds} short rounds, keep_note last.
+
+{state}"""
 
 
 def calc_cycle(max_read: int, max_write: int, prefill_tps: float, decode_tps: float, buffer_s: float) -> dict:
@@ -140,11 +155,16 @@ class Executive:
         self._last_tick_end = 0.0
         self._cycle_count = 0
         self._just_started = False
+        self._after = None            # the finished response a look is due for: {"rid", "user", "cid", "t"}
+        self.stream = {}              # the live conversation looked at: {"rid", "user", "cid"} of its latest finished response
+        self.now = {}                 # the look under way: {"kind", "t", "rid"}
+        self.recent = []              # the latest looks, newest last: {"t", "kind", "seconds", "did": [tool names], "note", "state"}
+        self.refresh_cb = None        # optional async fn(user, cid) -> str: reads the live conversation into Slot 1 again when it is free
         try:
             if self.cfg_path.exists():
                 c0 = json.loads(self.cfg_path.read_text(encoding="utf-8"))
                 if not c0.get("restore_on_start", False) and (c0.get("enabled") or c0.get("lifecycle") != "off"):
-                    c0["enabled"], c0["lifecycle"] = False, "off"
+                    c0["enabled"], c0["lifecycle"], c0["off_by"] = False, "off", "start"
                     self.cfg_path.write_text(json.dumps(c0, indent=1, ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
@@ -206,6 +226,14 @@ class Executive:
         with open(self.log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps({"t": round(time.time(), 3), **rec}, ensure_ascii=False) + "\n")
 
+    def forget(self, before: float) -> int:
+        """Takes the lines older than that out of the log."""
+        if not self.log_path.exists(): return 0
+        lines = self.log_path.read_text(encoding="utf-8").splitlines(keepends=True)
+        keep = [x for x in lines if json.loads(x)["t"] >= before]
+        if len(keep) < len(lines): self.log_path.write_text("".join(keep), encoding="utf-8")
+        return len(lines) - len(keep)
+
     # --- Live Telemetry & Interjection Queue ---
 
     def active_runs(self) -> list:
@@ -237,7 +265,7 @@ class Executive:
         """Transitions the entity between focused (Prepare), background (Let go), and off (Offload)."""
         if state not in ("focused", "background", "off"): raise ValueError(f"invalid lifecycle {state!r}")
         was = self.lifecycle()
-        cfg = self.save_config(lifecycle=state, enabled=(state != "off"))
+        cfg = self.save_config(lifecycle=state, enabled=(state != "off"), off_by="person" if state == "off" else "")
         if state == "focused":
             self._just_started = (was == "off" or self._cycle_count == 0)
             self._wake.set()
@@ -252,6 +280,26 @@ class Executive:
             try: self.event_cb(ev)
             except Exception: pass
         return {"lifecycle": state, "was": was, "cycle_s": cfg.get("cycle_s")}
+
+    def after_reply(self, run, user: str, cid: str):
+        """A response of the live conversation is finished: a look at it is due in after_reply_s. After a restart the first one also wakes the loop, unless a person switched it off."""
+        self.stream = {"rid": run.id, "user": user, "cid": cid}
+        cfg = self.config()
+        if not cfg["after_reply"]: return
+        if self.lifecycle() == "off":
+            if cfg["off_by"] == "person": return
+            self.set_lifecycle("background", user=user, cid=cid)
+        self._after = {**self.stream, "t": time.time()}
+        self._wake.set()
+
+    def _branch_of_stream(self) -> dict:
+        """What Slot 1 holds of the live conversation: {"system", "messages", "num_ctx", "kv_pool", "bound"}, from its latest finished response; {} when none is known since the start."""
+        r = self.av.director.runs.get(self.stream.get("rid", ""))
+        if not r or not r.data.get("framed"): return {}
+        framed = [{k: v for k, v in m.items() if k != "images"} for m in r.data["framed"]]
+        said = str(r.data.get("text") or "")
+        head = framed[0]["content"] if framed[0]["role"] == "system" else ""
+        return {"system": head, "messages": [*(framed[1:] if head else framed), *([{"role": "assistant", "content": said}] if said.strip() else [])], "num_ctx": r.data.get("num_ctx") or 0, "kv_pool": r.data.get("kv_pool") or "", "bound": (r.meta.get("bound") or {}).get("main") or {}}
 
     def on_run_failed(self, rid: str, label: str, error: str, user: str = "", cid: str = ""):
         """Autonomous troubleshooting trigger: wakes the executive loop when a branch/sub-agent fails (e.g. context window too small, OOM, tool error) so it can inspect, tweak, and restart it if permitted."""
@@ -325,64 +373,49 @@ class Executive:
 
     # --- One Executive Tick (Regular Cycle OR Special Interjection Turn) ---
 
-    async def tick(self, interjections: list = None, idle_check: bool = False) -> dict:
-        """Runs one short-cycle executive tick (pinned to id_slot=1). Handles interjections, active-run cycles, Prepare startup check, and 15-min background idle backlog checks."""
+    async def tick(self, interjections: list = None, idle_check: bool = False, after: dict = None) -> dict:
+        """One look: after a response (after), for messages written into a busy stream (interjections), on the clock while branches run, or the slow idle check. Skipped while the live conversation is answering, except for interjections."""
+        just_started, self._just_started = self._just_started, False   # taken before anything can skip this look: left standing, the loop would call again at once, without end, and nothing else in the portal would get a turn
         if self._busy: return {"skipped": "already ticking"}
         cfg = self.calibrate()
-        lc = self.lifecycle()
-        if lc == "off" and not interjections: return {"skipped": "off"}
-        interjections = list(interjections or [])
-        runs = self.active_runs()
-        # Never launch a routine Slot 0 prefill while a live Slot 1 interactive turn (`ai_user_turn`) is actively answering!
-        if not interjections and any(r.plan.get("id") in ("ai_user_turn", "chat_turn") for r in runs):
-            return {"skipped": "interactive_turn_active"}
-        just_started = self._just_started
-        self._just_started = False
-        if not interjections and not runs and not idle_check and not just_started: return {"skipped": "idle"}
-        self._busy = True
-        t0, kind = time.time(), "interjection" if interjections else ("startup" if just_started else ("idle_backlog" if idle_check else "cycle"))
+        if self.lifecycle() == "off" and not interjections: return {"skipped": "off"}
+        interjections, runs = list(interjections or []), self.active_runs()
+        if after and self.av.router._served_slots(self.av, self._branch_of_stream().get("bound") or {}) == 1: return {"skipped": "one slot only: it belongs to the conversation"}
+        if not interjections and any(r.plan.get("id") in ("ai_user_turn", "chat_turn") for r in runs): return {"skipped": "interactive_turn_active"}
+        if not interjections and not runs and not idle_check and not just_started and not after: return {"skipped": "idle"}
+        self._busy, t0 = True, time.time()
+        kind = "interjection" if interjections else "after reply" if after else "startup" if just_started else "idle check" if idle_check else "cycle"
+        self.now = {"kind": kind, "t": t0, "rid": ""}
+        self._did = []
         try:
-            telem = self.telemetry(t0)
-            target_user = interjections[-1]["user"] if interjections else (runs[0].meta.get("owner", "") if runs else "")
-            target_cid = interjections[-1]["cid"] if interjections else (runs[0].meta.get("notify_cid", "") if runs else "")
-            prompt_parts = [f"""TICK KIND: {kind.upper()} (deterministic cycle_s={cfg["cycle_s"]}s; read={cfg.get("read_window_s")}s, write={cfg.get("write_window_s")}s, buf={cfg.get("buffer_s")}s)"""]
-            if interjections:
-                lines = "\n".join(f"""- [{x["user"]}] (while active run={x.get("active_rid") or "none"}): {x["text"]}""" for x in interjections)
-                prompt_parts.append(f"""IMMEDIATE USER INTERJECTION(S) (handle first, then complete normal cycle check):\n{lines}""")
-            prompt_parts.append(f"""RECYCLED SELF-NOTE FROM PREVIOUS CYCLE:\n{self.note()}""")
-            prompt_parts.append(f"""LIVE TELEMETRY:\n{json.dumps(telem, indent=1, ensure_ascii=False)}""")
-            inputs = {
-                "prompt": "\n\n".join(prompt_parts),
-                "system": EXEC_SYSTEM,
-                "max_tokens": int(cfg["max_write_tokens"]),
-                "rounds": int(cfg["max_rounds"]),
-                "think": bool(cfg.get("think", False)),
-                "target_user": target_user,
-                "target_cid": target_cid,
-                "session": f"""exec-{cfg.get("account", os.getenv("AI_USER", "aviary"))}""",
-                "id_slot": int(cfg.get("id_slot", 0)),
-            }
-            pins = {"main": cfg["role_pin"]} if cfg.get("role_pin") else self._identity_pin()
-            prio = 2 if interjections else int(cfg.get("priority", -1))
-            rid = await self.av.start("executive_tick", inputs, owner=target_user, pins=pins, priority=prio)
-            state = await self.av.director.wait(rid)
-            run = self.av.director.runs[rid]
-            elapsed = round(time.time() - t0, 2)
+            telem, base = self.telemetry(t0), self._branch_of_stream()
+            user = interjections[-1]["user"] if interjections else self.stream.get("user") or (runs[0].meta.get("owner", "") if runs else "")
+            cid = interjections[-1]["cid"] if interjections else self.stream.get("cid") or (runs[0].meta.get("notify_cid", "") if runs else "")
+            state = "\n\n".join(filter(None, [
+                "A PERSON WROTE WHILE YOU WERE BUSY (handle this first):\n" + "\n".join(f"""- [{x["user"]}] (while {x.get("active_rid") or "nothing"} ran): {x["text"]}""" for x in interjections) if interjections else "",
+                f"""Now: {time.strftime("%A %Y-%m-%d %H:%M:%S")}{f" (your response ended {t0 - after['t']:.0f} s ago)" if after else ""}""",
+                f"Your last note: {self.note()}",
+                f"State:\n{json.dumps(telem, ensure_ascii=False)}"]))
+            pins = {"main": {k: base["bound"][k] for k in ("provider", "asset") if k in base["bound"]}} if base.get("bound") else {"main": cfg["role_pin"]} if cfg.get("role_pin") else self._identity_pin()
+            rid = self.now["rid"] = await self.av.start("executive_tick", {
+                "messages": [*base.get("messages", []), {"role": "user", "content": LOOK.format(kind=kind, rounds=int(cfg["max_rounds"]), state=state)}] if base else [{"role": "user", "content": f"TICK KIND: {kind}\n\n{state}"}],
+                "system": base["system"] if base else EXEC_SYSTEM,
+                "max_tokens": int(cfg["max_write_tokens"]), "rounds": int(cfg["max_rounds"]), "think": bool(cfg.get("think", False)),
+                "target_user": user, "target_cid": cid, "session": f"""exec-{cfg["account"]}""", "id_slot": int(cfg["id_slot"]),
+                **({"num_ctx": int(base["num_ctx"]), "kv_pool": base["kv_pool"], "kv_clone_from": 1} if base else {}),
+            }, owner=user, pins=pins, priority=2 if interjections else int(cfg["priority"]), notify_cid=cid)
+            state_, run = await self.av.director.wait(rid), self.av.director.runs[rid]
             self._cycle_count += 1
-            self._last_tick_end = time.time()
-            rec = {"kind": kind, "rid": rid, "state": state, "actual_s": elapsed, "cycle_s": cfg["cycle_s"], "active_runs": telem["active_count"], "interjections": len(interjections), "error": run.meta.get("error", "")}
-            self._log(rec)
-            if self.event_cb:
-                try: self.event_cb({"kind": "tick_end", "user": target_user, "cid": target_cid, "account": cfg.get("account", ""), **rec})
-                except Exception: pass
-            return rec
+            rec = {"kind": kind, "rid": rid, "state": state_, "actual_s": round(time.time() - t0, 2), "cycle_s": cfg["cycle_s"], "active_runs": telem["active_count"], "interjections": len(interjections), "did": self._did, "error": run.meta.get("error", "")}
         except Exception as e:
-            rec = {"kind": kind, "state": "error", "actual_s": round(time.time() - t0, 2), "cycle_s": cfg["cycle_s"], "error": f"{type(e).__name__}: {e}"}
-            self._log(rec)
-            print(f"[executive] tick error: {e}", flush=True)
-            return rec
+            rec = {"kind": kind, "state": "error", "actual_s": round(time.time() - t0, 2), "cycle_s": cfg["cycle_s"], "did": self._did, "error": f"{type(e).__name__}: {e}"}
+            print(f"[executive] look failed: {type(e).__name__}: {e}", flush=True)
         finally:
-            self._busy = False
+            self._busy, self._last_tick_end, self.now = False, time.time(), {}
+        self._log(rec)
+        self.recent = [*self.recent, {"t": t0, "kind": kind, "seconds": rec["actual_s"], "did": rec["did"], "note": self.note() if "keep_note" in rec["did"] else "", "state": rec["state"], "error": rec["error"]}][-20:]
+        if self.event_cb: self.event_cb({"kind": "tick_end", "user": self.stream.get("user", ""), "cid": self.stream.get("cid", ""), "account": cfg.get("account", ""), "tick_kind": kind, **{k: v for k, v in rec.items() if k != "kind"}})
+        return rec
 
     def _identity_pin(self) -> dict:
         """Uses the primary identity's model/pool if configured, else lets Aviary place automatically."""
@@ -404,25 +437,23 @@ class Executive:
                 try: await asyncio.wait_for(self._wake.wait(), timeout=10.0)
                 except asyncio.TimeoutError: pass
                 continue
-            has_runs = bool(self.active_runs())
             if self._just_started:
                 await self.tick()
                 continue
-            wait_s = float(cfg["cycle_s"]) if (has_runs or lc == "focused") else float(cfg.get("idle_cycle_s") or 900.0)
+            due = (self._after["t"] + float(cfg["after_reply_s"]) - time.time()) if self._after else None
             self._wake.clear()
             timed_out = False
-            try: await asyncio.wait_for(self._wake.wait(), timeout=wait_s)
+            try: await asyncio.wait_for(self._wake.wait(), timeout=max(0.05, due) if due is not None else float(cfg["cycle_s"]) if self.active_runs() else float(cfg.get("idle_cycle_s") or 900.0))
             except asyncio.TimeoutError: timed_out = True
-            pending = self._interject_q[:]
-            self._interject_q.clear()
-            if pending:
+            if self._interject_q:
+                pending, self._interject_q[:] = self._interject_q[:], []
                 await self.tick(interjections=pending)
-            elif self.lifecycle() == "off":
-                continue
-            elif self.active_runs():
-                await self.tick()
-            elif timed_out and self.lifecycle() in ("focused", "background"):
-                await self.tick(idle_check=True)
+            elif self.lifecycle() == "off": continue
+            elif self._after:
+                if time.time() - self._after["t"] < float(cfg["after_reply_s"]): continue   # woken early: the delay runs on
+                after, self._after = self._after, None
+                await self.tick(after=after)   # skipped when a new message is being answered already: that answer brings its own look
+            elif timed_out: await self.tick(idle_check=not self.active_runs())
 
 
 # --- Executive Toolset (registered into Aviary's agent_loop for executive_tick) ---
@@ -436,7 +467,7 @@ class ExecutiveTools:
         self.cid = str(cfg.get("target_cid") or "")
 
     async def open(self) -> str:
-        return "Executive tools active: inspect_run, steer_run, tweak_run, stop_and_report, reply_to_stream, wake_main_stream, keep_note."
+        return ""
 
     async def tools(self) -> list:
         from . import agent_loop as AL
@@ -446,17 +477,20 @@ class ExecutiveTools:
             AL._tool("tweak_run", "Update declared tunable parameters mid-run (Director.tweak), invalidating only downstream steps.", {"rid": AL._p("string", "run id"), "values": {"type": "object", "description": "key: new_value map"}}, ["rid", "values"]),
             AL._tool("stop_and_report", "Stop a stalled, looping, or drifting run immediately and post a summary + fix suggestion to the user's stream.", {"rid": AL._p("string", "run id"), "reason": AL._p("string", "why it was stopped"), "suggestion": AL._p("string", "concrete adjustment for restarting")}, ["rid", "reason"]),
             AL._tool("reply_to_stream", "Post an immediate concise reply or status update into the user's stream (use during user interjections when the main turn is busy).", {"text": AL._p("string", "concise message to the user")}, ["text"]),
-            AL._tool("wake_main_stream", "Wake the main stream (when free) to deliver a periodic status update or hand off a failed/context-limit sub-agent's notes & proposals so the entity can tweak and re-delegate.", {"summary": AL._p("string", "status or recovery packet (include run id, notes, proposed files, error, and suggested next step)"), "kind": AL._p("string", "'status' or 'recovery'")}, ["summary"]),
+            AL._tool("wake_main_stream", "Wake the main stream (when free) to deliver a periodic status update or hand off a failed/context-limit sub-agent's notes & proposals so the entity can tweak and re-delegate.", {"summary": AL._p("string", "status or recovery packet (include run id, notes, proposed files, error, and suggested next step)"), "kind": AL._p("string", "'status' or 'recovery'"), "respond": AL._p("boolean", "true (default): the live conversation answers it now. false: it is written there and only known by the next turn")}, ["summary"]),
+            *([AL._tool("refresh_cache", "Have the live conversation read into Slot 1 again when that is free (a low-priority Prepare), so the next answer starts at once. For when its cache is said to be stale.", {})] if self.ex.refresh_cb else []),
             AL._tool("keep_note", "Save your short recycled self-note (~1-4 sentences) for the next executive cycle.", {"note": AL._p("string", "what you are watching, what you nudged, what you expect next")}, ["note"]),
         ]
 
     async def call(self, name: str, a: dict):
+        self.ex._did.append(name)
+        if name == "refresh_cache": return True, json.dumps({"ok": True, "said": await self.ex.refresh_cb(self.user, self.cid)}, ensure_ascii=False)
         if name == "inspect_run": return True, json.dumps(self.ex.act_inspect(a["rid"], a.get("tail") or 15), ensure_ascii=False, default=str)[:6000]
         if name == "steer_run": return True, json.dumps(self.ex.act_steer(a["rid"], a["note"], a.get("mode") or "inject", a.get("where") or ""), ensure_ascii=False)
         if name == "tweak_run": return True, json.dumps(self.ex.act_tweak(a["rid"], a.get("values") or {}), ensure_ascii=False)
         if name == "stop_and_report": return True, json.dumps(await self.ex.act_stop_and_report(a["rid"], a["reason"], a.get("suggestion") or "", self.user, self.cid), ensure_ascii=False)
         if name == "reply_to_stream": return True, json.dumps(await self.ex.act_reply(self.user, self.cid, a["text"]), ensure_ascii=False)
-        if name == "wake_main_stream": return True, json.dumps(await self.ex.act_wake_main(self.user, self.cid, a["summary"], a.get("kind") or "status"), ensure_ascii=False)
+        if name == "wake_main_stream": return True, json.dumps(await self.ex.act_wake_main(self.user, self.cid, a["summary"], "note" if a.get("respond") is False else a.get("kind") or "status"), ensure_ascii=False)
         if name == "keep_note": self.ex.save_note(a["note"]); return True, json.dumps({"ok": True, "saved": True})
         return False, f"unknown executive tool {name!r}"
 

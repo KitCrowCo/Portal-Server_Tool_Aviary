@@ -1,7 +1,7 @@
 {
- "name": "Executive function tick (time-aware supervision & interjection)",
+ "name": "Executive look (Slot 0)",
  "group": "tools",
- "objective": "One short, recycled-KV executive cycle pinned to Slot 0: reads deterministic clock/run telemetry, recycled self-note, and any immediate user interjection; inspects, steers, tweaks, wakes Slot 1 primary stream, replies, or stops drifting runs, then writes the next recycled self-note.",
+ "objective": "One short look of the AI at its own live conversation from Slot 0: the conversation as Slot 1 holds it, then the time, what runs and its last note. It may inspect, steer or stop runs, answer or wake the live conversation, and leaves a note for the next look. Nothing of it enters the conversation.",
  "roles": {
   "main": {
    "needs": [
@@ -11,9 +11,9 @@
   }
  },
  "params": {
-  "prompt": {
-   "label": "Telemetry & interjection input",
-   "type": "long"
+  "messages": {
+   "label": "The conversation, then the state block",
+   "type": "list"
   },
   "system": {
    "label": "Executive framing",
@@ -53,25 +53,28 @@
   },
   "session": {
    "label": "Recycled KV session",
-   "default": "exec-tessa",
+   "default": "exec",
+   "internal": true
+  },
+  "num_ctx": {
+   "label": "Context window (tokens, 0: the server's own)",
+   "type": "integer",
+   "default": 0,
+   "internal": true
+  },
+  "kv_pool": {
+   "label": "KV pool",
+   "default": "",
+   "internal": true
+  },
+  "kv_clone_from": {
+   "label": "Slot its context is copied from",
+   "type": "integer",
+   "default": -1,
    "internal": true
   }
  },
  "steps": [
-  {
-   "id": "msg",
-   "type": "expr",
-   "needs": [
-    "prompt"
-   ],
-   "gives": [
-    "messages"
-   ],
-   "config": {
-    "expr": "[{'role': 'user', 'content': prompt}]",
-    "give": "messages"
-   }
-  },
   {
    "id": "decide",
    "type": "agent",
@@ -85,7 +88,10 @@
     "id_slot",
     "target_user",
     "target_cid",
-    "session"
+    "session",
+    "num_ctx",
+    "kv_pool",
+    "kv_clone_from"
    ],
    "gives": [
     "text",
@@ -105,14 +111,19 @@
      "options": {
       "num_predict": "{max_tokens}",
       "cache_session": "{session}",
-      "id_slot": "{id_slot}"
+      "id_slot": "{id_slot}",
+      "kv_pool": "{kv_pool}",
+      "kv_clone_from": "{kv_clone_from}"
      }
     },
     "give": {
      "text": "text",
      "calls": "calls",
      "rounds_used": "rounds"
-    }
+    },
+    "num_ctx": "{num_ctx}",
+    "append_context": true,
+    "tools_at": "tail"
    }
   }
  ]

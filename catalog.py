@@ -36,10 +36,6 @@ def latest(source: str, name: str = "") -> tuple:
 
 def _tagged(tags: list, prefix: str) -> str: return next((t.split(":")[-1] for t in tags if t.startswith(prefix)), "")
 
-def parse_search(text: str) -> list:
-    """[{id, downloads, likes, license, base, gated}] from a hub's model search answer."""
-    return [{"id": m["id"], "downloads": m.get("downloads", 0), "likes": m.get("likes", 0), "license": _tagged(m.get("tags", []), "license:"), "base": _tagged(m.get("tags", []), "base_model:"), "gated": bool(m.get("gated"))} for m in json.loads(text)]
-
 def quant_of(name: str) -> str: return (m.group(1).upper() if (m := _QUANT.search(Path(name).stem)) else "?")
 
 def parse_detail(text: str) -> dict:

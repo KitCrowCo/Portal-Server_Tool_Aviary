@@ -60,13 +60,26 @@ class Measure:
         if work: at = min(a for a, _ in work.values())   # a step's work without its end yet: read again from there next time
         m, short = run.meta, lambda v: isinstance(v, (int, float, bool)) or (isinstance(v, str) and len(v) <= 200)
         inputs = {k: run.data[k] for k in (run.plan.get("params") or {}) if k in run.data and short(run.data[k])}
-        c.execute("INSERT OR REPLACE INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (run.id, run.id.split("~")[0], run.plan.get("id", ""), run.plan.get("name", ""), run.plan.get("group", ""), m.get("owner", ""), m["state"], m.get("created"), m.get("ended"), m.get("error", ""), json.dumps({r: {k: b.get(k) for k in ("provider", "asset")} for r, b in (m.get("bound") or {}).items()}), json.dumps(inputs, ensure_ascii=False), at))
+        c.execute("INSERT OR REPLACE INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (run.id, run.id.split("~")[0], run.plan.get("id", ""), run.plan.get("name", ""), run.plan.get("group", ""), m.get("owner", ""), m["state"], m.get("created"), m.get("ended"), m.get("error", ""), json.dumps({r: {k: b.get(k) for k in ("provider", "asset")} for r, b in (m.get("bound") or {}).items() if b}), json.dumps(inputs, ensure_ascii=False), at))
 
     def rebuild(self) -> int:
         """Every run that still has its folder is read again from the start. Rows of runs whose folders are gone are kept: there is nothing left to read them from."""
         with self._con() as c:
             for table, col in (("figures", "run"), ("work", "run"), ("runs", "id")): c.executemany(f"DELETE FROM {table} WHERE {col} = ?", [(rid,) for rid in self.director.runs])
         return self.sync()
+
+    def forget(self, before: float) -> int:
+        """Takes out the rows older than that whose run has no folder any more (rows of a run that still has one would only be read again). Answers how many pieces of work went."""
+        held = [(r,) for r in self.director.runs]
+        with self._con() as c:
+            c.execute("CREATE TEMP TABLE held (id TEXT PRIMARY KEY)")
+            c.executemany("INSERT INTO held VALUES (?)", held)
+            c.execute("DELETE FROM figures WHERE t < ? AND run NOT IN (SELECT id FROM held)", (before,))
+            n = c.execute("DELETE FROM work WHERE t < ? AND run NOT IN (SELECT id FROM held)", (before,)).rowcount
+            gone = c.execute("DELETE FROM runs WHERE created < ? AND id NOT IN (SELECT id FROM held) AND id NOT IN (SELECT run FROM work)", (before,)).rowcount
+        if n or gone:
+            with self._con() as c: c.execute("VACUUM")
+        return n
 
     # --- Questions ---
 

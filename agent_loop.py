@@ -45,6 +45,16 @@ class CoreTools:
     def pinned(self, system: str) -> str: return f"{system}\n\nYour working notes (the notes tool replaces them):\n{self.notes}" if self.notes else system
     async def close(self, status) -> dict: return {"notes": self.notes}
 
+LARGE_TOKENS = 5000   # a file longer than this (4 characters a token) is not put into the conversation unless asked for: the agent is told its size and shape, and reads the part it needs
+
+def _whole(text: str, name: str, args: dict) -> str:
+    """A file's text for the conversation, or, when it is large and args do not say "whole", what it is and how to read the part that matters."""
+    if len(text) <= LARGE_TOKENS * 4 or args.get("whole"): return text
+    lines = text.splitlines()
+    marks = [f"{i}: {l.rstrip()[:120]}" for i, l in enumerate(lines, 1) if _OUTLINE_RE.match(l)]
+    shape = "Its parts:\n" + "\n".join(marks[:60]) + (f"\n[... {len(marks) - 60} more: outline lists them]" if len(marks) > 60 else "") if marks else "It starts:\n" + "\n".join(f"{i}: {l[:200]}" for i, l in enumerate(lines[:15], 1))
+    return f"""{name} is large: {len(lines)} lines, about {len(text) // 4} tokens. It was NOT added to the conversation. Read the part you need: grep (a pattern in it), read_file with start and end, or read_symbol for one function. Only when you truly need all of it, ask again with whole=true.\n{shape}"""
+
 class SpaceTools:
     """A folder the agent owns, read and written directly, kept between runs under the same name. AGENTS.md in it holds a person's instructions and is never written by the agent."""
     def __init__(self, cfg, ctx): self.root, self.beside_files = own_root(cfg), bool(cfg.get("files"))
@@ -59,12 +69,16 @@ class SpaceTools:
         return (f"""Instructions kept with this space, from the person who set it up:\n{f.read_text(errors="replace")[:8000]}\n\n""" if f.is_file() else "") + f"""You own a space named '{self.root.name}' (space_* tools): yours to organise, kept between runs.{" It is for your own notes and drafts: the work itself goes into the Files folder as proposals - write it there directly, or propose_from_space once a draft here is ready." if self.beside_files else ""}"""
     async def tools(self) -> list: return self.catalog({})
     @staticmethod
-    def catalog(cfg: dict) -> list: return [_tool("space_list", "List files in your own space.", {"path": _p("string", "folder, default the space root")}, [], read_only=True), _tool("space_read", "Read a file from your own space.", {"path": _p("string", "file path in the space")}, read_only=True), _tool("space_write", "Create or replace a file in your own space.", {"path": _p("string", "file path in the space"), "content": _p("string", "full file content")})]
+    def catalog(cfg: dict) -> list: return [_tool("space_list", "List files in your own space.", {"path": _p("string", "folder, default the space root")}, [], read_only=True), _tool("space_read", "Read a file from your own space.", {"path": _p("string", "file path in the space"), "whole": _p("boolean", "true: all of it even when it is large")}, ["path"], read_only=True), _tool("space_delete", "Delete a file of your own space for good. Only yours: files of people and projects are never deleted from here (propose_delete).", {"path": _p("string", "file path in the space")}), _tool("space_write", "Create or replace a file in your own space.", {"path": _p("string", "file path in the space"), "content": _p("string", "full file content")})]
     async def call(self, name, args):
         p = self._path(args.get("path"), folder=name == "space_list")
         if name == "space_list": return True, "\n".join(str(f.relative_to(self.root)) for f in sorted(p.rglob("*")) if f.is_file()) or "(empty)"
-        if name == "space_read": return (True, p.read_text(errors="replace")) if p.is_file() else (False, f"""no file {args.get("path")}""")
+        if name == "space_read": return (True, _whole(p.read_text(errors="replace"), str(args["path"]), args)) if p.is_file() else (False, f"""no file {args.get("path")}""")
         if p == self.root / "AGENTS.md": raise ToolError("AGENTS.md in the space holds your instructions and only a person edits it - keep your notes in another file")   # a model must not rewrite its standing instructions, least of all from something it read
+        if name == "space_delete":
+            if not p.is_file(): return False, f"""no file {args.get("path")}"""
+            p.unlink()
+            return True, f"""deleted {args["path"]}"""
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(str(args.get("content", "")))
         return True, f"""wrote {args.get("path")} ({len(str(args.get("content", "")))} chars)"""
@@ -139,6 +153,7 @@ class FilesTools:
     def _text(self, rel: str) -> str:
         p = self._path(rel)
         if e := self._mine(self._rel(p)):
+            if e.get("kind") == "delete": raise ToolError(f"you proposed deleting {rel} (version 'original' still reads it)")
             if e.get("kind") != "binary": return e["proposed"]
         if not p.is_file(): raise ToolError(f"no file {rel}")
         if p.suffix.lower() in (".xlsx", ".xls", ".pdf", ".docx"):
@@ -171,6 +186,17 @@ class FilesTools:
         if e and e["status"] == "pending" and e.get("author") != self.author: raise ToolError(f"""{rel} already has a change pending review from {e.get("author") or "someone else"} - leave it, and mention what you wanted to change in finish""")
         self.shadow.stage(rel, content, author=self.author, tag=self.tag)
         return True, f"""proposed {rel} for review ({len(content.splitlines())} lines) - read_file now shows this version{self._stage_note(rel)}"""
+    def _stage_delete(self, rel: str) -> tuple:
+        """Proposes a file's deletion: the file stays until someone with a say accepts, and a copy is kept even then. A new file this run proposed is simply taken back."""
+        p = self._path(rel)
+        rel, e = self._rel(p), self.shadow.get(self._rel(p))
+        if e and e["status"] == "pending" and e.get("author") != self.author: raise ToolError(f"""{rel} has a change pending review from {e.get("author") or "someone else"} - leave it""")
+        if not p.is_file():
+            if not e: raise ToolError(f"no file {rel}")
+            self.shadow.reject(rel)
+            return True, f"took back the new file {rel}, which was only proposed"
+        self.shadow.stage_delete(rel, author=self.author, tag=self.tag)
+        return True, f"proposed deleting {rel}: it stays until a person accepts that"
     def _from_space(self, src: str, dest: str) -> tuple:
         """Files of its own space proposed here, each as propose_file would (text files; a folder brings everything under it, at the same relative paths under dest)."""
         p = (self.own / src).resolve()
@@ -203,7 +229,7 @@ class FilesTools:
     @staticmethod
     def catalog(cfg: dict) -> list: return ([_tool("propose_from_space", "Propose files you made in your own space into this folder, for review: one file, or a folder with everything in it.", {"from": _p("string", "file or folder in your own space"), "path": _p("string", "where it goes in this folder (default: the same path)")}, ["from"])] if cfg.get("own") else []) + [
         _tool("list_files", "List files under a folder (hidden, data and generated folders are excluded).", {"path": _p("string", "folder, default the root"), "pattern": _p("string", "optional glob on the name or path, e.g. *.py")}, [], read_only=True),
-        _tool("read_file", "Read a file with line numbers. Long files: read a range. Shows your proposed version when you changed the file; version 'original' shows it as it was.", {"path": _p("string", "file path"), "start": _p("integer", "first line, default 1"), "end": _p("integer", "last line, default the end"), "version": _p("string", "optional: 'original'")}, ["path"], read_only=True),
+        _tool("read_file", f"Read a file with line numbers. A large one (over {LARGE_TOKENS} tokens) answers with its size and parts instead: read a range of it, or grep it. Shows your proposed version when you changed the file; version 'original' shows it as it was.", {"path": _p("string", "file path"), "start": _p("integer", "first line, default 1"), "end": _p("integer", "last line, default the end"), "whole": _p("boolean", "true: all of it even when it is large"), "version": _p("string", "optional: 'original'")}, ["path"], read_only=True),
         _tool("compare", "What your proposed version of a file changed from the original, as a diff.", {"path": _p("string", "file path")}, ["path"], read_only=True),
         _tool("grep", "Search file contents with a regular expression. Returns path:line: text.", {"pattern": _p("string", "regular expression"), "path": _p("string", "folder or file, default the root"), "glob": _p("string", "optional file glob, e.g. *.py")}, ["pattern"], read_only=True),
         _tool("outline", "Section headers, classes and functions of a file with line numbers.", {"path": _p("string", "file path")}, read_only=True),
@@ -215,6 +241,7 @@ class FilesTools:
         _tool("check_files", "Check files for problems a reader would hit first (Python syntax, definitions twice, undefined names; JSON). Problems a file had before this run are listed apart.", {"path": _p("string", "a file; default every file this run proposed")}, [], read_only=True),
         _tool("propose_edit", "Propose replacing one exact, unique block of text in a file. Keep old to the few lines that change (3-10); for a whole function use replace_symbol.", {"path": _p("string", "file path"), "old": _p("string", "exact current text, matching once (copied from read_file without the line numbers)"), "new": _p("string", "replacement text")}),
         _tool("replace_symbol", "Propose replacing a whole function, method, class or constant by its name - you write only the new version.", {"name": _p("string", "its name"), "new": _p("string", "the complete new source, same indentation as the original"), "path": _p("string", "file, when the name is defined in more than one")}, ["name", "new"]),
+        _tool("propose_delete", "Propose deleting a file. It stays where it is until a person accepts, and a copy is kept after that. A new file you only proposed is taken back at once.", {"path": _p("string", "file path")}),
         _tool("propose_file", "Propose a whole new file, or a full replacement of one. Prefer propose_edit for changes to existing files.", {"path": _p("string", "file path"), "content": _p("string", "full file content")})]
     def _symbol_span(self, name: str, rel: str = "") -> tuple:
         spans = self.index.span(name, self._rel(self._path(rel)) if rel else "")
@@ -237,6 +264,7 @@ class FilesTools:
         if name == "read_file":
             lines = (self._original if args.get("version") == "original" else self._text)(args["path"]).splitlines()
             a, b = max(1, int(args.get("start") or 1)), int(args.get("end") or 0) or len(lines)
+            if not args.get("start") and not args.get("end") and (text := "\n".join(lines)) != (said := _whole(text, args["path"], args)): return True, said
             return True, "\n".join(f"{i}: {lines[i - 1]}" for i in range(a, min(b, len(lines)) + 1)) or f"(empty, {len(lines)} lines)"
         if name == "grep":
             try: rx = re.compile(args["pattern"])
@@ -248,6 +276,7 @@ class FilesTools:
             reports = [self._report(r) for r in ([self._rel(self._path(args["path"]))] if args.get("path") else [e["path"] for e in self.shadow.pending() if e.get("author") == self.author])]
             return all(ok for ok, _ in reports), "\n".join(t for _, t in reports) or "nothing proposed yet - give a path to check a file"
         if name == "propose_file": return self._stage(args["path"], str(args.get("content", "")))
+        if name == "propose_delete": return self._stage_delete(args["path"])
         if name == "propose_from_space": return self._from_space(str(args.get("from") or ""), str(args.get("path") or args.get("from") or ""))
         if name == "compare":
             rel = self._rel(self._path(args["path"]))
@@ -278,21 +307,38 @@ def _under(n: str, name: str, text: str) -> str: return "\n".join(f"{n}/{l}" if 
 class SpacesFiles:
     """Human-parity multi-space file access: defaults to the user's primary space ('mine' if granted, else 'common', else first granted space) when a path has no space prefix, while allowing switching to any granted space via `space="<id>"` OR `<space_id>/<path>`."""
     def __init__(self, cfg, ctx):
-        self.parts = {str(n): FilesTools({**cfg, "files": str(n)}, ctx) for n in (cfg["files"] if isinstance(cfg["files"], list) else [cfg["files"]])}
+        self.parts, self.left, lib = {}, {}, ctx.director.aviary.lib
+        for n in map(str, cfg["files"] if isinstance(cfg["files"], list) else [cfg["files"]]):   # one that cannot be opened is left out and named; the others stay
+            try: self.parts[n] = FilesTools({**cfg, "files": n}, ctx)
+            except Exception as e: self.left[n] = f"{type(e).__name__}: {e}"
+        if not self.parts: raise RuntimeError("; ".join(f"{n}: {w}" for n, w in self.left.items()))
+        self.names = {self._plain(x): n for n in self.parts for x in (n, (lib.get("space", n) if lib.has("space", n) else {}).get("name") or n)}   # each space's id and shown name, however they are written
         self.one = next(iter(self.parts.values())) if len(self.parts) == 1 else None
         self.default_space = "mine" if "mine" in self.parts else ("common" if "common" in self.parts else next(iter(self.parts)))
+    @staticmethod
+    def _plain(s: str) -> str: return re.sub(r"[\s_-]+", "", str(s).strip("/").lower())
     def _split(self, path, explicit_space: str = "") -> tuple:
+        """(the space's tools, the path inside it, its id). The space is named by "space" or by the path's first part, by its id or its shown name; a folder of the default space that carries the same name as a space goes before it only when no space has that id."""
         if explicit_space:
-            sp = str(explicit_space).strip("/")
-            if sp not in self.parts: raise ToolError(f"""space {sp!r} is not granted (available spaces: {", ".join(self.parts)})""")
+            sp = self.names.get(self._plain(explicit_space))
+            if not sp: raise ToolError(f"""space {explicit_space!r} is not granted (available spaces: {", ".join(self.parts)})""")
             return self.parts[sp], str(path or "").strip("/"), sp
         raw = str(path or "").strip("/")
         head, _, rest = raw.partition("/")
         if head in self.parts: return self.parts[head], rest, head
+        if (sp := self.names.get(self._plain(head))) and not (self.parts[self.default_space].root / head).exists(): return self.parts[sp], rest, sp
         return self.parts[self.default_space], raw, self.default_space
     async def open(self) -> str:
-        if self.one: return await self.one.open()
-        said = [f"[{n}] {await f.open()}" for n, f in self.parts.items()]   # each opens its own code map
+        said = []
+        for n, f in list(self.parts.items()):   # each opens its own code map
+            try: said.append(f"[{n}] {await f.open()}")
+            except Exception as e: self.left[n] = f"{type(e).__name__}: {e}"; self.parts.pop(n)
+        if not self.parts: raise RuntimeError("; ".join(f"{n}: {w}" for n, w in self.left.items()))
+        self.names = {k: n for k, n in self.names.items() if n in self.parts}
+        self.one = next(iter(self.parts.values())) if len(self.parts) == 1 else None
+        if self.default_space not in self.parts: self.default_space = next(iter(self.parts))
+        if self.left: said.append("Granted but not readable now (tell the person): " + "; ".join(f"{n} ({w})" for n, w in self.left.items()))
+        if self.one: return f"""The one file space you have is '{self.default_space}': paths are inside it, with or without '{self.default_space}/' in front.\n""" + "\n".join(said)
         return f"""Files: {len(self.parts)} spaces available ({", ".join(self.parts)}). Default space is '{self.default_space}' (paths without a space prefix resolve there automatically, matching a human user's default folder). To access another space, prefix the path with `<space>/...` (e.g. `common/notes.md`) or pass `space="<space>"`. For Muninn projects, use `project_read` / `project_files` instead of `read_file`.\n\n""" + "\n\n".join(said)
     async def tools(self) -> list:
         ts = await next(iter(self.parts.values())).tools()
@@ -308,7 +354,9 @@ class SpacesFiles:
             out.append({**t, "inputSchema": {**sc, "properties": props}})
         return out
     async def call(self, name, args):
-        if self.one: return await self.one.call(name, args)
+        if self.one:
+            f, rest, _ = self._split(args.get("path"), str(args.get("space") or "").strip())
+            return await f.call(name, {**args, **({"path": rest} if args.get("path") else {})})
         explicit_sp = str(args.get("space") or "").strip()
         if not args.get("path") and not explicit_sp and name in ("read_symbol", "replace_symbol"):
             hits = [n for n, f in self.parts.items() if f.index.span(str(args.get("name", "")), "")]
@@ -553,10 +601,10 @@ def _compact(messages: list, budget: int, fixed: int = 0) -> int:
             n += 1
     return n
 
-FIT = {"how": "cut", "chars": 12000}   # how a tool result longer than "chars" is fitted to the model's context, unless the step says ("fit"): a default, the model reads on with read_more
+FIT = {"how": "cut", "chars": 24000}   # how a tool result longer than "chars" is fitted to the model's context, unless the step says ("fit"): a default, the model reads on with read_more
 
 async def _fit(cfg: dict, ctx, name: str, res: str) -> str:
-    """A tool result fitted to the model's context as the step's "fit" says: {"how": "cut" (the start, with how much was left out - the default), "whole" (never fitted), "pipeline" (a library pipeline given text, chars and tool; its "text" is used - a small model rewriting it, a tweak that keeps what matters), "chars": the length a result may have (default 12000, or the older "result_chars"), "pipeline": its id}. A pipeline that fails falls back to cut, and says so."""
+    """A tool result fitted to the model's context as the step's "fit" says: {"how": "cut" (the start, with how much was left out - the default), "whole" (never fitted), "pipeline" (a library pipeline given text, chars and tool; its "text" is used - a small model rewriting it, a tweak that keeps what matters), "chars": the length a result may have (default 24000, a little over what a file may have before its reader is asked: LARGE_TOKENS; or the older "result_chars"), "pipeline": its id}. A pipeline that fails falls back to cut, and says so."""
     f = {**FIT, **({"chars": cfg["result_chars"]} if cfg.get("result_chars") else {}), **(cfg.get("fit") or {})}
     n = int(f.get("chars") or 0)
     if f["how"] == "whole" or not n or len(res) <= n: return res
@@ -607,7 +655,7 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
     """config (each a template over the step's inputs where it is text):
       "role": the model's role; "messages": the conversation so far (an answer), or "task": the task (finish ends it); "mode": "answer" | "task" (default: task when "task" is given);
       "system"; "prompts" / "contexts": library ids whose texts go before / after it; "tools": pipelines as tools ([id or {"pipeline", "name", "about", "fixed", "give"}]); "space": an own space's name; "files": a library space read and changed by proposal; "files_skip"; any registered toolset's own key;
-      "allow" / "deny": tool names; "read_only"; "rounds" (40); "fit": how a long tool result is fitted to the context (see _fit; "result_chars" is its older length); "num_ctx" (32768: the window the conversation is kept inside); "write_reminder" (8 turns without saving, 0 = never); "written": the model is also told the written call form;
+      "allow" / "deny": tool names; "read_only"; "rounds" (40); "fit": how a long tool result is fitted to the context (see _fit; "result_chars" is its older length); "num_ctx" (32768: the window the conversation is kept inside); "write_reminder" (8 turns without saving, 0 = never); "written": the model is also told the written call form; "tools_at": "tail" - the tools are told in writing after the conversation instead of natively at the top, so a branch reuses the context it was cloned with;
       "profile": an AI's profile (agents.py: its grants, identity and standing instructions; what the config asks beyond them is refused); "check": see _check; "author": whose proposals these are in the review store (runs sharing one build on each other's); "body": more for each request; "give": {name: part}.
     Parts given: text (the answer, or finish's summary), status (answered, done, blocked, stalled, stuck, rounds, check_failed, stopped), messages, calls, rounds, open (no answer yet), notes, proposed, space."""
     me, sid = ctx.run, ctx.step["id"]
@@ -634,9 +682,10 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
         if twice: me.note("agent", step=sid, said="offered once though served twice: " + "; ".join(twice))
         if (cfg.get("check") or {}).get("tool") and cfg["check"]["tool"] not in owner: raise RuntimeError(f"""agent: the check tool {cfg["check"]["tool"]} is not served by any toolset""")
         native_tools = [{"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["inputSchema"]}} for t in offered]
-        append_tail = bool(cfg.get("append_context"))
+        append_tail, told_last = bool(cfg.get("append_context")), cfg.get("tools_at") == "tail"
+        if told_last: native_tools = []   # a chat template writes native tools at the very top of the prompt, which makes it another prompt from the first token on: told at the end instead, a branch keeps everything it was cloned with
         branch_note = str(cfg.get("branch_note") or "").strip()
-        txt_proto = (_TEXT_PROTOCOL + "\n".join(json.dumps({k: t[k] for k in ("name", "description", "inputSchema")}) for t in offered)) if cfg.get("written") and offered else ""
+        txt_proto = (_TEXT_PROTOCOL + "\n".join(json.dumps({k: t[k] for k in ("name", "description", "inputSchema")}) for t in offered)) if (cfg.get("written") or told_last) and offered else ""
         if append_tail:
             # Preserve exact Slot 1 system prefix (messages[0]) for cloned KV reuse; place branch directive + toolset context at the tail!
             system = "\n\n".join(x for x in [*_blocks(ctx, "prompt", cfg.get("prompts")), str(cfg.get("system") or ""), *_blocks(ctx, "context", cfg.get("contexts")), placed] if x)
@@ -674,8 +723,8 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
             # Keep system prompt (token 0) 100% STATIC across rounds so Slot 2+ KV cache stays warm instead of re-prefilling 25K tokens whenever `notes` updates!
             sent = ([{"role": "system", "content": system}] if system else []) + [{k: v for k, v in m.items() if not k.startswith("_")} for m in messages]
             options = {k: v for k, v in {**(b.get("body", {}).get("options") or {}), **(cfg["body"].get("options") or {}), **({"num_ctx": int(cfg["num_ctx"])} if cfg.get("num_ctx") else {})}.items() if v not in ("", None, []) and not (k == "num_predict" and int(v or 0) <= 0)}
-            if n > 0:
-                options.pop("kv_clone_from", None)   # clone from Slot 1 ONLY once at branch start; running branches stay 100% independent!
+            if n > 0 or native_tools:
+                options.pop("kv_clone_from", None)   # (never with native tools: their prompt shares no beginning with Slot 1's, so the copy would be thrown away) clone from Slot 1 ONLY once at branch start; running branches stay 100% independent!
             try: got = await providers.run(p, "chat", {**b.get("body", {}), **cfg["body"], "options": options, "model": b["asset"], "messages": sent, **({"tools": native_tools} if native_tools else {})}, f"{me.id}.{sid}.{n}", on_event=lambda ev: me.emit(ctx.step, ev))
             except providers.ProviderError as e:
                 if not steps.too_long(str(e)): raise
@@ -745,7 +794,8 @@ async def agent(config: dict, inputs: dict, ctx) -> dict:
                     _push_fn = (getattr(ctx.director.aviary, "env", None) or {}).get("push_to_client")
                     _ow_u = me.meta.get("owner") or ""
                     if _push_fn and _ow_u:
-                        asyncio.ensure_future(_push_fn(_ow_u, {"t": "trigger", "event": "cv-changed", "detail": {"tags": ["approvals", "review", "projects"]}}))
+                        ctx.director.tasks.add(t := asyncio.ensure_future(_push_fn(_ow_u, {"t": "trigger", "event": "cv-changed", "detail": {"tags": ["approvals", "review", "projects"]}})))
+                        t.add_done_callback(ctx.director.tasks.discard)
             _trace(me, sid, n, t0, got, thinking, text, calls, {c["id"]: t for c, t in results})
             if finished:
                 passed, feedback = await _check(cfg, ctx, owner, str(finished["arguments"].get("summary", "")), inputs)

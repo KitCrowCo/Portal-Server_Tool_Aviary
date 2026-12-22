@@ -89,7 +89,7 @@
    "label": "AI member (optional)",
    "pick": "agent",
    "default": "",
-   "hint": "An AI member (Tessa > Agents) to do it: its instructions, blocks and what it may reach of its account. Empty: no member - the values here alone."
+   "hint": "An AI member (AI User > Agents) to do it: its instructions, blocks and what it may reach of its account. Empty: no member - the values here alone."
   }
  },
  "steps": [

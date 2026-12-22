@@ -6,7 +6,7 @@ Slot layout:
   - Slot 2+: Parallel Task / Reasoning Branches (forked directly from Slot 1's KV cache with full granted tools)
 
 How triggers work (not tool calls):
-  - `<trigger:task>` (bare, `<trigger:task/>`, or `<trigger:task>...</trigger:task>`):
+  - `<trigger:task>` (bare, `<trigger:task/>`, or `<trigger:task>what this one does</trigger:task>`, one for each separate piece of work, up to `most_tasks` in a reply):
     Forks the stream itself onto Slot 2+ (cloning Slot 1's live KV cache INCLUDING the assistant turn that emitted `<trigger:task>`).
     Slot 1 finishes talking freely; Slot 2+ receives a brief confirmation that it is now in a parallel loop slot with its tools and continues directly.
   - `<trigger:state>SCOPE</trigger:state>`:
@@ -16,23 +16,19 @@ How triggers work (not tool calls):
     Immediate control triggers for running branches and Slot 0.
   - Conversation Tree Preservation:
     `model_raw_text` and `state_exchange` keep exact trigger tokens & state blocks inside the model's conversation history so Slot 1's KV cache never invalidates between turns, while `final_text` / `media.plain` hide raw tags from human display and TTS."""
-import re, json, time, asyncio
+import re, json, time, uuid, asyncio
 from pathlib import Path
+from . import agents
+from .reach import PRIMARY
 
-STATIC_INTERACTIVE_ROLE = (
-    "[Stream role: PRIMARY INTERACTIVE STREAM (Slot 1, non-thinking, lightweight inline triggers only). "
-    "Respond concisely and directly. Use `<trigger:state>...</trigger:state>` when you need live status/projects/approvals/grants/center-file facts, "
-    "and `<trigger:task>` when tools, file/project edits, or deeper work are needed.]"
-)
-
-# --- Trigger Tag Parser & Stripper ---
+# --- Trigger Tag Parser ---
 # Supports:
 #   1. Paired tags:      <trigger:state>status</trigger:state>, <trigger:steer target="latest">note</trigger:steer>
 #   2. Self-closing:     <trigger:task/>, <trigger:nudge/>
 #   3. Bare open tags:   <trigger:task>, <trigger:nudge>, <trigger:stop> (no closing tag needed!)
 
 _TRIG_CLOSED_RE = re.compile(
-    r"""<trigger(?:\s*:\s*([a-z_]+)|\s+name\s*=\s*["']([a-z_]+)["'])([^>]*?)(?:/>|>(.*?)</trigger(?:\s*:\s*[a-z_]+)?>)""",
+    r"""<trigger(?:\s*:\s*([a-z_]+)|\s+name\s*=\s*["']([a-z_]+)["'])([^>]*?)(?:/>|>((?:(?!<trigger\b).)*?)</trigger(?:\s*:\s*[a-z_]+)?>)""",
     re.I | re.S,
 )
 _TRIG_BARE_RE = re.compile(
@@ -40,7 +36,6 @@ _TRIG_BARE_RE = re.compile(
     re.I,
 )
 _ATTR_RE = re.compile(r"""([a-z_]+)\s*=\s*["']([^"']*)["']""", re.I)
-_TRIG_TAIL_RE = re.compile(r"<trigger\b[^>]*$", re.I | re.S)
 
 def parse_triggers(text: str) -> list:
     """Extracts lightweight trigger commands from Slot 1 output in exact textual order: [{"kind", "arg", "attrs"}]."""
@@ -70,33 +65,6 @@ def parse_triggers(text: str) -> list:
         found.append((m.start(), {"kind": kind, "arg": arg, "attrs": attrs}))
     return [item for _, item in sorted(found, key=lambda x: x[0])]
 
-def strip_triggers(text: str) -> str:
-    """Removes all complete, bare, or partial `<trigger...>` tags for human UI display & TTS (never used to alter model history)."""
-    s = _TRIG_CLOSED_RE.sub("", str(text or ""))
-    s = _TRIG_BARE_RE.sub("", s)
-    s = _TRIG_TAIL_RE.sub("", s)
-    return re.sub(r"\n{3,}", "\n\n", s).strip()
-
-
-# --- Legacy deterministic fallback regexes (used only when decision_method == "script" or "model") ---
-
-_SIMPLE_CHAT_RE = re.compile(
-    r"^\s*(hi|hello|hey|yo|sup|thanks|thank you|thx|ok|okay|cool|got it|sounds good|good morning|good night|good evening|bye|see ya|yes|no|yep|nope|sure|lol|haha|nice|great|awesome|how are you\??|what's up\??)\s*[!.?]*\s*$",
-    re.I,
-)
-_TASK_RE = re.compile(
-    r"\b(create|make|build|write|edit|update|fix|patch|refactor|implement|delete|remove|rename|move|copy|propose|stage|setup|set up|organize|scaffold|audit|inspect|search|find|grep|read\s+(?:the\s+)?file|check\s+(?:the\s+)?(?:project|file|repo|code|status|issues|logs|proposal|approvals)|run\s+(?:the\s+)?(?:test|script|pipeline|sim)|generate\s+(?:an?\s+)?(?:image|picture|clip|video|file|doc|report)|open\s+(?:a\s+)?(?:project|issue)|muninn|project_create|project_propose|delegate|sub-?agent|knowledge|recall|remember|web\s+search|look\s+up)\b",
-    re.I,
-)
-_REASON_RE = re.compile(
-    r"\b(design|architect|analyze|analyse|compare|evaluate|derive|prove|calculate|optimize|simulate|plan\s+out|trade-?offs?|deep\s+dive|strategy|roadmap|debug\s+why|root\s+cause|physics|math|equation|algorithm|critique|review\s+(?:the\s+)?(?:plan|architecture|design|code))\b",
-    re.I,
-)
-_INTERJECT_RE = re.compile(
-    r"\b(stop|pause|wait|hold\s+on|actually|instead|change\s+(?:of\s+)?plan|pivot|cancel|never\s+mind|don't|do\s+not)\b",
-    re.I,
-)
-
 _BRANCH_SEQ = [0]
 _BG_TASKS: set = set()
 
@@ -107,113 +75,24 @@ def _spawn_bg(coro):
     t.add_done_callback(_BG_TASKS.discard)
     return t
 
-def _next_branch_slot() -> int:
+def _served_slots(av, binding: dict) -> int:
+    """How many slots the server of a bound model has, as its machine last said; 0 when that is not known."""
+    rows = ((av.seen.rows.get(f"""{binding.get("provider")}:services""") or {}).get("value") or {}).get("services") or []
+    return next((int(s.get("slots") or 0) for s in rows if s.get("status") == "up" and s.get("model") == binding.get("asset")), 0)
+
+def _next_branch_slot(av, me) -> int:
+    """The worker slot for a new branch: a free one among those the server has beyond Slot 0 (executive) and Slot 1 (live conversation); with all of them busy, the next in turn (the machine lets it wait for that slot)."""
+    pool = range(2, max(3, _served_slots(av, (me.meta.get("bound") or {}).get("main") or {}) or 8))
+    taken = {r.meta.get("branch_slot") for r in av.director.runs.values() if r.meta.get("state") in ("new", "running", "stopping")}
     _BRANCH_SEQ[0] += 1
-    return 2 + ((_BRANCH_SEQ[0] - 1) % 6)   # slots 2..7 (Slot 0 = Executive, Slot 1 = Primary Stream)
+    return next((x for x in pool if x not in taken), pool[(_BRANCH_SEQ[0] - 1) % len(pool)])
 
 
-def classify_fast(content: str, files: list = None, main_busy: bool = False, active_branches: int = 0) -> dict:
-    """Sub-millisecond deterministic classification (used for legacy script/model modes)."""
-    t0 = time.perf_counter()
-    txt = str(content or "").strip()
-    files = list(files or [])
-    has_att = bool(files)
-    has_img = any((isinstance(f, dict) and f.get("image")) or isinstance(f, str) for f in files)
-
-    interject = bool(main_busy or (active_branches > 0 and _INTERJECT_RE.search(txt)))
-    if not has_att and _SIMPLE_CHAT_RE.match(txt):
-        return {
-            "has_attachment": False, "has_image": False,
-            "interject": bool(main_busy), "needs_task": False, "needs_reasoning": False,
-            "reason": "short conversational message", "ms": round((time.perf_counter() - t0) * 1000, 2),
-        }
-
-    needs_task = bool(_TASK_RE.search(txt)) or (has_att and not has_img and len(txt) > 10)
-    needs_reasoning = bool(_REASON_RE.search(txt)) and len(txt) > 25
-
-    reasons = []
-    if has_att: reasons.append("attachment")
-    if interject: reasons.append("active-stream interject")
-    if needs_task: reasons.append("task/tool intent")
-    if needs_reasoning: reasons.append("deep reasoning intent")
-    return {
-        "has_attachment": has_att, "has_image": has_img,
-        "interject": interject, "needs_task": needs_task, "needs_reasoning": needs_reasoning,
-        "reason": ", ".join(reasons) or "direct interactive chat",
-        "ms": round((time.perf_counter() - t0) * 1000, 2),
-    }
-
-
-async def route_message(aviary, content: str, files: list = None, main_busy: bool = False, active_branches: int = 0, use_model: bool = True, timeout_s: float = 2.2, decision_method: str = "triggers", decision_model: str = "", main_binding: dict = None, route_override: str = "") -> dict:
-    """Routes incoming turn. Default `triggers` / `auto` mode completes in <1 ms and delegates decisions to Slot 1's live inline triggers."""
-    t0_all = time.perf_counter()
-    txt = str(content or "").strip()
-    files = list(files or [])
-    has_img = any((isinstance(f, dict) and f.get("image")) or isinstance(f, str) for f in files)
-    method = str(decision_method or "triggers").strip().lower()
-
-    ov = str(route_override or "").strip().lower()
-    if ov in ("task", "tool", "tools", "reason", "reasoning"):
-        return {"has_attachment": bool(files), "has_image": has_img, "interject": False, "needs_task": True, "needs_reasoning": False, "method": method, "mode": "override", "model": "", "choice": "task", "reason": "user override: force parallel branch", "ms": 0.0, "input_preview": txt[:160], "instructions": "", "choices": {}, "probabilities": None, "confidence": None, "error": ""}
-    if ov in ("chat", "reply"):
-        return {"has_attachment": bool(files), "has_image": has_img, "interject": False, "needs_task": False, "needs_reasoning": False, "method": method, "mode": "override", "model": "", "choice": "chat", "reason": "user override: chat only", "ms": 0.0, "input_preview": txt[:160], "instructions": "", "choices": {}, "probabilities": None, "confidence": None, "error": ""}
-
-    if method in ("", "triggers", "auto"):
-        return {
-            "has_attachment": bool(files), "has_image": has_img,
-            "interject": False, "needs_task": False, "needs_reasoning": False,
-            "method": "triggers", "mode": "triggers", "model": "Slot 1 inline",
-            "choice": "live_slot1", "reason": "live Slot 1 inline triggers (0ms ingress)",
-            "ms": round((time.perf_counter() - t0_all) * 1000, 2),
-            "input_preview": txt[:160], "instructions": "", "choices": {},
-            "probabilities": None, "confidence": None, "error": "",
-        }
-
-    base = classify_fast(content, files=files, main_busy=main_busy, active_branches=active_branches)
-    base.update(method=method, model="", mode="fast_script", input_preview=txt[:160], instructions="", choices={}, choice="", probabilities=None, confidence=None, error="")
-    if method == "script" or not use_model or base["needs_task"] or base["needs_reasoning"]:
-        base["choice"] = "task" if (base["needs_task"] or base["needs_reasoning"]) else "chat"
-        base["ms"] = round((time.perf_counter() - t0_all) * 1000, 2)
-        return base
-
-    instructions = "How should the AI assistant route this incoming user message?"
-    state_str = f"Active parallel branches: {active_branches}. User message: {txt[:800]}"
-    choices = {
-        "chat": "Normal conversation, greeting, clarification, or quick question needing no tools or parallel branch.",
-        "task": "Requires tools, checking/creating/editing files or Muninn projects, deep multi-step reasoning, or delegating work.",
-    }
-    base.update(instructions=instructions, state=state_str[:240], choices=choices)
-    t0 = time.perf_counter()
-    try:
-        from . import roles, providers
-        dm = str(decision_model or "").strip()
-        if method == "self" and main_binding:
-            b = main_binding
-        elif dm:
-            pin = {"provider": dm.split("|", 1)[0], "asset": dm.split("|", 1)[1]} if "|" in dm else {"asset": dm}
-            b = await asyncio.wait_for(roles.place(aviary.lib, "judge", {"needs": ["decide"]}, [], pin, {}, ""), timeout=min(0.8, timeout_s))
-        else:
-            cands = roles.candidates(aviary.lib, "judge", ["default"]) or roles.candidates(aviary.lib, "decide", ["default"])
-            if not cands:
-                base.update(reason=base["reason"] + " (no decide model bound)", ms=round((time.perf_counter() - t0) * 1000, 2))
-                return base
-            b = await asyncio.wait_for(roles.place(aviary.lib, "judge", {"needs": ["decide"]}, cands, None, {}, ""), timeout=min(0.8, timeout_s))
-        p = aviary.lib.get("provider", b["provider"])
-        base["model"] = f"""{b["asset"]}@{p.get("name") or p["id"]}"""
-        base["place_ms"] = round((time.perf_counter() - t0) * 1000, 1)
-        res = await asyncio.wait_for(
-            providers.run(p, "decide", {"model": b["asset"], "instructions": instructions, "state": state_str, "input": state_str, "choices": choices}),
-            timeout=max(0.5, timeout_s - (time.perf_counter() - t0)),
-        )
-        rd = res.get("result") or {}
-        choice = str(rd.get("choice") or "").strip().lower()
-        base.update(mode=str(rd.get("mode") or "decide"), choice=choice, probabilities=rd.get("probabilities"), confidence=rd.get("confidence"), node_ms=rd.get("ms"))
-        if choice == "task": base.update(needs_task=True, reason=f"decide({base['mode']}): task")
-        elif choice == "chat": base.update(reason=f"decide({base['mode']}): chat")
-        base["ms"] = round((time.perf_counter() - t0) * 1000, 2)
-    except Exception as e:
-        base.update(error=f"{type(e).__name__}: {e}", reason=f"decide fallback ({type(e).__name__})", ms=round((time.perf_counter() - t0) * 1000, 2))
-    return base
+def route_of(override: str = "") -> dict:
+    """How a message is taken: answered on Slot 1, whose own inline triggers decide what else happens; or, once, as the person set it for this message: task (a branch starts at once) or chat (nothing starts)."""
+    once = str(override or "").strip().lower()
+    if once not in ("task", "chat"): return {"mode": "triggers", "choice": "live_slot1", "needs_task": False, "reason": "its own triggers decide"}
+    return {"mode": "override", "choice": once, "needs_task": once == "task", "reason": "set for this message: a branch starts at once" if once == "task" else "set for this message: chat only"}
 
 
 # --- Deterministic Compact State-Block Builder (<5 ms, ~80-250 tokens -> <1 s read on Slot 1!) ---
@@ -334,9 +213,9 @@ def build_state_block(av, owner: str, cid: str, account: str, scope: str = "all"
         try:
             tp_dir = Path("./data/corvid/temp_pool") / Path(str(owner or "guest")).name
             if tp_dir.is_dir():
-                tfs = sorted((x for x in tp_dir.iterdir() if x.is_file() and not x.name.startswith(".")), key=lambda x: x.stat().st_mtime, reverse=True)
+                tfs = sorted((x for x in tp_dir.rglob("*") if x.is_file() and not any(q.startswith(".") for q in x.relative_to(tp_dir).parts)), key=lambda x: x.stat().st_mtime, reverse=True)
                 if tfs:
-                    parts.append("Center Temp Pool (" + str(len(tfs)) + " file(s)): " + ", ".join(f"{x.name} ({max(1, x.stat().st_size // 1024)}KB)" for x in tfs[:12]))
+                    parts.append("Center Temp Pool (" + str(len(tfs)) + " file(s)): " + ", ".join(f"{x.relative_to(tp_dir).as_posix()} ({max(1, x.stat().st_size // 1024)}KB)" for x in tfs[:12]))
         except Exception:
             pass
 
@@ -345,8 +224,16 @@ def build_state_block(av, owner: str, cid: str, account: str, scope: str = "all"
 
 # --- sDAG Step Types ---
 
+def _reported(text: str) -> bool: return text.lstrip().startswith(("[Background task update", "[Progress from ", "[State block ("))   # a message the portal wrote, not a person
+
+def _by_itself(talk: list) -> int:
+    """How many answers to reports have started something since a person last wrote."""
+    since = talk[next((i for i in range(len(talk) - 1, -1, -1) if talk[i].get("role") == "user" and not _reported(str(talk[i].get("content") or ""))), -1) + 1:]
+    first = next((i for i, m in enumerate(since) if m.get("role") == "user"), len(since))
+    return sum(m.get("role") == "assistant" and "<trigger:" in str(m.get("content") or "") for m in since[first:])
+
 async def step_ingress_route(config: dict, inputs: dict, ctx) -> dict:
-    """Zero-delay ingress node: in default `triggers` / `auto` mode, finishes in <1 ms and lets Slot 1 trigger branches/state directly."""
+    """Takes a message in without delay: Slot 1 answers it and starts branches or asks for state with its own triggers."""
     msgs = list(inputs.get("talk") or inputs.get("messages") or [])
     pics = list(inputs.get("pictures") or [])
     standing = str(inputs.get("standing") or "")
@@ -354,24 +241,23 @@ async def step_ingress_route(config: dict, inputs: dict, ctx) -> dict:
     static_sys = standing.strip()
 
     av = ctx.director.aviary
-    cid = ctx.run.meta.get("notify_cid") or ""
 
-    is_bg_wake = last_user.lstrip().startswith(("[Background task update", "[Progress from ", "[State block ("))
-    if is_bg_wake:
-        route = {"has_attachment": False, "has_image": False, "interject": False, "needs_task": False, "needs_reasoning": False, "mode": "bg_wake", "choice": "chat", "reason": "background task update (reply only)", "ms": 0.0}
+    if _reported(last_user):
+        route = {"mode": "bg_wake", "choice": "chat", "needs_task": False, "reason": "background task update (reply only)"}
         ctx.run.note("ingress_route", step=ctx.step["id"], **route)
         return {
             "route": route,
             "interactive_system": static_sys,
             "turn_note": "[Turn note: A parallel branch or state block just reported above. Reply concisely if helpful, or reply empty if the report already said everything needed. Do not emit <trigger:task> unless follow-up work is clearly needed.]",
+            "direct_images": [],   # the frame step needs it: without it the reply is never reached and the report is answered by nobody
+            "task_payload": {"mode": "triggers", "route": route, "last_user": "follow-up"},   # so that a trigger in the answer to a report is heard too
         }
 
-    active_branches = sum(1 for r in av.director.runs.values() if r.meta.get("state") in ("running", "stopping") and r.meta.get("notify_cid") == cid and r.plan.get("id") in ("ai_user_branch", "tessa_branch"))
-    route = await route_message(av, last_user, files=pics, main_busy=False, active_branches=active_branches, use_model=bool(config.get("use_model", True)), decision_method=str(inputs.get("decision_method") or "triggers"), decision_model=str(inputs.get("decision_model") or ""), main_binding=(ctx.run.meta.get("bound") or {}).get("main"), route_override=str(inputs.get("route_override") or ""))
+    route = route_of(inputs.get("route_override"))
     ctx.run.note("ingress_route", step=ctx.step["id"], **route)
 
     turn_note = ""
-    if route["needs_task"] or route["needs_reasoning"]:
+    if route["needs_task"]:
         turn_note = "[Turn note: A parallel branch (with full tools and thinking) is launching asynchronously on Slot 2+. Reply briefly confirming you are working on it and will report back.]"
 
     direct_images = []
@@ -417,23 +303,19 @@ async def step_ingress_route(config: dict, inputs: dict, ctx) -> dict:
     out = {"route": route, "interactive_system": static_sys, "turn_note": turn_note, "direct_images": direct_images}
     if seen_text:
         out["seen_text"] = seen_text
-    if route.get("mode") == "triggers" or route["needs_task"] or route["needs_reasoning"]:
-        out["task_payload"] = {"mode": route.get("mode") or "pre", "route": route, "last_user": last_user[:300]}
+    if route["mode"] == "triggers" or route["needs_task"]:
+        out["task_payload"] = {"mode": route["mode"], "route": route, "last_user": last_user[:300]}
     return out
 step_ingress_route.warm = True
 
 
-def _launch_branch(av, me, inputs: dict, fork_msgs: list, label_hint: str = "") -> str:
-    """TRUE fire-and-forget branch fork onto Slot 2+: returns `rid` immediately (<0.5 ms) so NOTHING blocks Slot 1.
+def _launch_branch(av, me, inputs: dict, fork_msgs: list, label_hint: str = "", part: str = "", beside: list = ()) -> str:
+    """TRUE fire-and-forget branch fork onto Slot 2+: the run is made at once (its slot is taken from then on, so several started by one reply spread out) and placed in the background, so NOTHING blocks Slot 1. part: what this branch does, when the reply said it; beside: what the others started with it do.
     Any launch/placement failure is handed cleanly to Slot 0 Executive (`on_run_failed`)."""
-    slot = _next_branch_slot()
+    slot = _next_branch_slot(av, me)
     standing = str(inputs.get("standing") or "").strip()
-    branch_confirm = (
-        f"[Stream role: PARALLEL BRANCH (Slot {slot}, cloned from Slot 1). "
-        f"Confirmed: you are now in a headless background tool/reasoning loop slot with your full granted tools while Slot 1 stays free for conversation. "
-        f"IMPORTANT: The user CANNOT see or reply to plain text you write here - NEVER ask the user follow-up questions in plain text. "
-        f"Work incrementally, and as soon as your work/proposals are done, call finish(status='done', summary='...') immediately (put any questions or next-step suggestions for the user inside summary).]"
-    )
+    others = "; ".join(beside)
+    branch_confirm = f"""[Stream role: PARALLEL BRANCH (Slot {slot}, cloned from Slot 1). Confirmed: you are now in a headless background tool/reasoning loop slot with your full granted tools while Slot 1 stays free for conversation. IMPORTANT: The user CANNOT see or reply to plain text you write here - NEVER ask the user follow-up questions in plain text. Work incrementally, and as soon as your work/proposals are done, call finish(status='done', summary='...') immediately (put any questions or next-step suggestions for the user inside summary).{f" YOUR PART: {part}" if part else ""}{f" Started beside you and not yours to do: {others}" if others else ""}]"""
     b_ctx = int(inputs.get("branch_num_ctx") or 0) or int(inputs.get("num_ctx") or 32768)
     b_in = {
         "messages": list(fork_msgs),
@@ -442,7 +324,7 @@ def _launch_branch(av, me, inputs: dict, fork_msgs: list, label_hint: str = "") 
         "blocks": [],
         "fill": dict(inputs.get("fill") or {}),
         "known": list(inputs.get("known") or []),
-        "reach": str(inputs.get("reach") or "tessa"),
+        "reach": str(inputs.get("reach") or PRIMARY),
         "rounds": int(inputs.get("branch_rounds") or 40),
         "num_ctx": b_ctx,
         "kv_pool": str(inputs.get("kv_pool") or ""),
@@ -451,41 +333,40 @@ def _launch_branch(av, me, inputs: dict, fork_msgs: list, label_hint: str = "") 
         "kv_clone_from": 1,
         "session": f"""{inputs.get("session") or "entity"}-b{slot}""",
     }
-    plan_id = "ai_user_branch" if av.lib.has("pipeline", "ai_user_branch") else "tessa_branch"
-    plan = av.lib.get("pipeline", plan_id)
-    rid = f"""br-{me.id[-8:]}-s{slot}-{int(time.time() * 1000) % 10000}"""
+    plan = av.lib.get("pipeline", "ai_user_branch")
+    rid = f"""br-{me.id[-8:]}-s{slot}-{uuid.uuid4().hex[:4]}"""
     label = f"""branch: {(label_hint or (inputs.get("task_payload") or {}).get("last_user") or "")[:45]}"""
     owner = str(me.meta.get("owner") or "")
     cid = str(me.meta.get("notify_cid") or "")
-    acct = str(inputs.get("reach") or "tessa")
+    acct = str(inputs.get("reach") or PRIMARY)
+
+    def _failed(e: Exception):
+        err = f"{type(e).__name__}: {e}"
+        me.note("branch_launch_failed", branch_rid=rid, slot=slot, error=err)
+        if ex := getattr(av, "executive", None): ex.on_run_failed(rid, label, f"Branch launch failed: {err}", user=owner, cid=cid)
 
     async def _do_launch():
         try:
-            st = await av.beside(me, rid, plan, b_in, {"main": "main"}, label=label, priority=0)
-            if (r := av.director.runs.get(rid)):
-                r.meta.update(by=f"ai:{acct}", tool="ai_user_branch", branch_slot=slot)
-            me.note("branch_spawned", branch_rid=rid, slot=slot, label=label, state=st)
-            _push = (getattr(av, "env", None) or {}).get("push_to_client")
-            if _push and owner:
-                await _push(owner, {"t": "trigger", "event": "cv-changed", "detail": {"tags": ["tessa:tasks", "tessa:status"]}})
-        except Exception as e:
-            err = f"{type(e).__name__}: {e}"
-            me.note("branch_launch_failed", branch_rid=rid, slot=slot, error=err)
-            ex = getattr(av, "executive", None)
-            if ex and hasattr(ex, "on_run_failed"):
-                ex.on_run_failed(rid, label, f"Branch launch failed: {err}", user=owner, cid=cid)
+            await av.go(rid)
+            me.note("branch_spawned", branch_rid=rid, slot=slot, label=label, state=av.director.runs[rid].meta["state"])
+            if owner and (_push := (getattr(av, "env", None) or {}).get("push_to_client")): await _push(owner, {"t": "trigger", "event": "cv-changed", "detail": {"tags": ["tessa:tasks", "tessa:status"]}})
+        except Exception as e: _failed(e)
 
+    try: av._made(me, rid, plan, b_in, {"main": "main"}, priority=0, started_by=me.id, label=label, by=f"ai:{acct}", tool="ai_user_branch", branch_slot=slot)
+    except Exception as e:
+        _failed(e)
+        return rid
     _spawn_bg(_do_launch())
     return rid
 
 
 async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
     """Post-reply trigger dispatcher & self-branching launcher:
-    1. Parses inline triggers emitted by Slot 1 (`state`, bare `task`, `steer`, `stop`, `nudge`).
+    1. Parses inline triggers emitted by Slot 1 (`state`, `task`, `steer`, `stop`, `nudge`); a reply may hold several.
     2. On `<trigger:state>SCOPE</trigger:state>`: builds compact deterministic state block (<5 ms),
        runs ONE fast continuation on Slot 1 (<1 s warm KV read), and preserves the full `state_exchange`
        so Slot 1's KV tree stays byte-exact on future turns.
-    3. On `<trigger:task>` (bare or paired): forks Slot 2+ directly from the EXACT conversation tree
+    3. On each `<trigger:task>` (bare or paired): forks a Slot 2+ of its own directly from the EXACT conversation tree
        including Slot 1's triggering assistant message (cloned KV from Slot 1!).
     4. Returns `final_text` (clean for human/TTS), `model_raw_text` (exact raw text for model history),
        and `state_exchange` (exact multi-turn state continuation for model history)."""
@@ -495,21 +376,23 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
     raw_text = str(inputs.get("text") or "")
     owner = str(me.meta.get("owner") or "")
     cid = str(me.meta.get("notify_cid") or "")
-    acct = str(inputs.get("reach") or "tessa")
+    acct = str(inputs.get("reach") or PRIMARY)
 
     # Parse triggers strictly from THIS turn's newly generated raw_text (historical messages are NEVER re-triggered!)
     fired = []
     branch_rid = ""
     triggers = parse_triggers(raw_text)
+    if triggers and route.get("mode") == "bg_wake" and _by_itself(list(inputs.get("talk") or [])) >= int(inputs.get("follow_ups") if inputs.get("follow_ups") not in (None, "") else 3):
+        me.note("triggers_held", step=ctx.step["id"], triggers=[t["kind"] for t in triggers])
+        fired.append({"kind": "held back until you write"})
+        triggers = []
     fork_msgs = list(inputs.get("talk") or inputs.get("messages") or [])
     if raw_text.strip():
         fork_msgs.append({"role": "assistant", "content": raw_text})
 
     # 1. Non-blocking State-Block Trigger: builds compact state block in <5 ms and queues it visibly into chat (Slot 1 finishes immediately!)
-    st_trigs = [t for t in triggers if t["kind"] == "state"]
-    if st_trigs:
-        scope = st_trigs[0]["arg"] or "all"
-        t_sb0 = time.perf_counter()
+    if scopes := [t["arg"] or "all" for t in triggers if t["kind"] == "state"]:
+        scope, t_sb0 = ",".join(dict.fromkeys(scopes)), time.perf_counter()
         state_txt = build_state_block(av, owner, cid, acct, scope=scope, talk=inputs.get("talk") or [])
         sb_ms = round((time.perf_counter() - t_sb0) * 1000, 1)
         ex = getattr(av, "executive", None)
@@ -518,17 +401,14 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
         fired.append({"kind": "state", "scope": scope, "build_ms": sb_ms, "chars": len(state_txt)})
         me.note("trigger_state", step=ctx.step["id"], scope=scope, build_ms=sb_ms, chars=len(state_txt))
 
-    # 2. Non-blocking Action Triggers (max 1 trigger executed per Slot 1 turn; task -> independent Slot 2+ self-branch, steer, stop, nudge)
-    for tr in ([] if fired else triggers[:1]):
+    # 2. Steer, stop and nudge, in the order they were written, before anything new starts: "stop all" means what ran until now
+    for tr in triggers:
         k, arg, attrs = tr["kind"], tr["arg"], tr["attrs"]
-        if k == "task" and not branch_rid:
-            branch_rid = _launch_branch(av, me, inputs, fork_msgs, label_hint=arg or str(tp.get("last_user") or ""))
-            fired.append({"kind": "task", "rid": branch_rid, **({"note": arg[:80]} if arg else {})})
-        elif k == "steer":
+        if k == "steer":
             ex = getattr(av, "executive", None)
             target = attrs.get("target") or attrs.get("rid") or "latest"
             if target in ("", "latest", "active"):
-                act_rs = [r for r in sorted(av.director.runs.values(), key=lambda x: float(x.meta.get("created") or 0), reverse=True) if r.meta.get("state") in ("running", "stopping") and r.plan.get("id") in ("ai_user_branch", "tessa_branch") and (not cid or r.meta.get("notify_cid") == cid)]
+                act_rs = [r for r in sorted(av.director.runs.values(), key=lambda x: float(x.meta.get("created") or 0), reverse=True) if r.meta.get("state") in ("running", "stopping") and r.plan.get("id") == "ai_user_branch" and (not cid or r.meta.get("notify_cid") == cid)]
                 target = act_rs[0].id if act_rs else ""
             if ex and target and arg:
                 res_st = ex.act_steer(target, arg, mode="inject", where="Slot 1 trigger steer")
@@ -547,10 +427,22 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
                 ex.interject(owner, cid, arg or "[Slot 1 trigger nudge] Check active branches/tasks now.", active_rid=me.id, priority=2)
                 fired.append({"kind": "nudge", "ok": True})
 
-    # 3. Honor explicit one-shot override / legacy script / legacy model route if no trigger already launched a branch
-    if not branch_rid and (route.get("needs_task") or route.get("needs_reasoning")):
+    # 3. Tasks: one branch for each piece of work the reply named. Tags without a text of their own all mean the same thing, "what was just asked", and start one branch
+    parts = list(dict.fromkeys(t["arg"] for t in triggers if t["kind"] == "task"))
+    parts = [p for p in parts if p] or parts
+    most = int(inputs.get("most_tasks") or 4)
+    for p in parts[:most]:
+        rid = _launch_branch(av, me, inputs, fork_msgs, label_hint=p or str(tp.get("last_user") or ""), part=p, beside=[x for x in parts[:most] if x != p])
+        branch_rid = branch_rid or rid
+        fired.append({"kind": "task", "rid": rid, **({"note": p[:80]} if p else {})})
+    if parts[most:]:
+        me.note("triggers_left_out", step=ctx.step["id"], most=most, left_out=parts[most:])
+        if ex := getattr(av, "executive", None): ex.on_run_failed(me.id, "tasks over the limit", f"""One reply may start {most} tasks (most_tasks); not started: {"; ".join(parts[most:])}""", user=owner, cid=cid)
+
+    # 4. A branch the person asked for with this message, when no trigger started one already
+    if not branch_rid and route.get("needs_task"):
         branch_rid = _launch_branch(av, me, inputs, fork_msgs, label_hint=str(tp.get("last_user") or ""))
-        fired.append({"kind": "task", "source": route.get("mode", "pre"), "rid": branch_rid})
+        fired.append({"kind": "task", "source": route["mode"], "rid": branch_rid})
 
     # Keep triggers VISIBLE in chat (TTS strips them separately in media.py) so Stream 1 chat matches exact model history 1:1!
     final_text = raw_text.strip()
@@ -569,41 +461,11 @@ async def step_spawn_branch(config: dict, inputs: dict, ctx) -> dict:
 
 class BranchNotifyTools:
     """Exposes `notify_main` on Slot 2+ parallel branches even when `delegate` and `background` are closed in an identity's Reach (so `AgentTools` did not activate)."""
-    def __init__(self, cfg, ctx):
-        self.cfg, self.ctx = cfg, ctx
-
-    async def open(self) -> str:
-        return ""
-
-    async def tools(self) -> list:
-        if not self.ctx.run.meta.get("notify_cid"):
-            return []
-        from . import agent_loop as AL
-        return [AL._tool(
-            "notify_main",
-            "Send a live progress update or milestone notice back to the primary interaction stream (Slot 1) while you keep working.",
-            {
-                "message": AL._p("string", "concise status or milestone update for Slot 1"),
-                "urgent": AL._p("boolean", "true only if it should interrupt an active reply; default false"),
-            },
-            ["message"],
-        )]
-
-    async def call(self, name: str, a: dict):
-        if name != "notify_main":
-            return False, f"unknown tool {name!r}"
-        ex = getattr(self.ctx.director.aviary, "executive", None)
-        u, cid = self.ctx.run.meta.get("owner", ""), self.ctx.run.meta.get("notify_cid", "")
-        if ex and ex.wake_main_cb and u and cid:
-            lbl = self.ctx.run.meta.get("label") or self.ctx.run.id
-            await ex.wake_main_cb(u, cid, f"[Progress from {lbl}]: {a.get('message', '')}", "recovery" if a.get("urgent") else "status")
-            return True, '{"ok": true, "notified": true}'
-        return False, "primary stream notification callback is not connected"
-
-    async def close(self, status) -> dict:
-        return {}
-
-
+    def __init__(self, cfg, ctx): self.ctx = ctx
+    async def open(self) -> str: return ""
+    async def tools(self) -> list: return [agents.notify_tool()] if self.ctx.run.meta.get("notify_cid") else []
+    async def call(self, name: str, a: dict): return await agents.notify(self.ctx, a)
+    async def close(self, status) -> dict: return {}
 
 
 # --- Center Collab Temp Pool Toolset (for Slot 2+ branches & delegated sub-agents; never on Slot 0 Executive) ---
@@ -618,13 +480,18 @@ class TempPoolTools:
         self.root = (Path("./data/corvid/temp_pool") / Path(self.owner or "guest").name).resolve()
 
     def _safe(self, name: str) -> Path:
-        clean = Path(str(name or "").strip()).name
-        if not clean or clean in (".", ".."):
-            raise ValueError("give a file name inside the temp pool")
+        """A file of the pool by its name there, folders included ("drafts/plan.md"). A bare name that only one folder holds is found in it."""
+        clean = str(name or "").strip().replace("\\", "/").strip("/")
         p = (self.root / clean).resolve()
-        if p.parent != self.root:
-            raise ValueError("path outside temp pool")
-        return p
+        if not clean or self.root not in p.parents or any(x.startswith(".") for x in p.relative_to(self.root).parts): raise ValueError("give a file name inside the temp pool")
+        return same[0] if not p.exists() and "/" not in clean and len(same := [x for x in self._files() if x.name == clean]) == 1 else p
+
+    def _files(self) -> list:
+        """Every file of the pool, newest first, without hidden ones."""
+        return sorted((x for x in self.root.rglob("*") if x.is_file() and not any(q.startswith(".") for q in x.relative_to(self.root).parts)), key=lambda x: x.stat().st_mtime, reverse=True) if self.root.is_dir() else []
+
+    def _rel(self, p: Path) -> str: return p.relative_to(self.root).as_posix()
+    def _shown(self, *tags): _spawn_bg(self.ctx.director.aviary.env["push_to_client"](self.owner, {"t": "trigger", "event": "cv-changed", "detail": {"tags": list(tags or ("temp_pool",))}}))
 
     def _read_text(self, p: Path) -> str:
         bi = ((getattr(self.ctx.director.aviary, "env", None) or {}).get("tools") or {}).get("built_ins")
@@ -635,12 +502,8 @@ class TempPoolTools:
         except UnicodeDecodeError: return "[binary file - no plain text could be extracted]"
 
     async def open(self) -> str:
-        if not self.root.is_dir():
-            return ""
-        fs = sorted(x.name for x in self.root.iterdir() if x.is_file() and not x.name.startswith("."))
-        if not fs:
-            return ""
-        return f"""Center Temp Pool (staged in-process files): {", ".join(fs[:16])}. Use temp_pool_list, temp_pool_read, temp_pool_search, temp_pool_see (for images), or temp_pool_write."""
+        if not (fs := sorted(self._rel(x) for x in self._files())): return ""
+        return f"""Center Temp Pool (staged in-process files): {", ".join(fs[:16])}. Use temp_pool_list, temp_pool_read, temp_pool_search, temp_pool_see (for images), or temp_pool_write. Folders keep it sorted (a name may be "folder/file"): one folder per piece of work. What is finished and worth keeping goes to its lasting place with temp_pool_save."""
 
     async def tools(self) -> list:
         from . import agent_loop as AL
@@ -648,49 +511,79 @@ class TempPoolTools:
             AL._tool("temp_pool_list", "List all staged files in the user's Center Collab Temp Pool with sizes and token estimates.", {}, [], read_only=True),
             AL._tool("temp_pool_read", "Read extracted text of a file in the Center Collab Temp Pool (supports start/chars slicing for large files).", {"name": AL._p("string", "file name from temp_pool_list"), "start": AL._p("integer", "start character offset (default 0)"), "chars": AL._p("integer", "characters to read (default 12000)")}, ["name"], read_only=True),
             AL._tool("temp_pool_search", "Search lines in one or all text files in the Center Collab Temp Pool (case-insensitive).", {"query": AL._p("string", "text to find"), "name": AL._p("string", "optional file name (empty = search all temp pool files)")}, ["query"], read_only=True),
-            AL._tool("temp_pool_write", "Write or update an in-process working file/artifact in the Center Collab Temp Pool (immediately visible in Center Workspace).", {"name": AL._p("string", "file name, e.g. analysis.md"), "content": AL._p("string", "full text content")}, ["name", "content"]),
+            AL._tool("temp_pool_write", "Write or update an in-process working file/artifact in the Center Collab Temp Pool (immediately visible in Center Workspace).", {"name": AL._p("string", "file name, with its folder: e.g. garden plan/analysis.md"), "content": AL._p("string", "full text content")}, ["name", "content"]),
+            AL._tool("temp_pool_delete", "Delete a file of the Temp Pool for good. The pool is scratch space for both of you: delete what is finished with, and ask first about a file the person put there and did not mention.", {"name": AL._p("string", "file name from temp_pool_list")}, ["name"]),
+            AL._tool("temp_pool_move", "Sort the Temp Pool: move or rename one of its files inside the pool. A name that is taken is refused.", {"name": AL._p("string", "file name from temp_pool_list"), "to": AL._p("string", "its new name, with its folder: garden plan/analysis.md")}, ["name", "to"]),
+            AL._tool("temp_pool_save", "Put a finished file of the Temp Pool in its lasting place in a file space you were granted (mine: the person's own files). It waits there for the person's yes unless the space takes files directly; the pool keeps its copy until then.", {"name": AL._p("string", "file name from temp_pool_list"), "space": AL._p("string", "space id, e.g. mine or common"), "path": AL._p("string", "path in that space, with its folder")}, ["name", "space", "path"]),
             AL._tool("temp_pool_see", "Inspect an image file in the Center Collab Temp Pool using the vision (eyes) model.", {"name": AL._p("string", "image file name from temp_pool_list"), "question": AL._p("string", "what to inspect or read in the image")}, ["name"], read_only=True),
         ]
 
     async def call(self, name: str, a: dict):
         if name == "temp_pool_list":
-            if not self.root.is_dir(): return True, "[]"
             out = []
-            for f in sorted((x for x in self.root.iterdir() if x.is_file() and not x.name.startswith(".")), key=lambda x: x.stat().st_mtime, reverse=True):
+            for f in self._files():
                 st = f.stat()
                 is_img = f.suffix.lower() in _TPOOL_IMG_EXT
-                out.append({"name": f.name, "bytes": st.st_size, "kind": "image" if is_img else "text", "est_tokens": 0 if is_img else max(1, st.st_size // 4)})
+                out.append({"name": self._rel(f), "bytes": st.st_size, "kind": "image" if is_img else "text", "est_tokens": 0 if is_img else max(1, st.st_size // 4)})
             return True, json.dumps(out, ensure_ascii=False)
         if name == "temp_pool_read":
             p = self._safe(a.get("name"))
             if not p.is_file(): return False, f"no file {p.name!r} in temp pool"
-            if p.suffix.lower() in _TPOOL_IMG_EXT: return False, f"{p.name} is an image - call temp_pool_see(name={p.name!r}) instead"
+            if p.suffix.lower() in _TPOOL_IMG_EXT: return False, f"{p.name} is an image - call temp_pool_see(name={self._rel(p)!r}) instead"
             txt = self._read_text(p)
             st_i, ch_n = max(0, int(a.get("start") or 0)), max(1, int(a.get("chars") or 12000))
             return True, f"{txt[st_i:st_i + ch_n]}\n[{max(0, len(txt) - st_i - ch_n)} more chars after this; total {len(txt)} chars]"
         if name == "temp_pool_search":
             q = str(a.get("query") or "").strip().lower()
             if not q: return False, "query is empty"
-            if not self.root.is_dir(): return True, "(temp pool empty)"
-            targets = [self._safe(a["name"])] if a.get("name") else sorted(x for x in self.root.iterdir() if x.is_file() and not x.name.startswith(".") and x.suffix.lower() not in _TPOOL_IMG_EXT)
+            targets = [self._safe(a["name"])] if a.get("name") else [x for x in self._files() if x.suffix.lower() not in _TPOOL_IMG_EXT]
             hits = []
             for p in targets:
                 if not p.is_file(): continue
                 for ln_no, ln in enumerate(self._read_text(p).splitlines(), 1):
                     if q in ln.lower():
-                        hits.append(f"{p.name}:{ln_no}: {ln[:220]}")
+                        hits.append(f"{self._rel(p)}:{ln_no}: {ln[:220]}")
                         if len(hits) >= 60: break
                 if len(hits) >= 60: break
             return True, "\n".join(hits) or "(no matches)"
         if name == "temp_pool_write":
             p = self._safe(a.get("name"))
-            self.root.mkdir(parents=True, exist_ok=True)
+            p.parent.mkdir(parents=True, exist_ok=True)
             txt = str(a.get("content") or "")
             p.write_text(txt, encoding="utf-8")
-            _push = (getattr(self.ctx.director.aviary, "env", None) or {}).get("push_to_client")
-            if _push and self.owner:
-                _spawn_bg(_push(self.owner, {"t": "trigger", "event": "cv-changed", "detail": {"tags": ["temp_pool"]}}))
-            return True, json.dumps({"written": p.name, "chars": len(txt), "location": "center_temp_pool"})
+            self._shown()
+            return True, json.dumps({"written": self._rel(p), "chars": len(txt), "location": "center_temp_pool"})
+        if name == "temp_pool_delete":
+            p = self._safe(a.get("name"))
+            if not p.is_file(): return False, f"no file {p.name!r} in temp pool"
+            p.unlink()
+            self._shown()
+            return True, json.dumps({"deleted": str(a.get("name"))})
+        if name == "temp_pool_move":
+            p, to = self._safe(a.get("name")), (self.root / str(a.get("to") or "").strip("/ ")).resolve()
+            if not p.is_file(): return False, f"no file {a.get('name')!r} in temp pool"
+            if self.root not in to.parents or any(x.startswith(".") for x in to.relative_to(self.root).parts): return False, "give its new name inside the pool"
+            if to.exists(): return False, f"{self._rel(to)} exists already: choose another name, or delete it first if it is finished with"
+            to.parent.mkdir(parents=True, exist_ok=True)
+            p.rename(to)
+            if p.parent != self.root and not any(p.parent.iterdir()): p.parent.rmdir()
+            self._shown()
+            return True, json.dumps({"moved": self._rel(to)})
+        if name == "temp_pool_save":
+            p, sid, rel, av = self._safe(a.get("name")), str(a.get("space") or ""), str(a.get("path") or "").strip("/ "), self.ctx.director.aviary
+            granted = [str(x) for x in (self.cfg.get("files") if isinstance(self.cfg.get("files"), list) else [self.cfg.get("files")]) if x]
+            if not p.is_file(): return False, f"no file {a.get('name')!r} in temp pool"
+            if sid not in granted: return False, f"the space {sid!r} is not granted to this work (granted: {', '.join(granted) or 'none'})"
+            if not rel: return False, "give the path it is to have in that space"
+            fm, shadow = av.space(sid, self.owner)
+            data, to, who = p.read_bytes(), fm.resolve(rel), f"ai:{self.cfg.get('reach') or PRIMARY}"
+            if av.lib.get("space", sid).get("direct") and not to.exists():
+                fm.write_bytes(rel, data)
+                return True, json.dumps({"saved": rel, "space": sid})
+            try: shadow.stage(rel, data.decode("utf-8"), author=who)
+            except UnicodeDecodeError: shadow.stage_binary(rel, data, author=who)
+            self._shown("review", "approvals")
+            return True, json.dumps({"proposed": rel, "space": sid, "note": "it waits for the person's yes under Review; it is not saved yet"})
         if name == "temp_pool_see":
             p = self._safe(a.get("name"))
             if not p.is_file(): return False, f"no file {p.name!r} in temp pool"
@@ -727,7 +620,7 @@ class OfficeTools:
     def __init__(self, cfg, ctx):
         self.cfg, self.ctx = cfg, ctx
         self.owner = str(ctx.run.meta.get("owner") or "")
-        self.acct = str(cfg.get("reach") or cfg.get("space") or "tessa")
+        self.acct = str(cfg.get("reach") or cfg.get("space") or PRIMARY)
         self.author = f"ai:{self.acct}"
         self.allowed_spaces = list(cfg.get("files")) if isinstance(cfg.get("files"), list) else ([cfg["files"]] if isinstance(cfg.get("files"), str) and cfg["files"] else [])
 
@@ -739,9 +632,9 @@ class OfficeTools:
             raise ValueError("path is required")
         if loc in ("temp_pool", "temp", "pool"):
             root = (Path("./data/corvid/temp_pool") / Path(self.owner or "guest").name).resolve()
-            p = (root / Path(rel_s).name).resolve()
-            if p.parent != root: raise ValueError("path escapes temp_pool")
-            return p, None, p.name, "temp_pool"
+            p = (root / rel_s).resolve()
+            if root not in p.parents: raise ValueError("path escapes temp_pool")
+            return p, None, p.relative_to(root).as_posix(), "temp_pool"
         if loc in ("own_space", "own", "private"):
             root = (Path("./data/_users") / Path(self.acct).name).resolve()
             p = (root / rel_s).resolve()
@@ -953,7 +846,7 @@ class OrchestrationTools:
     def __init__(self, cfg, ctx):
         self.cfg, self.ctx = cfg, ctx
         self.owner = str(ctx.run.meta.get("owner") or "")
-        self.acct = str(cfg.get("reach") or cfg.get("space") or "tessa")
+        self.acct = str(cfg.get("reach") or cfg.get("space") or PRIMARY)
         self.cid = str(ctx.run.meta.get("notify_cid") or "")
         self.saved_pipelines = set()
 
@@ -980,7 +873,7 @@ class OrchestrationTools:
     async def open(self) -> str:
         return (
             "Autonomous Setup & Orchestration tools available: `list_resources` (discover exact `provider|model` IDs, nodes, RAM/slots, and `~pool|...` pools), "
-            "`list_library` / `get_library_item` (inspect pipelines, setups, skills, agent profiles), `save_pipeline` / `save_setup` (create or bind multi-role sDAG pipelines), "
+            "`list_library` / `get_library_item` (inspect pipelines, setups, skills, agent profiles), `save_pipeline` / `save_setup` (create or bind multi-role sDAG pipelines), `save_skill` (keep or improve standing instructions for a kind of work), "
             "and `run_pipeline` (launch any granted pipeline or setup with per-role model pins). Never ask the user for exact `node|model` strings or manual Lab setup when you can discover and configure them yourself."
         )
 
@@ -994,6 +887,7 @@ class OrchestrationTools:
         if self.cfg.get("background") or self.cfg.get("delegate") or self.cfg.get("tools"):
             out += [
                 AL._tool("save_pipeline", "Validate and save a custom or updated sDAG pipeline JSON in the library (versioned automatically; earlier versions kept in history). Use this to build or adapt multi-step/multi-agent pipelines (e.g. simulations, batch jobs).", {"id": AL._p("string", "slug id for the pipeline, e.g. world_sim_migration"), "pipeline_json": AL._p("string", "complete pipeline JSON object with name, roles, params, steps")}, ["id", "pipeline_json"]),
+                AL._tool("save_skill", "Write a skill: standing instructions kept in the library for a kind of work. One you wrote before (or a new one) is saved at once, with its earlier versions kept; a change to anyone else's skill is proposed and waits for a person.", {"id": AL._p("string", "slug id, e.g. portal_code_review"), "name": AL._p("string", "short human name"), "about": AL._p("string", "one line: when to use it"), "text": AL._p("string", "the skill's whole text (markdown)")}, ["id", "text"]),
                 AL._tool("save_setup", "Save a reusable named Setup binding a pipeline, default inputs, and per-role model pins (e.g. {\"dm\": \"n0|Qwen3.8-9B\", \"native\": \"n0|Qwen3.8-9B\", \"migrant\": \"n0|Qwen3.8-9B\"}).", {"id": AL._p("string", "slug id for the setup"), "name": AL._p("string", "human display name"), "pipeline": AL._p("string", "pipeline id"), "inputs_json": AL._p("string", "optional JSON object of default pipeline inputs"), "pins_json": AL._p("string", "optional JSON object mapping role -> 'provider|model' or '~pool|name'")}, ["id", "name", "pipeline"]),
                 AL._tool("run_pipeline", "Launch a granted pipeline or saved Setup with optional inputs and explicit per-role model pins (runs asynchronously in background by default so Slot 1 stays free; wakes Slot 1 on finish).", {"pipeline": AL._p("string", "pipeline id (or omit if naming setup)"), "setup": AL._p("string", "optional saved setup id whose pipeline/inputs/pins are used as defaults"), "inputs_json": AL._p("string", "optional JSON object of pipeline input values"), "pins_json": AL._p("string", "optional JSON object mapping role -> 'provider|model' or '~pool|name' (e.g. from list_resources)"), "background": AL._p("boolean", "default true (async non-blocking); false waits for completion"), "label": AL._p("string", "short label shown in task_status and runs")}, []),
             ]
@@ -1111,12 +1005,25 @@ class OrchestrationTools:
                 return False, "pipeline_json must be a JSON object with a non-empty 'steps' list"
             obj = {**obj, "id": pid}
             from . import plan as _P
-            expanded = _P.expand(obj, lambda x: lib.get("pipeline", x))
+            expanded = _P.expand(obj, resolve=lambda x: lib.get("pipeline", x))
             _P.check(expanded, av.types)
             lib.save("pipeline", obj, by=f"ai:{self.acct}")
             self.saved_pipelines.add(pid)
             self._push_ui(["library", "needs"])
             return True, json.dumps({"saved": "pipeline", "id": pid, "roles": list((obj.get("roles") or {}).keys()), "params": list((obj.get("params") or {}).keys())}, ensure_ascii=False)
+
+        if name == "save_skill":
+            kid, text = re.sub(r"[^A-Za-z0-9_-]", "_", str(a.get("id") or "").strip()), str(a.get("text") or "").strip()
+            if not kid or not text: return False, "id and text are required"
+            old = lib.get("skill", kid) if lib.has("skill", kid) else {}
+            obj = {**{k: v for k, v in old.items() if k not in ("modified", "by")}, "id": kid, "name": str(a.get("name") or old.get("name") or kid), "about": str(a.get("about") or old.get("about") or ""), "text": text}
+            if not old or old.get("by") == f"ai:{self.acct}":
+                lib.save("skill", obj, by=f"ai:{self.acct}")
+                self._push_ui(["library"])
+                return True, json.dumps({"saved": "skill", "id": kid})
+            av.space("skills")[1].stage(f"{kid}.json", json.dumps({**obj, "by": f"ai:{self.acct}"}, indent=1, ensure_ascii=False), author=f"ai:{self.acct}", tag=self.ctx.run.id)
+            self._push_ui(["approvals", "review"])
+            return True, json.dumps({"proposed": "skill", "id": kid, "waits_for": "a person, in Approvals"})
 
         if name == "save_setup":
             sid = re.sub(r"[^A-Za-z0-9_-]", "_", str(a.get("id") or "").strip())

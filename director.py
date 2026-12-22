@@ -8,19 +8,40 @@ from urllib.parse import quote, unquote
 from . import plan as P
 
 LIVE = ("running", "stopping")
+OVER = ("done", "failed", "stopped")
+AT_REST_S = 900   # how long a run that ended keeps its values in memory when all of them are in its folder
 
 class Run:
+    """data (what its steps have) and live (what they are making) are read from the folder when first asked for: past runs cost no memory and no time at the start."""
     def __init__(self, folder: Path):
         self.dir, self.id, self.plan, self.meta = folder, folder.name, json.loads((folder / "plan.json").read_text()), json.loads((folder / "run.json").read_text())
-        self.data, self.busy = {unquote(f.stem): json.loads(f.read_text()) for f in (folder / "kept").glob("*.json")}, {}
-        self.live = {unquote(f.stem): json.loads(f.read_text()) for f in (folder / "live").glob("*.json")}
-        self.watchers, self.state_listeners, self.rest = [], [], asyncio.Event()
+        self.busy = {}
+        self.watchers, self.state_listeners, self.rest, self.now = [], [], asyncio.Event(), {}   # now: step id -> what it is writing at the moment {"t", "kind", "n", "text": its last part}
         if self.meta["state"] not in LIVE: self.rest.set()
+
+    def __getattr__(self, name: str):
+        if name not in ("data", "live"): raise AttributeError(name)
+        got = self.__dict__[name] = {unquote(f.stem): json.loads(f.read_text()) for f in (self.dir / {"data": "kept", "live": "live"}[name]).glob("*.json")}
+        return got
+
+    def on_disk(self) -> set: return {unquote(f.stem) for f in (self.dir / "kept").glob("*.json")}
+    def have(self) -> set:
+        """The keys it has, without reading their values."""
+        return set(self.data) if "data" in self.__dict__ else self.on_disk()
+
+    def release(self):
+        """Lets go of the values in memory once the run has been at rest for a while; values that are only in memory stay."""
+        if "data" not in self.__dict__ or self.busy or self.meta["state"] in LIVE or time.time() - float(self.meta.get("ended") or self.meta.get("created") or 0) < AT_REST_S or set(self.data) - self.on_disk(): return
+        for name in ("data", "live"): self.__dict__.pop(name, None)
 
     def note(self, what: str, **more):
         with open(self.dir / "journal.jsonl", "a") as f: f.write(json.dumps({"t": round(time.time(), 3), "what": what, **more}, ensure_ascii=False) + "\n")
 
     def emit(self, step: dict, event: dict):
+        if (kind := event.get("type")) in ("text", "thinking"):
+            was = self.now.get(step["id"]) or {"t": time.time(), "n": 0, "text": ""}
+            self.now[step["id"]] = {"t": was["t"], "kind": kind, "n": was["n"] + 1, "text": (was["text"] + event["text"])[-6000:]}
+        elif kind in ("done", "error"): self.now.pop(step["id"], None)
         for fn in self.watchers: fn(step, event)
 
     def state(self, state: str, **more):
@@ -46,7 +67,7 @@ class Run:
         self.live[key] = value
 
     def view(self) -> dict:
-        have = set(self.data)
+        have = self.have()
         return {**self.meta, "id": self.id, "name": self.plan.get("name", ""), "done": [s["id"] for s in self.plan["steps"] if P.mark(s) in have], "busy": sorted(self.busy), "course": P.course(self.plan, have), "segments": P.segments(self.plan, have), "unreached": P.unreached(self.plan, have)}
 
 def _named(plan: dict, k: str) -> str: return f"""{(plan.get("params") or {}).get(k, {}).get("label") or k} ({k})"""
@@ -54,13 +75,14 @@ def _named(plan: dict, k: str) -> str: return f"""{(plan.get("params") or {}).ge
 class Director:
     def __init__(self, root: Path, types: dict, lane=None, caps: dict = None, on_restart: str = "ask", place=None, resolve=None):
         self.root, self.types, self.lane, self.caps, self.runs, self.held = Path(root), types, lane or (lambda run, step: None), caps or {}, {}, {}
-        self.place, self.placing, self.resolve, self.on_state = place, set(), resolve, []
+        self.place, self.placing, self.resolve, self.on_state, self.tasks = place, set(), resolve, [], set()
         self.on_restart = on_restart   # "ask" | "go" | "continue"
         self.root.mkdir(parents=True, exist_ok=True)
 
     # --- Runs ---
 
     def create(self, plan: dict, inputs: dict = None, owner: str = "", priority: int = 0, rid: str = "", overrides: dict = None) -> str:
+        for r in list(self.runs.values()): r.release()
         inputs = P.start_keys(plan, inputs)
         if miss := sorted(P.given(plan) - set(inputs)): raise ValueError(f"""this plan needs: {", ".join(_named(plan, k) for k in miss)} - set it where the run is started""")
         verbatim = {name: fn.verbatim for name, fn in self.types.items() if hasattr(fn, "verbatim")}
@@ -156,6 +178,12 @@ class Director:
         if self.runs[rid].meta["state"] in LIVE: raise ValueError(f"{rid} is under way: stop it first")
         for r in [r for r in self.runs if r == rid or r.startswith(rid + "~")]: shutil.rmtree(self.runs.pop(r).dir)
 
+    def ended_before(self, t: float) -> list:
+        """The runs that are over since before t, each with the runs its steps made. A run that waits for someone (held, interrupted, unplaced), or one of whose own is still at work, is not over."""
+        over = lambda r: r.meta["state"] in OVER and float(r.meta.get("ended") or r.meta.get("created") or 0) < t
+        live = {r.id.split("~")[0] for r in self.runs.values() if r.meta["state"] in LIVE}
+        return [r.id for r in self.runs.values() if "~" not in r.id and over(r) and r.id not in live]
+
     def decide(self, rid: str, step_id: str, again: bool = False, values: dict = None):
         run = self.runs[rid]
         step = next(s for s in run.plan["steps"] if s["id"] == step_id)
@@ -176,7 +204,8 @@ class Director:
         if self.place and (todo := P.roles_of(run.plan, step) - set(run.meta.setdefault("bound", {}))):
             if (run.id, step["id"]) not in self.placing:
                 self.placing.add((run.id, step["id"]))
-                asyncio.ensure_future(self._placed(run, step, todo))
+                self.tasks.add(t := asyncio.ensure_future(self._placed(run, step, todo)))   # held here: the event loop alone does not keep a task alive
+                t.add_done_callback(self.tasks.discard)
             return "placing"
         lane = self.lane(run, step)
         if lane and len(self.held.setdefault(lane, set())) >= self.caps.get(lane, 1): return "waiting"
@@ -227,6 +256,7 @@ class Director:
                 run.note("warm_skip", step=step["id"], why=f"{type(e).__name__}: {e}")
         if lane: self.held[lane].discard((run.id, step["id"]))
         del run.busy[step["id"]]
+        run.now.pop(step["id"], None)
         if out:
             if P.keeps(run.plan, step) and not warm: run.keep(out)
             run.data.update(out)

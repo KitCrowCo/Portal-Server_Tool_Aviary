@@ -64,6 +64,16 @@ def _self(cfg: dict) -> dict:
     acct = str(cfg.get("as") or "ai").partition(":")[2] or str(cfg.get("as") or "ai")
     return {"id": acct, "name": acct, "grants": {k: cfg[k] for k in GRANTS if cfg.get(k)}}
 
+def notify_tool() -> dict: return AL._tool("notify_main", "Put a progress update or milestone into the primary interaction stream (Slot 1) while you keep working.", {"message": AL._p("string", "concise status or milestone update"), "respond": AL._p("boolean", "true (default): the live conversation answers it now, for something the person should hear about. false: it is only written into the conversation, to be known when the next message comes - use this for routine progress"), "urgent": AL._p("boolean", "true only if it should interrupt an active reply; default false")}, ["message"])
+
+async def notify(ctx, a: dict) -> tuple:
+    """notify_main, for every toolset that serves it: the message goes into the stream this run was started from, with or without an answer to it there."""
+    ex, u, cid = ctx.director.aviary.executive, ctx.run.meta.get("owner", ""), ctx.run.meta.get("notify_cid", "")
+    if not (ex.wake_main_cb and u and cid): return False, "this run was not started from a live stream: there is nowhere to put the message"
+    respond = a.get("respond") is not False
+    await ex.wake_main_cb(u, cid, f"""[Progress from {ctx.run.meta.get("label") or ctx.run.id}]: {a["message"]}""", "recovery" if a.get("urgent") else "status" if respond else "note")
+    return True, json.dumps({"ok": True, "answered_live": respond})
+
 class AgentTools:
     """What the AI has (my_grants); delegate (sync or background=True) and background task control (start_task, task_status, stop_task, resume_task)."""
     def __init__(self, cfg, ctx): self.cfg, self.ctx, self.pr, self.given, self.binding = cfg, ctx, _self(cfg), 0, asyncio.Lock()
@@ -155,7 +165,7 @@ How changes work here: your own space is yours (write freely: notes, plans, what
                 AL._tool("resume_task", "Resume a stopped, interrupted, or failed background task or sub-agent from its kept state.", {"task": AL._p("string", "its id")}, ["task"]),
             ]
         if self.ctx.run.meta.get("notify_cid"):
-            out.append(AL._tool("notify_main", "Send a live progress update or milestone notice back to Tessa's primary interaction stream while you keep working (e.g. 'Finished step 1 of 3').", {"message": AL._p("string", "concise status or milestone update for the primary stream"), "urgent": AL._p("boolean", "true only if it should interrupt an active reply; default false")}, ["message"]))
+            out.append(notify_tool())
         return out
 
     def _delegate_files(self, asked):
@@ -167,12 +177,7 @@ How changes work here: your own space is yours (write freely: notes, plans, what
 
     async def call(self, name, a):
         if name == "notify_main":
-            ex = getattr(self.ctx.director.aviary, "executive", None)
-            u, cid = self.ctx.run.meta.get("owner", ""), self.ctx.run.meta.get("notify_cid", "")
-            if ex and ex.wake_main_cb and u and cid:
-                await ex.wake_main_cb(u, cid, f"""[Progress from {self.ctx.run.meta.get("label") or self.ctx.run.id}]: {a["message"]}""", "recovery" if a.get("urgent") else "status")
-                return True, json.dumps({"ok": True, "notified": True})
-            return False, "primary stream notification callback is not connected"
+            return await notify(self.ctx, a)
         if name == "my_grants": return True, json.dumps(self._have(), ensure_ascii=False)
         if name in ("start_task", "task_status", "stop_task", "resume_task"): return await self._background(name, a)
         d = self.cfg["delegate"]
@@ -218,7 +223,9 @@ How changes work here: your own space is yours (write freely: notes, plans, what
             if model_spec.startswith("~pool|"): model_pin = {"pool": model_spec.split("|", 1)[1]}
             elif model_spec.startswith("pool~"): model_pin = {"pool": model_spec[5:]}
             elif "|" in model_spec: prov, asset = model_spec.split("|", 1); model_pin = {"provider": prov, "asset": asset}
-            else: model_pin = {"asset": model_spec}
+            else: return False, f"""model {model_spec!r}: name it as "<provider>|<model>" or "~pool|<pool>" (list_resources lists both)"""
+            if (kind := "provider" if model_pin.get("provider") else "pool") and model_pin[kind] != "*" and not lib.has(kind, model_pin[kind]): return False, f"""there is no {"machine" if kind == "provider" else "pool"} {model_pin[kind]!r} (there are: {", ".join(x["id"] for x in lib.list(kind)) or "none"})"""
+            if model_pin.get("provider") and not self.ctx.director.aviary.access.allowed(lib, me.meta.get("owner") or "", model_pin["provider"], model_pin["asset"]): return False, f"{model_spec} is not open to {me.meta.get('owner') or 'this run'}"
         role = "helper" if not model_pin and a.get("helper") and "helper" in (me.plan.get("roles") or {}) else "main"
         if not model_pin:
             async with self.binding:
@@ -229,13 +236,11 @@ How changes work here: your own space is yours (write freely: notes, plans, what
         if bg:
             rid = f"""sub-{self.pr["id"]}-{int(time.time() * 1000) % 10**10}"""
             roles_map = {} if model_pin else {"main": role}
-            st = await self.ctx.director.aviary.beside(me, rid, plan, {}, roles_map, label=str(a.get("label") or a["task"][:60]), priority=prio)
-            if model_pin:
-                self.ctx.director.runs[rid].meta.setdefault("pins", {})["main"] = model_pin
+            st = await self.ctx.director.aviary.beside(me, rid, plan, {}, roles_map, label=str(a.get("label") or a["task"][:60]), priority=prio, pins={"main": model_pin} if model_pin else None)
             self.ctx.director.runs[rid].meta.update(by=self.cfg["as"], tool="delegate")
             return st not in ("failed", "unplaced"), json.dumps(self._task(self.ctx.director.runs[rid]), ensure_ascii=False, default=str)
         rid = f"{me.id}~{sid}~d{n}"
-        st = await self.ctx.director.lend(me, self.ctx.step, self.ctx.director.aviary.sub(me, rid, plan, {}, {} if model_pin else {"main": role}, priority=prio))
+        st = await self.ctx.director.lend(me, self.ctx.step, self.ctx.director.aviary.sub(me, rid, plan, {}, {} if model_pin else {"main": role}, priority=prio, pins={"main": model_pin} if model_pin else None))
         r = self.ctx.director.runs[rid]
         return st == "done", json.dumps({"status": r.data.get("status", st), "summary": r.data.get("summary") or r.meta.get("error", ""), "notes": r.data.get("notes", ""), "proposed": r.data.get("proposed"), "run": rid}, ensure_ascii=False, default=str)
 

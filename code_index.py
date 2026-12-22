@@ -131,7 +131,7 @@ class CodeIndex:
             base = Path(d).relative_to(self.root)
             dirs[:] = sorted(x for x in dirs if not self.skip(base / x))
             for f in sorted(files):
-                if Path(f).suffix.lower() in _LANG and not self.skip(base / f): yield (base / f).as_posix()
+                if Path(f).suffix.lower() in _LANG and not self.skip(base / f) and os.access(self.root / base / f, os.R_OK): yield (base / f).as_posix()   # a link to nowhere or a file this server may not read is left out, not the whole folder
     def update(self) -> dict:
         """Brings the index up to date with the folder: new and changed files parsed, removed ones dropped. -> counts and seconds."""
         t0, c, parsed = time.time(), self._conn(), 0

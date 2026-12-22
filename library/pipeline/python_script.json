@@ -1,7 +1,7 @@
 {
  "name": "Run a Python script",
  "group": "tools",
- "objective": "Runs the code given as a process of its own, with every right the portal has, and gives what its last printed line says. For work no step type covers yet.",
+ "objective": "Runs the code given as a process of its own, with every right the portal has, and gives everything it printed (printed) and what its last printed line says (value; a JSON object there gives its names). For work no step type covers yet.",
  "params": {
   "code": {
    "label": "Code",
@@ -23,11 +23,13 @@
     "arg"
    ],
    "gives": [
-    "value"
+    "value",
+    "printed"
    ],
    "config": {
     "from": "code",
-    "arg": "{arg}"
+    "arg": "{arg}",
+    "printed": "printed"
    }
   }
  ]

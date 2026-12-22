@@ -238,8 +238,8 @@ class Resources:
         src_url = f"""{su}/files/{quote(f["location"], safe="")}/{quote(f["path"], safe="/")}"""
         dst_url = f"""{du}/files/{quote(to["location"], safe="")}/{quote(to["path"], safe="/")}?overwrite=1"""
         t0, sent = time.perf_counter(), 0
-        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=15.0, read=600.0, write=600.0, pool=15.0), trust_env=False) as c_src, \
-                   httpx.AsyncClient(timeout=httpx.Timeout(connect=15.0, read=600.0, write=600.0, pool=15.0), trust_env=False) as c_dst:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=15.0, read=600.0, write=600.0, pool=15.0), trust_env=False, verify=providers.TLS) as c_src, \
+                   httpx.AsyncClient(timeout=httpx.Timeout(connect=15.0, read=600.0, write=600.0, pool=15.0), trust_env=False, verify=providers.TLS) as c_dst:
             async with c_src.stream("GET", src_url, headers=sh) as r_in:
                 if r_in.status_code != 200:
                     raise providers.ProviderError(f"""relay read failed on {src.get("name") or src["id"]} (HTTP {r_in.status_code})""")
@@ -517,7 +517,7 @@ class Resources:
         hdrs = {"Authorization": f"""Bearer {base_p["key"]}"""} if base_p.get("key") else {}
         rtts = []
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=1.2, read=3.0, write=3.0, pool=1.2), trust_env=False) as c:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=1.2, read=3.0, write=3.0, pool=1.2), trust_env=False, verify=providers.TLS) as c:
                 for _ in range(3):
                     t0 = time.perf_counter()
                     r = await c.get(url.rstrip("/") + "/health", headers=hdrs)
@@ -531,7 +531,7 @@ class Resources:
                 data = bytes(range(256)) * (mb * 4096)
                 rel = f"_characterize/route_{abs(hash(url)) % 100000}.bin"
                 t0 = time.perf_counter()
-                async with httpx.AsyncClient(timeout=httpx.Timeout(connect=1.5, read=30.0, write=30.0, pool=1.5), trust_env=False) as c:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(connect=1.5, read=30.0, write=30.0, pool=1.5), trust_env=False, verify=providers.TLS) as c:
                     rw = await c.put(f"{url.rstrip('/')}/files/vault/{rel}?overwrite=1", content=data, headers=hdrs)
                     up = mb / max(time.perf_counter() - t0, 1e-4) if rw.status_code == 200 else 0.0
                     t1 = time.perf_counter()

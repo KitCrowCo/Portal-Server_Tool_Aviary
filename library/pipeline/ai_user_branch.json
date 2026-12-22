@@ -2,6 +2,7 @@
  "name": "AI as User: Parallel Branch (task / tool / reasoning)",
  "group": "conversation",
  "objective": "Non-blocking parallel branch of a continuing AI-as-User entity spawned by the sDAG ingress node when a message requires a task/tool loop or deep reasoning. Runs with thinking enabled and full granted tools on a dedicated parallel slot (id_slot >= 2) while the primary interaction stream stays free.",
+ "on_restart": "continue",
  "roles": {
   "main": {
    "needs": [
@@ -42,7 +43,7 @@
   },
   "reach": {
    "label": "AI account reach",
-   "default": "tessa"
+   "default": ""
   },
   "rounds": {
    "label": "Max rounds",
@@ -92,6 +93,22 @@
    "type": "long",
    "default": "",
    "internal": true
+  },
+  "tools_at": {
+   "label": "Where a branch is told its tools",
+   "type": "choice",
+   "options": [
+    [
+     "system",
+     "at the top, natively (default): the whole conversation is read again at each branch's start"
+    ],
+    [
+     "tail",
+     "after the conversation, in writing: the branch starts from the live conversation's own context"
+    ]
+   ],
+   "default": "system",
+   "about": "A chat template puts native tools before everything else, so a branch cannot reuse what Slot 1 has read. Told at the end, it can: a branch starts in seconds instead of reading the conversation again. Try it with your model: some follow tools told late less reliably."
   }
  },
  "steps": [
@@ -152,7 +169,8 @@
     "kv_clone_from",
     "session",
     "kv_pool",
-    "branch_note"
+    "branch_note",
+    "tools_at"
    ],
    "gives": [
     "text",
@@ -188,7 +206,8 @@
     },
     "branch_notify": true,
     "branch_note": "{branch_note}",
-    "append_context": true
+    "append_context": true,
+    "tools_at": "{tools_at}"
    }
   }
  ]

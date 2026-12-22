@@ -44,7 +44,7 @@
    "label": "Entity architecture context block (editable/swappable)",
    "pick": "context",
    "default": "entity_architecture",
-   "hint": "Automatically explains Tessa's multi-stream sDAG setup; swap for a custom block or leave empty to omit."
+   "hint": "Automatically explains the AI's multi-stream sDAG setup; swap for a custom block or leave empty to omit."
   },
   "pictures": {
    "label": "Attached pictures",
@@ -54,7 +54,7 @@
   },
   "reach": {
    "label": "AI account reach (passed to task branches)",
-   "default": "tessa"
+   "default": ""
   },
   "num_ctx": {
    "label": "Context window (tokens)",
@@ -66,6 +66,20 @@
    "type": "integer",
    "default": 40,
    "advanced": true
+  },
+  "most_tasks": {
+   "label": "Tasks one reply may start",
+   "type": "integer",
+   "default": 4,
+   "advanced": true,
+   "hint": "Each runs on a slot of its own beside the conversation; with fewer free slots than tasks, the rest wait for one."
+  },
+  "follow_ups": {
+   "label": "Rounds it may go on by itself",
+   "type": "integer",
+   "default": 3,
+   "advanced": true,
+   "hint": "How many times in a row an answer to a report (a finished task, a state block) may start something new before a person writes again. 0: never."
   },
   "think": {
    "label": "Thinking (always off on primary stream; on in branches)",
@@ -190,38 +204,6 @@
    "default": null,
    "advanced": true
   },
-  "decision_method": {
-   "label": "Decision node method",
-   "pick_from": [
-    [
-     "triggers",
-     "Live Slot 1 trigger commands (default - 0ms ingress, instant state blocks)"
-    ],
-    [
-     "auto",
-     "Auto (uses Live Slot 1 trigger commands)"
-    ],
-    [
-     "script",
-     "Legacy fast regex script only"
-    ],
-    [
-     "model",
-     "Legacy external decision model (e.g. Kev-4B on N3)"
-    ],
-    [
-     "self",
-     "Legacy self-decide pre-pass (slower)"
-    ]
-   ],
-   "default": "triggers",
-   "hint": "Default 'triggers' lets Slot 1 decide directly via lightweight inline trigger tags (zero external router delay, instant <1s state blocks)."
-  },
-  "decision_model": {
-   "label": "Decision model (node|model)",
-   "default": "",
-   "hint": "Optional explicit decision model, e.g. Magpie-N3|Kev-9B-Q4_K_M (blank: uses judge binding if set)."
-  },
   "kv_pool": {
    "label": "Parallel slot KV allocation",
    "pick_from": [
@@ -246,10 +228,10 @@
    "hint": "With unified KV pool, lets Slot 2+ task branches use a larger context (e.g. 65536 or 90000) while Slot 1 chat stays at 32768."
   },
   "route_override": {
-   "label": "One-shot decision override",
+   "label": "Once, for this message",
    "default": "",
    "internal": true,
-   "hint": "Optional per-turn override ('task', 'reason', 'chat'); cleared automatically after send."
+   "hint": "task: a branch starts at once; chat: nothing starts. Cleared after sending."
   }
  },
  "steps": [
@@ -273,13 +255,15 @@
    "type": "expr",
    "needs": [
     "system",
-    "arch_text"
+    "arch_text",
+    "blocks",
+    "architecture_block"
    ],
    "gives": [
     "base_sys"
    ],
    "config": {
-    "expr": "'\\n\\n'.join(x for x in (str(system or ''), str(arch_text or '')) if x.strip())",
+    "expr": "'\\n\\n'.join(x for x in (str(system or ''), '' if any(b.get('id') == architecture_block for b in (blocks or [])) else str(arch_text or '')) if x.strip())",
     "give": "base_sys"
    }
   },
@@ -316,8 +300,7 @@
     "standing",
     "talk",
     "pictures",
-    "decision_method",
-    "decision_model"
+    "route_override"
    ],
    "gives": [
     "route",
@@ -327,9 +310,7 @@
     "seen_text",
     "task_payload"
    ],
-   "config": {
-    "use_model": true
-   }
+   "config": {}
   },
   {
    "id": "branch_launch",
@@ -349,7 +330,9 @@
     "kv_pool",
     "framed",
     "temperature",
-    "max_tokens"
+    "max_tokens",
+    "most_tasks",
+    "follow_ups"
    ],
    "gives": [
     "branch_rid",

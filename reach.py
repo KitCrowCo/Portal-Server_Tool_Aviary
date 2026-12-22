@@ -39,8 +39,7 @@ def save(aviary, account: str, rec: dict):
 def setting(rec: dict, cat: str) -> dict:
     base = {"how": rec.get("*") or CATEGORIES[cat]["default"]}
     own = rec.get(cat) or (rec.get("files") if cat in ("common", "shared") else None)
-    if cat == "tools" and own is None:
-        return {**base, "except": sorted(_DEFAULT_OFF_TOOLS)}
+    if cat == "tools" and own is None: return {**base, "except": sorted(_DEFAULT_OFF_TOOLS)}
     return {**base, **(own or {})}
 
 def masked(aviary, have: dict, mask: dict) -> dict:
@@ -59,9 +58,13 @@ def masked(aviary, have: dict, mask: dict) -> dict:
 def part_of(space: dict) -> str: return space.get("part") or ("portal" if str(space.get("root", "")).replace("\\", "/").lstrip("./").startswith("data/_") and not str(space.get("root", "")).replace("\\", "/").lstrip("./").startswith("data/_users") else "shared")
 
 _NON_AGENT_TOOLS = frozenset({"hear", "speak", "attend", "executive_tick"})
-_DEFAULT_OFF_TOOLS = frozenset({"web_search", "web_read", "web_research"})
+_DEFAULT_OFF_TOOLS = frozenset({"web_search", "web_read", "web_research", "python_script"})   # off until a person ticks them: they reach outside the portal, or run code with every right it has
 
 def items(aviary, cat: str) -> list:
+    """[(id, name, group)] of what a category holds."""
+    return aviary.lib.derived("space" if cat in ("common", "shared") else "pipeline", f"reach:{cat}", lambda: _items(aviary, cat))
+
+def _items(aviary, cat: str) -> list:
     lib = aviary.lib
     if cat in ("common", "shared"): return [(s["id"], s.get("name") or s["id"], "") for s in lib.list("space") if s["id"] != "agent_spaces" and part_of(s) == CATEGORIES[cat]["part"]]
     if cat == "tools": return [(p["id"], p.get("name") or p["id"], f"""{"yours" if lib.origin("pipeline", p["id"]) == "mine" else "common"} / {p.get("group") or "other"}""") for p in lib.list("pipeline") if "messages" not in (p.get("params") or {}) and p["id"] not in _NON_AGENT_TOOLS]

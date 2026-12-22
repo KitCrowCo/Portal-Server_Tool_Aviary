@@ -1,6 +1,8 @@
 {
  "name": "What runs may do",
- "about": "The owner's decisions on what a run may do beyond the default. Each key: nobody, admins, everyone, or a list of user names. python: code of the starter's own choosing (given when the run starts, or read from a file). python_fixed: code written into a pipeline, which only those who may change pipelines can change.",
+ "about": "The owner's decisions on what a run may do beyond the default. Each key: nobody, admins, everyone, or a list of user names. python: code of the starter's own choosing (given when the run starts, or read from a file). python_fixed: code written into a pipeline, which only those who may change pipelines can change. keep_runs_days: how long a run that is over keeps its folder; keep_figures_days: how long measurements and the executive's log are kept (0: for ever).",
  "python": "admins",
- "python_fixed": "everyone"
+ "python_fixed": "everyone",
+ "keep_runs_days": 14,
+ "keep_figures_days": 60
 }

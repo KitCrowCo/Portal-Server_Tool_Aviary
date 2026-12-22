@@ -1,0 +1,5 @@
+{
+ "name": "AI skills",
+ "about": "The library's skills as files, one per skill: where an AI's change to a skill it did not write waits for a person. A skill that came with the portal shows here once it has been changed.",
+ "root": "./data/_tools/aviary/library/skill"
+}

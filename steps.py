@@ -384,7 +384,7 @@ async def python(config: dict, inputs: dict, ctx) -> dict:
     """Runs Python code as a process of its own, with every right the portal itself has: files, network, other programs. Nothing here limits what the code does.
     Whether a run may do this at all is decided by the portal's owner (library object policy "aviary") and answered by whoever starts the run; this step only checks that the answer was yes (the run's "may"). Two decisions: "python_fixed" for code written into the pipeline itself ("script": only someone who may change the pipeline can change it), "python" for code of the starter's own choosing (given as an input, or read from a file).
     config: one of {"script": the code, written in the pipeline} | {"from": input name holding the code} | {"space", "path": a file in a space}; "arg": a template given as the one argument; "timeout_s" (600).
-    The step's inputs arrive as one JSON object on standard input. The last line it prints is its result: a JSON object gives those names, anything else is given as "value". It runs in the run's own scratch folder."""
+    The step's inputs arrive as one JSON object on standard input. The last line it prints is its result: a JSON object gives those names, anything else is given as "value". "printed": a name under which everything it printed is given as well (a very long output keeps its beginning and its end); a JSON result without a "value" is then given whole as "value". It runs in the run's own scratch folder."""
     need = "python_fixed" if config.get("script") else "python"
     if need not in ctx.run.meta.get("may", []): raise PermissionError(f"""this run may not run {"the Python code written into its pipeline" if need == "python_fixed" else "Python code of its starter's choosing"}. The portal's owner decides who may (policy "aviary", key "{need}"); it was started by {ctx.run.meta.get("owner") or "nobody"}""")
     code = config.get("script") or (inputs[config["from"]] if config.get("from") else ctx.director.aviary.space(config["space"], ctx.run.meta.get("owner", ""))[0].read(P.render(config["path"], inputs)))
@@ -397,11 +397,13 @@ async def python(config: dict, inputs: dict, ctx) -> dict:
         proc.kill()
         await proc.wait()
         raise
-    if proc.returncode: raise RuntimeError(f"""exit {proc.returncode}: {err.decode(errors="replace")[-1000:]}""")
-    last = (out.decode(errors="replace").strip().splitlines() or [""])[-1]
+    if proc.returncode: raise RuntimeError(f"""exit {proc.returncode}: {err.decode(errors="replace")[-3000:]}{" | printed before that: " + out.decode(errors="replace").strip()[-1500:] if out.strip() else ""}""")
+    said = out.decode(errors="replace").strip()
+    last = (said.splitlines() or [""])[-1]
     try: result = json.loads(last)
     except ValueError: result = last
-    return result if isinstance(result, dict) else {config.get("give", "value"): result}
+    if not config.get("printed"): return result if isinstance(result, dict) else {config.get("give", "value"): result}
+    return {"value": result, **(result if isinstance(result, dict) else {}), config["printed"]: said if len(said) <= 40000 else f"{said[:10000]}\n[... {len(said) - 40000} characters left out ...]\n{said[-30000:]}"}
 python.verbatim = ("script",)   # code is taken as written: its own braces are not placeholders
 
 # --- Files: read from a space, write into it only as a proposal its people accept or reject ---

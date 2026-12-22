@@ -8,6 +8,7 @@ CONNECT_S = 8.0   # allow busy CPU-bound edge nodes (e.g. RPi500 running a model
 class ProviderError(RuntimeError): pass
 class Unreachable(ProviderError): """Nothing answered at its address: off, asleep, or out of reach. Not a fault of the provider or of the request."""
 
+TLS = httpx.create_ssl_context()   # one for every client: reading the certificates takes longer than most requests, and holds everything else up meanwhile
 DOWN: dict = {}   # provider id -> (time, why, wait s): ones that did not answer; asked again only after wait, which doubles while it stays silent (DOWN_S up to DOWN_MAX_S), so an asleep or far-away machine does not slow every page and placement
 DOWN_S, DOWN_MAX_S = 10.0, 60.0
 READ_IDLE_S = 1800.0   # a translated server's longest silence during work, unless its provider ("read_timeout_s") or translator says otherwise
@@ -47,7 +48,7 @@ def _promote_route(pid: str, good_url: str):
 def _client(p: dict, read=60.0, write=60.0) -> httpx.AsyncClient:
     """A client for one provider: connecting may take CONNECT_S, the answer as long as the work needs (read None: no limit). One that did not connect is not tried again until its wait has passed (forget(p) to try now), except by a question asked in the background (TRY_ANYWAY); one that answers again is no longer marked down."""
     if (d := DOWN.get(p["id"])) and d[0] > time.monotonic() - d[2] and not TRY_ANYWAY.get(): raise Unreachable(d[1])
-    return httpx.AsyncClient(timeout=httpx.Timeout(connect=CONNECT_S, read=read, write=write, pool=CONNECT_S), trust_env=False)
+    return httpx.AsyncClient(timeout=httpx.Timeout(connect=CONNECT_S, read=read, write=write, pool=CONNECT_S), trust_env=False, verify=TLS)
 
 HEARD_S = 75.0   # a node says every 15 s that work is still going (a heartbeat, with its phase), however long the work is quiet - reading a long prompt, loading a model; nothing at all for this long means the connection is lost, never that the work is slow
 SLOW_S = 2.0   # a machine slower than this to answer a short question is named in the server log, so a slow page can be traced to the machine and the question
