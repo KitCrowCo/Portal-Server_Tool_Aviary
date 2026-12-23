@@ -1,0 +1,447 @@
+{
+  "name": "Make or edit an image (any model / studio)",
+  "group": "images",
+  "about": [
+    "prompt_text"
+  ],
+  "objective": "Model-agnostic image generation, multi-reference editing, masked inpainting, RGBA transparency, ControlNet pose locking, and layout control across sd_cpp (Qwen-Image-2.1, MOSS-Image, FLUX.3 Klein, Ideogram 4.6, Z-Image) or Flux2. Beginner-friendly Auto defaults with full advanced levers.",
+  "roles": {
+    "painter": {
+      "needs": [
+        "image_generate"
+      ],
+      "about": "Any image model and machine (sd_cpp or flux2_image)."
+    }
+  },
+  "params": {
+    "saved": {
+      "label": "Kept prompt",
+      "pick": "image_prompt",
+      "default": "",
+      "hint": "Optional kept prompt from Sunbird."
+    },
+    "prompt": {
+      "label": "Prompt (natural prose or tags)",
+      "type": "long",
+      "default": "",
+      "hint": "Long multi-paragraph prose supported on MOSS-Image (up to 4K tokens), Qwen-Image-2.1, Ideogram 4.6, and FLUX.3 Klein."
+    },
+    "negative_prompt": {
+      "label": "What to avoid (negative prompt)",
+      "type": "long",
+      "default": "",
+      "hint": "Used by CFG base models (Qwen-Image-2.1 Base, MOSS-Image, FLUX.3 Klein Base, Z-Image Base). Ignored when guidance is 1.0."
+    },
+    "rgba": {
+      "label": "Transparent background (RGBA PNG)",
+      "type": "boolean",
+      "default": false,
+      "hint": "Supported natively by Qwen-Image-2.1 (Base & Turbo) for icons, props, and layered sprites."
+    },
+    "start_image": {
+      "label": "Start image (optional: img2img / inpaint)",
+      "type": "items",
+      "space_from": "from_space",
+      "default": []
+    },
+    "mask": {
+      "label": "Area to repaint (optional mask)",
+      "type": "mask",
+      "over": "start_image",
+      "default": ""
+    },
+    "references": {
+      "label": "Reference images (characters, props, style)",
+      "type": "items",
+      "space_from": "from_space",
+      "default": [],
+      "hint": "Qwen-Image-2.1 and FLUX.3 Klein read up to 10 references in order."
+    },
+    "control_image": {
+      "label": "Pose / depth guide image (optional ControlNet)",
+      "type": "items",
+      "space_from": "from_space",
+      "default": [],
+      "hint": "Used by Z-Image + ControlNet Union 2.1 for strict skeleton/depth locking."
+    },
+    "control_strength": {
+      "label": "Pose / depth guide strength",
+      "type": "number",
+      "default": 0.8
+    },
+    "strength": {
+      "label": "How far from start image (0 to 1)",
+      "type": "number",
+      "default": 0.75
+    },
+    "width": {
+      "label": "Width (empty/0: model or input default)",
+      "type": "integer",
+      "default": 0
+    },
+    "height": {
+      "label": "Height (empty/0: model or input default)",
+      "type": "integer",
+      "default": 0
+    },
+    "steps": {
+      "label": "Steps (0: model profile default)",
+      "type": "integer",
+      "default": 0,
+      "hint": "0 uses the model's recommended default (e.g. 40 for Qwen 2.1 Base / MOSS SFT, 50 for FLUX.3 Base, 8 for Turbo, 12 for Ideogram 4.6)."
+    },
+    "guidance": {
+      "label": "Guidance / CFG (empty: model default)",
+      "type": "number",
+      "default": null,
+      "hint": "Leave empty for Auto (e.g. 4.0 on Base, 3.0 on MOSS, 1.0 on Turbo/Ideogram)."
+    },
+    "sampler": {
+      "label": "Sampler (empty: model default)",
+      "default": ""
+    },
+    "scheduler": {
+      "label": "Scheduler (empty: model default)",
+      "default": ""
+    },
+    "sigmas": {
+      "label": "Sigma schedule (empty: model default)",
+      "default": ""
+    },
+    "shift": {
+      "label": "Flow shift (empty: model default)",
+      "type": "number",
+      "default": null
+    },
+    "seed": {
+      "label": "Seed (-1: new each time)",
+      "type": "integer",
+      "default": -1
+    },
+    "loras": {
+      "label": "LoRAs and strengths",
+      "pick_assets": "image_lora",
+      "strengths": true,
+      "default": {},
+      "hint": "Choose LoRAs matching the selected model family; 0 leaves a LoRA out."
+    },
+    "layout_json": {
+      "label": "Layout boxes / JSON (optional)",
+      "type": "long",
+      "default": "",
+      "hint": "Optional MOSS-Image pixel JSON layout or FLUX.3 Klein 0-1000 bounding boxes."
+    },
+    "offload": {
+      "label": "Memory saving",
+      "pick_from": [
+        [
+          "",
+          "Auto (node default)"
+        ],
+        [
+          "none",
+          "none (fastest, most memory)"
+        ],
+        [
+          "clip_cpu",
+          "text encoder on CPU (recommended for 16-32 GB APU)"
+        ],
+        [
+          "vae_cpu",
+          "decoder on CPU"
+        ],
+        [
+          "sequential",
+          "offload to CPU (lowest GPU RAM)"
+        ]
+      ],
+      "default": ""
+    },
+    "vae_tiling": {
+      "label": "Decode in tiles",
+      "type": "boolean",
+      "default": true
+    },
+    "from_space": {
+      "label": "Picked from",
+      "pick": "space",
+      "default": "media"
+    },
+    "space": {
+      "label": "Kept in",
+      "pick": "space",
+      "default": "media"
+    },
+    "folder": {
+      "label": "Folder there",
+      "default": "images"
+    }
+  },
+  "steps": [
+    {
+      "id": "prep",
+      "type": "sub",
+      "pipeline": "image_prepare_prompt_agnostic",
+      "needs": [
+        "saved",
+        "prompt"
+      ],
+      "gives": [
+        "prompt_text",
+        "embed",
+        "carried"
+      ],
+      "in": {
+        "saved": "saved",
+        "prompt": "prompt"
+      },
+      "out": {
+        "prompt_text": "prompt_text",
+        "embed": "embed",
+        "carried": "carried"
+      }
+    },
+    {
+      "id": "read_start",
+      "type": "file_list",
+      "needs": [
+        "start_image",
+        "from_space"
+      ],
+      "gives": [
+        "start_files"
+      ],
+      "config": {
+        "space": "{from_space}",
+        "paths": "{start_image}",
+        "extensions": [
+          ".png",
+          ".jpg",
+          ".jpeg",
+          ".webp"
+        ],
+        "give": "start_files"
+      }
+    },
+    {
+      "id": "start_b64",
+      "type": "file_read",
+      "needs": [
+        "start_files",
+        "from_space"
+      ],
+      "gives": [
+        "init_b64"
+      ],
+      "config": {
+        "space": "{from_space}",
+        "path": "{start_files[0]}",
+        "base64": true,
+        "optional": true,
+        "give": "init_b64"
+      }
+    },
+    {
+      "id": "read_refs",
+      "type": "file_list",
+      "needs": [
+        "references",
+        "from_space"
+      ],
+      "gives": [
+        "ref_files"
+      ],
+      "config": {
+        "space": "{from_space}",
+        "paths": "{references}",
+        "extensions": [
+          ".png",
+          ".jpg",
+          ".jpeg",
+          ".webp"
+        ],
+        "give": "ref_files"
+      }
+    },
+    {
+      "id": "refs_b64",
+      "type": "file_read_many",
+      "needs": [
+        "ref_files",
+        "from_space"
+      ],
+      "gives": [
+        "ref_b64s"
+      ],
+      "config": {
+        "space": "{from_space}",
+        "paths": "{ref_files}",
+        "base64": true,
+        "data_uri": true,
+        "optional": true,
+        "give": "ref_b64s"
+      }
+    },
+    {
+      "id": "read_ctrl",
+      "type": "file_list",
+      "needs": [
+        "control_image",
+        "from_space"
+      ],
+      "gives": [
+        "ctrl_files"
+      ],
+      "config": {
+        "space": "{from_space}",
+        "paths": "{control_image}",
+        "extensions": [
+          ".png",
+          ".jpg",
+          ".jpeg",
+          ".webp"
+        ],
+        "give": "ctrl_files"
+      }
+    },
+    {
+      "id": "ctrl_b64",
+      "type": "file_read",
+      "needs": [
+        "ctrl_files",
+        "from_space"
+      ],
+      "gives": [
+        "control_b64"
+      ],
+      "config": {
+        "space": "{from_space}",
+        "path": "{ctrl_files[0]}",
+        "base64": true,
+        "optional": true,
+        "give": "control_b64"
+      }
+    },
+    {
+      "id": "pack_args",
+      "type": "expr",
+      "needs": [
+        "loras",
+        "init_b64",
+        "control_b64",
+        "steps",
+        "offload",
+        "sampler",
+        "scheduler",
+        "sigmas"
+      ],
+      "gives": [
+        "lora_list",
+        "init_uri",
+        "ctrl_uri",
+        "steps_val",
+        "offload_val",
+        "sampler_val",
+        "scheduler_val",
+        "sigmas_val"
+      ],
+      "config": {
+        "expr": "{'lora_list': ([{'path': n, 'scale': float(s)} for n, s in loras.items() if s and float(s)] if isinstance(loras, dict) else [{'path': n, 'scale': 1.0} for n in loras or []]), 'init_uri': ('data:image/png;base64,' + init_b64 if init_b64 else None), 'ctrl_uri': ('data:image/png;base64,' + control_b64 if control_b64 else None), 'steps_val': (int(steps) if steps and int(steps) > 0 else None), 'offload_val': (offload if offload else None), 'sampler_val': (sampler if sampler else None), 'scheduler_val': (scheduler if scheduler else None), 'sigmas_val': (sigmas if sigmas else None)}",
+        "give": [
+          "lora_list",
+          "init_uri",
+          "ctrl_uri",
+          "steps_val",
+          "offload_val",
+          "sampler_val",
+          "scheduler_val",
+          "sigmas_val"
+        ]
+      }
+    },
+    {
+      "id": "paint",
+      "type": "capability",
+      "once": true,
+      "needs": [
+        "prompt_text",
+        "negative_prompt",
+        "rgba",
+        "init_uri",
+        "mask",
+        "ref_b64s",
+        "ctrl_uri",
+        "control_strength",
+        "strength",
+        "width",
+        "height",
+        "steps_val",
+        "guidance",
+        "sampler_val",
+        "scheduler_val",
+        "sigmas_val",
+        "shift",
+        "seed",
+        "lora_list",
+        "layout_json",
+        "offload_val",
+        "vae_tiling"
+      ],
+      "gives": [
+        "file_name"
+      ],
+      "config": {
+        "role": "painter",
+        "capability": "image_generate",
+        "detached": true,
+        "body": {
+          "prompt": "{prompt_text}",
+          "negative_prompt": "{negative_prompt}",
+          "rgba": "{rgba}",
+          "image": "{init_uri}",
+          "mask_image": "{mask}",
+          "reference_images": "{ref_b64s}",
+          "control_image": "{ctrl_uri}",
+          "control_strength": "{control_strength}",
+          "strength": "{strength}",
+          "width": "{width}",
+          "height": "{height}",
+          "steps": "{steps_val}",
+          "guidance_scale": "{guidance}",
+          "sampler": "{sampler_val}",
+          "scheduler": "{scheduler_val}",
+          "sigmas": "{sigmas_val}",
+          "shift": "{shift}",
+          "seed": "{seed}",
+          "loras": "{lora_list}",
+          "layout_json": "{layout_json}",
+          "offload_mode": "{offload_val}",
+          "vae_tiling": "{vae_tiling}"
+        },
+        "give": {
+          "file_name": "result.file_name"
+        }
+      }
+    },
+    {
+      "id": "bring",
+      "type": "fetch",
+      "needs": [
+        "file_name",
+        "space",
+        "folder"
+      ],
+      "gives": [
+        "image"
+      ],
+      "config": {
+        "role": "painter",
+        "location": "outputs",
+        "path": "{file_name}",
+        "space": "{space}",
+        "into": "{folder}",
+        "give": "image"
+      }
+    }
+  ]
+}

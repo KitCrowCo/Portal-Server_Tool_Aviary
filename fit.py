@@ -371,10 +371,13 @@ def solve(m: dict, ns: dict, capability: str = "chat", want: dict = None) -> dic
             if not sol.get("fits_cap", True) and not alone and ns["free_if_alone_gb"] > target_cap:
                 sol = _solve_vram_ram_split(m, ns, want, ns["free_if_alone_gb"])
     else:
-        need = round(max(0.5, m["size_gb"] * 1.2), 2)
+        fx = m.get("facts") or {}
+        need = round(float(fx.get("fit_ram_gb") or max(0.5, m["size_gb"] * 1.2)), 2)
+        stack_gb = float(fx.get("total_stack_gb") or 0.0)
+        parts = {"model + companion stack": round(stack_gb, 2), "runtime overhead": round(max(0.0, need - stack_gb), 2)} if stack_gb > 0 else {"model & runtime": need}
         sol = {
             "strategy": "non_llm", "fits_cap": need <= ns["free_if_alone_gb"], "need_gb": need, "gpu_gb": 0.0,
-            "ctx_each": 0, "slots": 1, "ngl": 0, "kv": "", "parts": {"model & runtime": need}, "choices": [],
+            "ctx_each": 0, "slots": 1, "ngl": 0, "kv": "", "parts": parts, "choices": [],
             "loads_as": f"resident (~{need:.1f} GB)", "override": {"portal_plan": True, "strategy": "non_llm"},
         }
 

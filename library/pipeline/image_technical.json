@@ -1,0 +1,318 @@
+{
+  "name": "Make a technical diagram or labeled figure",
+  "group": "images",
+  "about": [
+    "prompt_text"
+  ],
+  "objective": "Clean technical illustrations, schematics, cutaways, maps, and labeled typography graphics (recommended role pin: Ideogram 4.6 Dev via sd_cpp). Supports optional reference diagrams and masked multi-turn edits.",
+  "roles": {
+    "encoder": {
+      "needs": [
+        "text_encode"
+      ],
+      "about": "only placed if pinned to Flux2 PyTorch"
+    },
+    "painter": {
+      "needs": [
+        "image_generate"
+      ],
+      "about": "recommended: Ideogram 4.6 Dev on sd_cpp (shares Qwen3-VL-8B with Qwen-Image-2.1)"
+    }
+  },
+  "params": {
+    "saved": {
+      "label": "Kept prompt",
+      "pick": "image_prompt",
+      "default": ""
+    },
+    "prompt": {
+      "label": "Diagram & exact label text",
+      "type": "long",
+      "default": "",
+      "hint": "Put exact text labels in quotes, e.g. label the valve 'PRESSURE RELIEF'."
+    },
+    "start_image": {
+      "label": "Existing diagram to edit (optional)",
+      "type": "items",
+      "space_from": "from_space",
+      "default": []
+    },
+    "mask": {
+      "label": "Area to edit (optional mask)",
+      "type": "mask",
+      "over": "start_image",
+      "default": ""
+    },
+    "references": {
+      "label": "Reference diagrams / style sheets (optional)",
+      "type": "items",
+      "space_from": "from_space",
+      "default": []
+    },
+    "strength": {
+      "label": "Edit strength when changing an existing diagram (0 to 1)",
+      "type": "number",
+      "default": 0.75
+    },
+    "width": {
+      "label": "Width (0: model default)",
+      "type": "integer",
+      "default": 1280
+    },
+    "height": {
+      "label": "Height (0: model default)",
+      "type": "integer",
+      "default": 960
+    },
+    "steps": {
+      "label": "Steps (0: Auto, 12 on Ideogram 4.6)",
+      "type": "integer",
+      "default": 0
+    },
+    "guidance": {
+      "label": "Guidance / CFG (empty: Auto)",
+      "type": "number",
+      "default": null
+    },
+    "seed": {
+      "label": "Seed (-1: new each time)",
+      "type": "integer",
+      "default": -1
+    },
+    "offload": {
+      "label": "Memory saving",
+      "pick_from": [
+        [
+          "",
+          "Auto (node default)"
+        ],
+        [
+          "clip_cpu",
+          "text encoder on CPU"
+        ],
+        [
+          "none",
+          "none"
+        ],
+        [
+          "vae_cpu",
+          "decoder on CPU"
+        ],
+        [
+          "sequential",
+          "offload to CPU"
+        ]
+      ],
+      "default": ""
+    },
+    "vae_tiling": {
+      "label": "Decode in tiles",
+      "type": "boolean",
+      "default": true
+    },
+    "from_space": {
+      "label": "Picked from",
+      "pick": "space",
+      "default": "media"
+    },
+    "space": {
+      "label": "Kept in",
+      "pick": "space",
+      "default": "media"
+    },
+    "folder": {
+      "label": "Folder there",
+      "default": "technical"
+    },
+    "max_len": {
+      "label": "Prompt tokens kept",
+      "type": "integer",
+      "default": 2048
+    },
+    "truncate": {
+      "label": "Cut a longer prompt",
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "steps": [
+    {
+      "id": "prep",
+      "type": "sub",
+      "pipeline": "image_prepare_prompt",
+      "needs": [
+        "saved",
+        "prompt",
+        "max_len",
+        "truncate"
+      ],
+      "gives": [
+        "prompt_text",
+        "embed",
+        "carried",
+        "native_encode"
+      ],
+      "in": {
+        "saved": "saved",
+        "prompt": "prompt",
+        "max_len": "max_len",
+        "truncate": "truncate"
+      },
+      "out": {
+        "prompt_text": "prompt_text",
+        "embed": "embed",
+        "carried": "carried",
+        "native_encode": "native_encode"
+      },
+      "roles": {
+        "encoder": "encoder",
+        "painter": "painter"
+      }
+    },
+    {
+      "id": "init_u",
+      "type": "file_uri",
+      "needs": [
+        "start_image",
+        "from_space"
+      ],
+      "gives": [
+        "init_uri"
+      ],
+      "config": {
+        "space": "{from_space}",
+        "paths": "{start_image}",
+        "give": "init_uri"
+      }
+    },
+    {
+      "id": "refs_u",
+      "type": "file_uris",
+      "needs": [
+        "references",
+        "from_space"
+      ],
+      "gives": [
+        "ref_uris"
+      ],
+      "config": {
+        "space": "{from_space}",
+        "paths": "{references}",
+        "limit": 8,
+        "give": "ref_uris"
+      }
+    },
+    {
+      "id": "steps_v",
+      "type": "expr",
+      "needs": [
+        "steps",
+        "native_encode"
+      ],
+      "gives": [
+        "steps_send"
+      ],
+      "config": {
+        "expr": "int(steps) if steps and int(steps) > 0 else (None if native_encode else 4)",
+        "give": "steps_send"
+      }
+    },
+    {
+      "id": "cfg_v",
+      "type": "expr",
+      "needs": [
+        "guidance",
+        "native_encode"
+      ],
+      "gives": [
+        "cfg_send"
+      ],
+      "config": {
+        "expr": "float(guidance) if guidance is not None else (None if native_encode else 1.0)",
+        "give": "cfg_send"
+      }
+    },
+    {
+      "id": "off_v",
+      "type": "expr",
+      "needs": [
+        "offload",
+        "native_encode"
+      ],
+      "gives": [
+        "offload_send"
+      ],
+      "config": {
+        "expr": "(offload or None) if native_encode else (offload if offload in ('none', 'vae_cpu', 'sequential') else 'none')",
+        "give": "offload_send"
+      }
+    },
+    {
+      "id": "paint",
+      "type": "capability",
+      "once": true,
+      "needs": [
+        "embed",
+        "prompt_text",
+        "init_uri",
+        "mask",
+        "ref_uris",
+        "strength",
+        "width",
+        "height",
+        "steps_send",
+        "cfg_send",
+        "seed",
+        "carried",
+        "offload_send",
+        "vae_tiling"
+      ],
+      "gives": [
+        "file_name"
+      ],
+      "config": {
+        "role": "painter",
+        "capability": "image_generate",
+        "detached": true,
+        "body": {
+          "prompt": "{prompt_text}",
+          "embed_job_id": "{embed}",
+          "image": "{init_uri}",
+          "mask_image": "{mask}",
+          "reference_images": "{ref_uris}",
+          "strength": "{strength}",
+          "width": "{width}",
+          "height": "{height}",
+          "steps": "{steps_send}",
+          "guidance_scale": "{cfg_send}",
+          "seed": "{seed}",
+          "offload_mode": "{offload_send}",
+          "vae_tiling": "{vae_tiling}"
+        },
+        "give": {
+          "file_name": "result.file_name"
+        }
+      }
+    },
+    {
+      "id": "bring",
+      "type": "fetch",
+      "needs": [
+        "file_name",
+        "space",
+        "folder"
+      ],
+      "gives": [
+        "image"
+      ],
+      "config": {
+        "role": "painter",
+        "location": "outputs",
+        "path": "{file_name}",
+        "space": "{space}",
+        "into": "{folder}",
+        "give": "image"
+      }
+    }
+  ]
+}

@@ -1,256 +1,319 @@
 {
- "name": "Prepare and encode an image prompt",
- "group": "images",
- "objective": "Shared sDAG sub-pipeline: combines a kept prompt and extra text, reuses a kept encoding when available or encodes on the encoder role, notes the encoding on the kept prompt, and carries the vault job to the painter machine.",
- "roles": {
-  "encoder": {
-   "needs": [
-    "text_encode"
-   ],
-   "about": "the encoder model and machine - only placed when no kept encoding matches"
-  },
-  "painter": {
-   "needs": [
-    "image_generate"
-   ],
-   "about": "the painting machine receiving the carried vault encoding"
-  }
- },
- "params": {
-  "saved": {
-   "label": "Kept prompt",
-   "pick": "image_prompt",
-   "default": ""
-  },
-  "prompt": {
-   "label": "Additional prompt text",
-   "type": "long",
-   "default": ""
-  },
-  "prefix": {
-   "label": "Optional prefix put before prompt",
-   "type": "long",
-   "default": ""
-  },
-  "max_len": {
-   "label": "Prompt tokens kept",
-   "type": "integer",
-   "default": 512
-  },
-  "truncate": {
-   "label": "Cut a longer prompt",
-   "type": "boolean",
-   "default": true
-  }
- },
- "steps": [
-  {
-   "id": "words",
-   "type": "texts",
-   "needs": [
-    "saved",
-    "prompt"
-   ],
-   "gives": [
-    "prompt_base"
-   ],
-   "config": {
-    "kind": "image_prompt",
-    "ids": "{saved}",
-    "after": "{prompt}",
-    "join": "\n",
-    "give": "prompt_base"
-   }
-  },
-  {
-   "id": "prefixed",
-   "type": "expr",
-   "needs": [
-    "prompt_base",
-    "prefix"
-   ],
-   "gives": [
-    "prompt_text"
-   ],
-   "config": {
-    "expr": "(str(prefix or '') + '\\n' + str(prompt_base or '')).strip() if str(prefix or '').strip() else prompt_base",
-    "give": "prompt_text"
-   }
-  },
-  {
-   "id": "kept",
-   "type": "kept_encoding",
-   "needs": [
-    "saved",
-    "prompt_text",
-    "max_len"
-   ],
-   "gives": [
-    "kept_embed",
-    "kept_at"
-   ],
-   "config": {
-    "kind": "image_prompt",
-    "id": "{saved}",
-    "text": "{prompt_text}",
-    "max_len": "{max_len}",
-    "give": {
-     "kept_embed": "embed",
-     "kept_at": "at"
-    }
-   }
-  },
-  {
-   "id": "choose",
-   "type": "expr",
-   "needs": [
-    "kept_embed"
-   ],
-   "gives": [
-    "go_kept",
-    "go_new"
-   ],
-   "config": {
-    "expr": "'kept' if kept_embed else 'new'",
-    "routes": {
-     "kept": "go_kept",
-     "new": "go_new"
-    }
-   }
-  },
-  {
-   "id": "use",
-   "type": "expr",
-   "needs": [
-    "go_kept",
-    "kept_embed"
-   ],
-   "gives": [
-    "embed"
-   ],
-   "config": {
-    "expr": "kept_embed",
-    "give": "embed"
-   }
-  },
-  {
-   "id": "use_at",
-   "type": "expr",
-   "needs": [
-    "go_kept",
-    "kept_at"
-   ],
-   "gives": [
-    "embed_at"
-   ],
-   "config": {
-    "expr": "kept_at",
-    "give": "embed_at"
-   }
-  },
-  {
-   "id": "encode",
-   "type": "capability",
-   "needs": [
-    "go_new",
-    "prompt_text",
-    "max_len",
-    "truncate"
-   ],
-   "gives": [
-    "embed",
-    "encoded",
-    "embed_at",
-    "encoder"
-   ],
-   "config": {
-    "role": "encoder",
-    "capability": "text_encode",
-    "body": {
-     "prompt": "{prompt_text}",
-     "max_sequence_length": "{max_len}",
-     "hard_truncate": "{truncate}"
+  "name": "Prepare and encode an image prompt",
+  "group": "images",
+  "objective": "Shared sDAG sub-pipeline: combines a kept prompt and extra text. For native-encoding painters (sd_cpp: Qwen-Image-2.1, Ideogram 4.6, Wan 2.1), passes the full prompt directly with zero external encoder; for Flux2 PyTorch, reuses kept vault encodings or encodes and carries.",
+  "roles": {
+    "encoder": {
+      "needs": [
+        "text_encode"
+      ],
+      "about": "the Flux2 encoder model and machine - only placed for Flux2 PyTorch when no kept encoding matches"
     },
-    "give": {
-     "embed": "result.job_id",
-     "encoded": "result.meta",
-     "embed_at": "provider",
-     "encoder": "asset"
+    "painter": {
+      "needs": [
+        "image_generate"
+      ],
+      "about": "the painting model and machine"
     }
-   }
   },
-  {
-   "id": "record",
-   "type": "expr",
-   "needs": [
-    "encoded",
-    "saved",
-    "prompt",
-    "prefix"
-   ],
-   "gives": [
-    "record"
-   ],
-   "config": {
-    "expr": "bool(saved) and not str(prompt or '').strip() and not str(prefix or '').strip()",
-    "give": "record"
-   }
-  },
-  {
-   "id": "note",
-   "type": "lib_note",
-   "needs": [
-    "record",
-    "embed",
-    "embed_at",
-    "encoder",
-    "encoded",
-    "max_len",
-    "prompt_text",
-    "saved"
-   ],
-   "gives": [
-    "noted"
-   ],
-   "config": {
-    "kind": "image_prompt",
-    "id": "{saved}",
-    "field": "encodings",
-    "when": "record",
-    "same": [
-     "at",
-     "encoder",
-     "max_len",
-     "text"
-    ],
-    "record": {
-     "embed": "{embed}",
-     "at": "{embed_at}",
-     "encoder": "{encoder}",
-     "max_len": "{max_len}",
-     "tokens": "{encoded}",
-     "text": "{prompt_text}"
+  "params": {
+    "saved": {
+      "label": "Kept prompt",
+      "pick": "image_prompt",
+      "default": ""
     },
-    "give": "noted"
-   }
+    "prompt": {
+      "label": "Additional prompt text",
+      "type": "long",
+      "default": ""
+    },
+    "prefix": {
+      "label": "Optional prefix put before prompt",
+      "type": "long",
+      "default": ""
+    },
+    "max_len": {
+      "label": "Prompt tokens kept",
+      "type": "integer",
+      "default": 2048
+    },
+    "truncate": {
+      "label": "Cut a longer prompt",
+      "type": "boolean",
+      "default": false
+    }
   },
-  {
-   "id": "carry",
-   "type": "carry",
-   "needs": [
-    "embed",
-    "embed_at"
-   ],
-   "gives": [
-    "carried"
-   ],
-   "config": {
-    "from_at": "{embed_at}",
-    "to": "painter",
-    "location": "vault",
-    "path": "jobs/{embed}",
-    "give": "carried"
-   }
-  }
- ]
+  "steps": [
+    {
+      "id": "words",
+      "type": "texts",
+      "needs": [
+        "saved",
+        "prompt"
+      ],
+      "gives": [
+        "prompt_base"
+      ],
+      "config": {
+        "kind": "image_prompt",
+        "ids": "{saved}",
+        "after": "{prompt}",
+        "join": "\n",
+        "give": "prompt_base"
+      }
+    },
+    {
+      "id": "prefixed",
+      "type": "expr",
+      "needs": [
+        "prompt_base",
+        "prefix"
+      ],
+      "gives": [
+        "prompt_text"
+      ],
+      "config": {
+        "expr": "(str(prefix or '') + '\\n' + str(prompt_base or '')).strip() if str(prefix or '').strip() else prompt_base",
+        "give": "prompt_text"
+      }
+    },
+    {
+      "id": "painter_info",
+      "type": "bound_info",
+      "needs": [
+        "prompt_text"
+      ],
+      "gives": [
+        "native_encode"
+      ],
+      "config": {
+        "role": "painter",
+        "give": {
+          "native_encode": "native_encode"
+        }
+      }
+    },
+    {
+      "id": "enc_mode",
+      "type": "expr",
+      "needs": [
+        "native_encode"
+      ],
+      "gives": [
+        "go_native",
+        "go_ext"
+      ],
+      "config": {
+        "expr": "'native' if native_encode else 'ext'",
+        "routes": {
+          "native": "go_native",
+          "ext": "go_ext"
+        }
+      }
+    },
+    {
+      "id": "native_embed",
+      "type": "expr",
+      "needs": [
+        "go_native"
+      ],
+      "gives": [
+        "embed"
+      ],
+      "config": {
+        "expr": "''",
+        "give": "embed"
+      }
+    },
+    {
+      "id": "native_carried",
+      "type": "expr",
+      "needs": [
+        "go_native"
+      ],
+      "gives": [
+        "carried"
+      ],
+      "config": {
+        "expr": "0",
+        "give": "carried"
+      }
+    },
+    {
+      "id": "kept",
+      "type": "kept_encoding",
+      "needs": [
+        "go_ext",
+        "saved",
+        "prompt_text",
+        "max_len"
+      ],
+      "gives": [
+        "kept_embed",
+        "kept_at"
+      ],
+      "config": {
+        "kind": "image_prompt",
+        "id": "{saved}",
+        "text": "{prompt_text}",
+        "max_len": "{max_len}",
+        "give": {
+          "kept_embed": "embed",
+          "kept_at": "at"
+        }
+      }
+    },
+    {
+      "id": "choose",
+      "type": "expr",
+      "needs": [
+        "kept_embed"
+      ],
+      "gives": [
+        "go_kept",
+        "go_new"
+      ],
+      "config": {
+        "expr": "'kept' if kept_embed else 'new'",
+        "routes": {
+          "kept": "go_kept",
+          "new": "go_new"
+        }
+      }
+    },
+    {
+      "id": "use",
+      "type": "expr",
+      "needs": [
+        "go_kept",
+        "kept_embed"
+      ],
+      "gives": [
+        "embed"
+      ],
+      "config": {
+        "expr": "kept_embed",
+        "give": "embed"
+      }
+    },
+    {
+      "id": "use_at",
+      "type": "expr",
+      "needs": [
+        "go_kept",
+        "kept_at"
+      ],
+      "gives": [
+        "embed_at"
+      ],
+      "config": {
+        "expr": "kept_at",
+        "give": "embed_at"
+      }
+    },
+    {
+      "id": "encode",
+      "type": "capability",
+      "needs": [
+        "go_new",
+        "prompt_text",
+        "max_len",
+        "truncate"
+      ],
+      "gives": [
+        "embed",
+        "encoded",
+        "embed_at",
+        "encoder"
+      ],
+      "config": {
+        "role": "encoder",
+        "capability": "text_encode",
+        "body": {
+          "prompt": "{prompt_text}",
+          "max_sequence_length": "{max_len}",
+          "hard_truncate": "{truncate}"
+        },
+        "give": {
+          "embed": "result.job_id",
+          "encoded": "result.meta",
+          "embed_at": "provider",
+          "encoder": "asset"
+        }
+      }
+    },
+    {
+      "id": "record",
+      "type": "expr",
+      "needs": [
+        "encoded",
+        "saved",
+        "prompt",
+        "prefix"
+      ],
+      "gives": [
+        "record"
+      ],
+      "config": {
+        "expr": "bool(saved) and not str(prompt or '').strip() and not str(prefix or '').strip()",
+        "give": "record"
+      }
+    },
+    {
+      "id": "note",
+      "type": "lib_note",
+      "needs": [
+        "record",
+        "embed",
+        "embed_at",
+        "encoder",
+        "encoded",
+        "max_len",
+        "prompt_text",
+        "saved"
+      ],
+      "gives": [
+        "noted"
+      ],
+      "config": {
+        "kind": "image_prompt",
+        "id": "{saved}",
+        "field": "encodings",
+        "when": "record",
+        "same": [
+          "at",
+          "encoder",
+          "max_len",
+          "text"
+        ],
+        "record": {
+          "embed": "{embed}",
+          "at": "{embed_at}",
+          "encoder": "{encoder}",
+          "max_len": "{max_len}",
+          "tokens": "{encoded}",
+          "text": "{prompt_text}"
+        },
+        "give": "noted"
+      }
+    },
+    {
+      "id": "carry",
+      "type": "carry",
+      "needs": [
+        "embed",
+        "embed_at"
+      ],
+      "gives": [
+        "carried"
+      ],
+      "config": {
+        "from_at": "{embed_at}",
+        "to": "painter",
+        "location": "vault",
+        "path": "jobs/{embed}",
+        "give": "carried"
+      }
+    }
+  ]
 }

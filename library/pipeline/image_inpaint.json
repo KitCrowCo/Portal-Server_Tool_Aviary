@@ -1,326 +1,398 @@
 {
- "name": "Change a picture (whole, or a painted area)",
- "group": "images",
- "about": [
-  "prompt_text",
-  "picked"
- ],
- "objective": "A picture changed by the prompt: all of it, or only an area painted over it (inpaint).",
- "roles": {
-  "encoder": {
-   "needs": [
-    "text_encode"
-   ],
-   "about": "the encoder model and machine - only placed when no kept encoding matches"
-  },
-  "painter": {
-   "needs": [
-    "image_generate"
-   ],
-   "about": "the image model and machine that paints"
-  }
- },
- "params": {
-  "area": {
-   "label": "What is changed",
-   "pick_from": [
-    [
-     "whole",
-     "the whole picture"
-    ],
-    [
-     "painted",
-     "only the area painted on it"
-    ]
-   ],
-   "default": "whole"
-  },
-  "saved": {
-   "label": "Kept prompt",
-   "pick": "image_prompt",
-   "default": "",
-   "hint": "One of Sunbird's kept prompts (Sunbird, Prompts)."
-  },
-  "picked": {
-   "label": "The image to start from",
-   "type": "items",
-   "space_from": "from_space",
-   "default": []
-  },
-  "prompt": {
-   "label": "Words added after the kept prompt",
-   "type": "long",
-   "default": "",
-   "hint": "Optional. With a kept prompt chosen, these are added after it (and it is encoded again, since the text is new). Without one, they are the whole prompt."
-  },
-  "strength": {
-   "label": "How far from the picture, inside the painted area (0 to 1)",
-   "type": "number",
-   "default": 1.0
-  },
-  "steps": {
-   "label": "Steps",
-   "type": "integer",
-   "default": 4
-  },
-  "seed": {
-   "label": "Seed (-1: a new one each time)",
-   "type": "integer",
-   "default": -1
-  },
-  "from_space": {
-   "label": "Picked from",
-   "pick": "space",
-   "default": "media"
-  },
-  "space": {
-   "label": "Kept in",
-   "pick": "space",
-   "default": "media"
-  },
-  "folder": {
-   "label": "Folder there",
-   "default": "images"
-  },
-  "max_len": {
-   "label": "Prompt tokens kept",
-   "type": "integer",
-   "default": 512,
-   "hint": "Longer prompts are cut here at encoding."
-  },
-  "truncate": {
-   "label": "Cut a longer prompt",
-   "type": "boolean",
-   "default": true
-  },
-  "mask": {
-   "label": "What to paint again",
-   "type": "mask",
-   "over": "picked",
-   "default": ""
-  },
-  "loras": {
-   "label": "LoRAs, each at its own strength",
-   "pick_assets": "image_lora",
-   "strengths": true,
-   "default": {},
-   "hint": "A strength beside each LoRA the machines offer (lora/flux2): empty or 0 leaves it out, 1 is full effect. At most three at once."
-  },
-  "guidance": {
-   "label": "Guidance",
-   "type": "number",
-   "default": 1.0
-  },
-  "shift": {
-   "label": "Shift (empty: the model's own)",
-   "type": "number",
-   "default": null
-  },
-  "offload": {
-   "label": "Memory saving",
-   "pick_from": [
-    [
-     "none",
-     "none (fastest, most memory)"
-    ],
-    [
-     "vae_cpu",
-     "decoder on the processor (about 1 GB less)"
-    ],
-    [
-     "sequential",
-     "block by block (slowest, least memory)"
-    ]
-   ],
-   "default": "none",
-   "hint": "What the painter keeps on the graphics side while it works."
-  },
-  "vae_tiling": {
-   "label": "Decode in tiles",
-   "type": "boolean",
-   "default": true
-  }
- },
- "steps": [
-  {
-   "id": "prep",
-   "type": "sub",
-   "pipeline": "image_prepare_prompt",
-   "needs": [
-    "saved",
-    "prompt",
-    "max_len",
-    "truncate"
-   ],
-   "gives": [
+  "name": "Change a picture (whole, or a painted area)",
+  "group": "images",
+  "about": [
     "prompt_text",
-    "embed",
-    "carried"
-   ],
-   "in": {
-    "saved": "saved",
-    "prompt": "prompt",
-    "max_len": "max_len",
-    "truncate": "truncate"
-   },
-   "out": {
-    "prompt_text": "prompt_text",
-    "embed": "embed",
-    "carried": "carried"
-   },
-   "roles": {
-    "encoder": "encoder",
-    "painter": "painter"
-   }
-  },
-  {
-   "id": "list",
-   "type": "file_list",
-   "needs": [
-    "picked",
-    "from_space"
-   ],
-   "gives": [
-    "files"
-   ],
-   "config": {
-    "space": "{from_space}",
-    "paths": "{picked}",
-    "extensions": [
-     ".png",
-     ".jpg",
-     ".jpeg",
-     ".webp"
-    ],
-    "give": "files"
-   }
-  },
-  {
-   "id": "first",
-   "type": "expr",
-   "needs": [
-    "files"
-   ],
-   "gives": [
-    "path"
-   ],
-   "config": {
-    "expr": "files[0]",
-    "give": "path"
-   }
-  },
-  {
-   "id": "read",
-   "type": "file_read",
-   "needs": [
-    "path",
-    "from_space"
-   ],
-   "gives": [
-    "b64"
-   ],
-   "config": {
-    "space": "{from_space}",
-    "path": "{path}",
-    "base64": true,
-    "give": "b64"
-   }
-  },
-  {
-   "id": "lora_list",
-   "type": "expr",
-   "needs": [
-    "loras"
-   ],
-   "gives": [
-    "lora_list"
-   ],
-   "config": {
-    "expr": "[{'path': n, 'scale': float(s)} for n, s in loras.items() if s and float(s)] if isinstance(loras, dict) else [{'path': n, 'scale': 1.0} for n in loras or []]",
-    "give": "lora_list"
-   }
-  },
-  {
-   "id": "area_mask",
-   "type": "expr",
-   "needs": [
-    "area",
-    "mask"
-   ],
-   "gives": [
-    "used_mask"
-   ],
-   "config": {
-    "expr": "mask if area == 'painted' else ''",
-    "give": "used_mask"
-   }
-  },
-  {
-   "id": "paint",
-   "type": "capability",
-   "once": true,
-   "needs": [
-    "embed",
-    "prompt_text",
-    "b64",
-    "strength",
-    "steps",
-    "seed",
-    "carried",
-    "used_mask",
-    "lora_list",
-    "guidance",
-    "shift",
-    "offload",
-    "vae_tiling"
-   ],
-   "gives": [
-    "file_name"
-   ],
-   "config": {
-    "role": "painter",
-    "capability": "image_generate",
-    "detached": true,
-    "body": {
-     "prompt": "{prompt_text}",
-     "embed_job_id": "{embed}",
-     "image": "data:image/png;base64,{b64}",
-     "strength": "{strength}",
-     "width": 0,
-     "height": 0,
-     "steps": "{steps}",
-     "seed": "{seed}",
-     "mask_image": "{used_mask}",
-     "guidance_scale": "{guidance}",
-     "loras": "{lora_list}",
-     "shift": "{shift}",
-     "offload_mode": "{offload}",
-     "vae_tiling": "{vae_tiling}"
+    "picked"
+  ],
+  "objective": "A picture changed by the prompt: all of it, or only an area painted over it (inpaint), with optional reference images and RGBA transparency.",
+  "roles": {
+    "encoder": {
+      "needs": [
+        "text_encode"
+      ],
+      "about": "only placed for Flux2 PyTorch when no kept encoding matches"
     },
-    "give": {
-     "file_name": "result.file_name"
+    "painter": {
+      "needs": [
+        "image_generate"
+      ],
+      "about": "the image model and machine that paints"
     }
-   }
   },
-  {
-   "id": "bring",
-   "type": "fetch",
-   "needs": [
-    "file_name",
-    "space",
-    "folder"
-   ],
-   "gives": [
-    "made"
-   ],
-   "config": {
-    "role": "painter",
-    "location": "outputs",
-    "path": "{file_name}",
-    "space": "{space}",
-    "into": "{folder}",
-    "give": "made"
-   }
-  }
- ]
+  "params": {
+    "area": {
+      "label": "What is changed",
+      "pick_from": [
+        [
+          "whole",
+          "the whole picture"
+        ],
+        [
+          "painted",
+          "only the area painted on it"
+        ]
+      ],
+      "default": "whole"
+    },
+    "saved": {
+      "label": "Kept prompt",
+      "pick": "image_prompt",
+      "default": "",
+      "hint": "One of Sunbird's kept prompts (Sunbird, Prompts)."
+    },
+    "picked": {
+      "label": "The image to start from",
+      "type": "items",
+      "space_from": "from_space",
+      "default": []
+    },
+    "references": {
+      "label": "Additional reference images (optional)",
+      "type": "items",
+      "space_from": "from_space",
+      "default": [],
+      "hint": "Optional character/prop/style references (up to 10 on Qwen-Image-2.1)."
+    },
+    "prompt": {
+      "label": "Words added after the kept prompt",
+      "type": "long",
+      "default": ""
+    },
+    "negative_prompt": {
+      "label": "What to avoid (negative prompt)",
+      "type": "long",
+      "default": ""
+    },
+    "rgba": {
+      "label": "Transparent background (RGBA PNG)",
+      "type": "boolean",
+      "default": false
+    },
+    "strength": {
+      "label": "How far from the picture (0 to 1)",
+      "type": "number",
+      "default": 0.85
+    },
+    "steps": {
+      "label": "Steps (0: Auto)",
+      "type": "integer",
+      "default": 0
+    },
+    "guidance": {
+      "label": "Guidance / CFG (empty: Auto)",
+      "type": "number",
+      "default": null
+    },
+    "seed": {
+      "label": "Seed (-1: a new one each time)",
+      "type": "integer",
+      "default": -1
+    },
+    "from_space": {
+      "label": "Picked from",
+      "pick": "space",
+      "default": "media"
+    },
+    "space": {
+      "label": "Kept in",
+      "pick": "space",
+      "default": "media"
+    },
+    "folder": {
+      "label": "Folder there",
+      "default": "images"
+    },
+    "max_len": {
+      "label": "Prompt tokens kept",
+      "type": "integer",
+      "default": 2048
+    },
+    "truncate": {
+      "label": "Cut a longer prompt",
+      "type": "boolean",
+      "default": false
+    },
+    "mask": {
+      "label": "What to paint again",
+      "type": "mask",
+      "over": "picked",
+      "default": ""
+    },
+    "loras": {
+      "label": "LoRAs, each at its own strength",
+      "pick_assets": "image_lora",
+      "strengths": true,
+      "default": {}
+    },
+    "sampler": {
+      "label": "Sampler (empty: Auto)",
+      "default": ""
+    },
+    "scheduler": {
+      "label": "Scheduler (empty: Auto)",
+      "default": ""
+    },
+    "sigmas": {
+      "label": "Sigmas (empty: Auto)",
+      "default": ""
+    },
+    "shift": {
+      "label": "Shift (empty: Auto)",
+      "type": "number",
+      "default": null
+    },
+    "offload": {
+      "label": "Memory saving",
+      "pick_from": [
+        [
+          "",
+          "Auto (node default)"
+        ],
+        [
+          "clip_cpu",
+          "text encoder on CPU (recommended for 32 GB APU)"
+        ],
+        [
+          "none",
+          "none (fastest, most memory)"
+        ],
+        [
+          "vae_cpu",
+          "decoder on CPU"
+        ],
+        [
+          "sequential",
+          "offload to CPU (lowest GPU RAM)"
+        ]
+      ],
+      "default": ""
+    },
+    "vae_tiling": {
+      "label": "Decode in tiles",
+      "type": "boolean",
+      "default": true
+    }
+  },
+  "steps": [
+    {
+      "id": "prep",
+      "type": "sub",
+      "pipeline": "image_prepare_prompt",
+      "needs": [
+        "saved",
+        "prompt",
+        "max_len",
+        "truncate"
+      ],
+      "gives": [
+        "prompt_text",
+        "embed",
+        "carried",
+        "native_encode"
+      ],
+      "in": {
+        "saved": "saved",
+        "prompt": "prompt",
+        "max_len": "max_len",
+        "truncate": "truncate"
+      },
+      "out": {
+        "prompt_text": "prompt_text",
+        "embed": "embed",
+        "carried": "carried",
+        "native_encode": "native_encode"
+      },
+      "roles": {
+        "encoder": "encoder",
+        "painter": "painter"
+      }
+    },
+    {
+      "id": "init_uri_step",
+      "type": "file_uri",
+      "needs": [
+        "picked",
+        "from_space"
+      ],
+      "gives": [
+        "init_uri"
+      ],
+      "config": {
+        "space": "{from_space}",
+        "paths": "{picked}",
+        "give": "init_uri"
+      }
+    },
+    {
+      "id": "refs",
+      "type": "file_uris",
+      "needs": [
+        "references",
+        "from_space"
+      ],
+      "gives": [
+        "ref_uris"
+      ],
+      "config": {
+        "space": "{from_space}",
+        "paths": "{references}",
+        "limit": 10,
+        "give": "ref_uris"
+      }
+    },
+    {
+      "id": "lora_list",
+      "type": "expr",
+      "needs": [
+        "loras"
+      ],
+      "gives": [
+        "lora_list"
+      ],
+      "config": {
+        "expr": "[{'path': n, 'scale': float(s)} for n, s in loras.items() if s and float(s)] if isinstance(loras, dict) else [{'path': n, 'scale': 1.0} for n in loras or []]",
+        "give": "lora_list"
+      }
+    },
+    {
+      "id": "area_mask",
+      "type": "expr",
+      "needs": [
+        "area",
+        "mask"
+      ],
+      "gives": [
+        "used_mask"
+      ],
+      "config": {
+        "expr": "mask if area == 'painted' else ''",
+        "give": "used_mask"
+      }
+    },
+    {
+      "id": "steps_v",
+      "type": "expr",
+      "needs": [
+        "steps",
+        "native_encode"
+      ],
+      "gives": [
+        "steps_send"
+      ],
+      "config": {
+        "expr": "int(steps) if steps and int(steps) > 0 else (None if native_encode else 4)",
+        "give": "steps_send"
+      }
+    },
+    {
+      "id": "cfg_v",
+      "type": "expr",
+      "needs": [
+        "guidance",
+        "native_encode"
+      ],
+      "gives": [
+        "cfg_send"
+      ],
+      "config": {
+        "expr": "float(guidance) if guidance is not None else (None if native_encode else 1.0)",
+        "give": "cfg_send"
+      }
+    },
+    {
+      "id": "off_v",
+      "type": "expr",
+      "needs": [
+        "offload",
+        "native_encode"
+      ],
+      "gives": [
+        "offload_send"
+      ],
+      "config": {
+        "expr": "(offload or None) if native_encode else (offload if offload in ('none', 'vae_cpu', 'sequential') else 'none')",
+        "give": "offload_send"
+      }
+    },
+    {
+      "id": "paint",
+      "type": "capability",
+      "once": true,
+      "needs": [
+        "embed",
+        "prompt_text",
+        "negative_prompt",
+        "rgba",
+        "init_uri",
+        "ref_uris",
+        "strength",
+        "steps_send",
+        "cfg_send",
+        "seed",
+        "carried",
+        "used_mask",
+        "lora_list",
+        "sampler",
+        "scheduler",
+        "sigmas",
+        "shift",
+        "offload_send",
+        "vae_tiling"
+      ],
+      "gives": [
+        "file_name"
+      ],
+      "config": {
+        "role": "painter",
+        "capability": "image_generate",
+        "detached": true,
+        "body": {
+          "prompt": "{prompt_text}",
+          "negative_prompt": "{negative_prompt}",
+          "rgba": "{rgba}",
+          "embed_job_id": "{embed}",
+          "image": "{init_uri}",
+          "reference_images": "{ref_uris}",
+          "strength": "{strength}",
+          "width": 0,
+          "height": 0,
+          "steps": "{steps_send}",
+          "seed": "{seed}",
+          "mask_image": "{used_mask}",
+          "guidance_scale": "{cfg_send}",
+          "loras": "{lora_list}",
+          "sampler": "{sampler}",
+          "scheduler": "{scheduler}",
+          "sigmas": "{sigmas}",
+          "shift": "{shift}",
+          "offload_mode": "{offload_send}",
+          "vae_tiling": "{vae_tiling}"
+        },
+        "give": {
+          "file_name": "result.file_name"
+        }
+      }
+    },
+    {
+      "id": "bring",
+      "type": "fetch",
+      "needs": [
+        "file_name",
+        "space",
+        "folder"
+      ],
+      "gives": [
+        "made"
+      ],
+      "config": {
+        "role": "painter",
+        "location": "outputs",
+        "path": "{file_name}",
+        "space": "{space}",
+        "into": "{folder}",
+        "give": "made"
+      }
+    }
+  ]
 }

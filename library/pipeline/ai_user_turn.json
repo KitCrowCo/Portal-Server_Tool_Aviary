@@ -154,6 +154,14 @@
    "default": "",
    "advanced": true
   },
+  "loras": {
+   "label": "LoRAs applied",
+   "type": "list",
+   "items": "text",
+   "default": [],
+   "hint": "Adapter files the answering model is loaded with: the identity's own (Who it is). Empty: the model as it is loaded; \"none\": without any. A machine without the file leaves it out.",
+   "internal": true
+  },
   "draft": {
    "label": "Draft model",
    "default": "",
@@ -381,6 +389,7 @@
    "type": "capability",
    "needs": [
     "framed",
+    "loras",
     "num_ctx",
     "session",
     "temperature",
@@ -417,6 +426,7 @@
       "seed": "{seed}",
       "num_predict": "{max_tokens}",
       "reasoning_budget": 0,
+      "lora_paths": "{loras}",
       "kv_pool": "{kv_pool}"
      }
     },

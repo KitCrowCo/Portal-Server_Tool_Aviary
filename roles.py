@@ -3,6 +3,7 @@ Candidates come from profiles (library kind "bindings") or a pin ({role: candida
 Portal Server calculates fit natively via fit.py (1 GET /node snapshot + Aviary.resources facts) and attaches its execution override (`portal_plan: True`, `num_ctx`, `parallel`, `ngl`, `kv_cache_type`, `strategy`) into the binding's body so Magpie enacts Portal's decision."""
 import re, asyncio
 from . import providers, access, fit
+from .expressions import value_of
 
 _SAFE = {"len": len, "str": str, "int": int, "float": float, "bool": bool, "min": min, "max": max, "sum": sum, "any": any, "all": all, "isinstance": isinstance}
 
@@ -18,10 +19,10 @@ def candidates(lib, role: str, profiles: list) -> list:
     return [c for c in (said[-1] if isinstance(said[-1], list) else [said[-1]]) if c.get("asset") or c.get("provider") or c.get("pool")] if said else []
 
 def facts(need: dict, start: dict, case: dict = None) -> dict:
-    return {**{k: eval(x if isinstance(x, str) else x["is"], {"__builtins__": _SAFE, **start}) for k, x in (need.get("facts") or {}).items()}, **(case or {})}
+    return {**{k: value_of(x if isinstance(x, str) else x["is"], start, _SAFE) for k, x in (need.get("facts") or {}).items()}, **(case or {})}
 
 def holds(when: str, case: dict) -> bool:
-    try: return bool(eval(when, {"__builtins__": _SAFE, **case})) if when else True
+    try: return bool(value_of(when, case, _SAFE)) if when else True
     except NameError: return False
 
 SPEED = lambda name, provider: 0.0
@@ -40,6 +41,10 @@ def _with_override(c: dict, pl: dict) -> dict:
     opts = {**ov, **(body.get("options") or {})}
     return {**c, "body": {**body, "options": opts}}
 
+def _asset_meta(asset_map: dict, pid: str, asset: str) -> dict:
+    a = (asset_map or {}).get((pid, asset)) or {}
+    return {**({"adapter": a["adapter"]} if a.get("adapter") else {}), **({"asset_facts": a["facts"]} if isinstance(a.get("facts"), dict) else {})}
+
 def _try(c: dict, p: dict, asset: str, pl: dict, **more) -> dict:
     c = _with_override(c, pl)
     return {**c, "provider": p["id"], "asset": asset, "fits": "try", "will": f"Tried although its plan says it does not fit as set - the load decides. {_verdict(p, pl)}", "need_gb": pl.get("need_gb"), "lane": f"""{p["id"]}/{asset}""", **more}
@@ -53,10 +58,10 @@ async def _from_pool(lib, caps: list, c: dict, pool: dict, found: list, asset_ma
         near = sorted((i for i, pl in enumerate(plans) if isinstance(pl, dict)), key=lambda i: (_short(plans[i]), i))
         if not near: raise ValueError(f"""nothing in the pool {pool.get("name") or pool["id"]} answered: """ + "; ".join(f"""{n} on {p.get("name") or p["id"]}: {pl}""" for (p, n), pl in zip(opts, plans)))
         (p, n), pl = opts[near[0]], plans[near[0]]
-        return _try(c, p, n, pl, running=False, speed=SPEED(n, p["id"]), chosen_from=[f"""{q.get("name") or q["id"]}: {m}""" for q, m in opts], fit_count=0)
+        return _try(c, p, n, pl, **_asset_meta(asset_map, p["id"], n), running=False, speed=SPEED(n, p["id"]), chosen_from=[f"""{q.get("name") or q["id"]}: {m}""" for q, m in opts], fit_count=0)
     (p, n), pl = opts[fit_i[0]], plans[fit_i[0]]
     c = _with_override(c, pl)
-    return {**c, "provider": p["id"], "asset": n, "fits": pl["fits"], "will": pl.get("will", ""), "need_gb": pl.get("need_gb"), "lane": f"""{p["id"]}/{n}""", "running": bool(pl.get("running")), "speed": SPEED(n, p["id"]), "chosen_from": [f"""{q.get("name") or q["id"]}: {m}""" for q, m in opts], "fit_count": len(fit_i)}
+    return {**c, "provider": p["id"], "asset": n, **_asset_meta(asset_map, p["id"], n), "fits": pl["fits"], "will": pl.get("will", ""), "need_gb": pl.get("need_gb"), "lane": f"""{p["id"]}/{n}""", "running": bool(pl.get("running")), "speed": SPEED(n, p["id"]), "chosen_from": [f"""{q.get("name") or q["id"]}: {m}""" for q, m in opts], "fit_count": len(fit_i)}
 
 def _not_here(caps: list, per: list, names: list, kept: list, c: dict, pool, owner: str) -> str:
     able = set.intersection(*per) if per else set()
@@ -101,12 +106,12 @@ async def _fit(lib, caps: list, c: dict, owner: str = "") -> dict:
         plans.append((p, pl))
         if pl["fits"] == "yes":
             c_ov = _with_override(c, pl)
-            return {**c_ov, "provider": p["id"], "asset": asset, "fits": "yes", "will": pl.get("will", ""), "need_gb": pl.get("need_gb"), "lane": f"""{p["id"]}/{asset}"""}
+            return {**c_ov, "provider": p["id"], "asset": asset, **_asset_meta(asset_map, p["id"], asset), "fits": "yes", "will": pl.get("will", ""), "need_gb": pl.get("need_gb"), "lane": f"""{p["id"]}/{asset}"""}
     if (later := next(((p, pl) for p, pl in plans if pl["fits"] == "wait"), None)):
         c_ov = _with_override(c, later[1])
-        return {**c_ov, "provider": later[0]["id"], "asset": asset, "fits": "wait", "will": later[1].get("will", ""), "lane": f"""{later[0]["id"]}/{asset}"""}
+        return {**c_ov, "provider": later[0]["id"], "asset": asset, **_asset_meta(asset_map, later[0]["id"], asset), "fits": "wait", "will": later[1].get("will", ""), "lane": f"""{later[0]["id"]}/{asset}"""}
     p, pl = min(plans, key=lambda x: _short(x[1]))
-    return _try(c, p, asset, pl)
+    return _try(c, p, asset, pl, **_asset_meta(asset_map, p["id"], asset))
 
 def _verdict(p: dict, pl: dict) -> str:
     h, ways = pl.get("have") or {}, [w for w in pl.get("ways", []) if w.get("fits")]

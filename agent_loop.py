@@ -252,6 +252,13 @@ class FilesTools:
         if self._mine(path): a, b = next(((x[2], x[3]) for x in code_index.parse(path, text)[1] if x[0] == name and x[1] in ("function", "method", "class", "constant")), (a, b))   # this run changed the file: positions from its proposed version
         return path, a, min(b or a, len(text.splitlines())), text
     async def call(self, name, args):
+        """Looking runs beside the portal's own work (a large folder takes seconds, and everyone's pages would wait for it); proposing stays in line, so two changes never meet in the review store."""
+        return await asyncio.to_thread(self._do, name, args) if name in _LOOKS else self._do(name, args)
+    def _readable(self, f: Path) -> bool:
+        """Text, by its first block (or a document whose text can be taken out): films, models and archives are not read through for a pattern, nor a file this run proposed to delete."""
+        if (e := self._mine(self._rel(f))) or f.suffix.lower() in (".xlsx", ".xls", ".docx"): return not e or e.get("kind") == "text"
+        with f.open("rb") as h: return b"\0" not in h.read(4096)
+    def _do(self, name: str, args: dict) -> tuple:
         if name == "search_code": return True, self.index.search(str(args.get("query", "")))
         if name == "find_symbol": return True, self.index.find(str(args.get("name", "")), str(args.get("kind") or ""))
         if name == "references": return True, self.index.refs(str(args.get("name", "")))
@@ -269,7 +276,7 @@ class FilesTools:
         if name == "grep":
             try: rx = re.compile(args["pattern"])
             except re.error as e: raise ToolError(f"bad regular expression: {e}")
-            hits = [f"{self._rel(f)}:{i}: {l.strip()[:200]}" for f in self._files(self._path(args.get("path"))) if not args.get("glob") or fnmatch.fnmatch(f.name, args["glob"]) for i, l in enumerate(self._text(self._rel(f)).splitlines() if f.suffix not in (".png", ".jpg", ".gguf", ".bin", ".zip", ".pdf") else [], 1) if rx.search(l)]
+            hits = [f"{self._rel(f)}:{i}: {l.strip()[:200]}" for f in self._files(self._path(args.get("path"))) if (not args.get("glob") or fnmatch.fnmatch(f.name, args["glob"])) and self._readable(f) for i, l in enumerate(self._text(self._rel(f)).splitlines(), 1) if rx.search(l)]
             return True, "\n".join(hits[:300]) + (f"\n[... {len(hits) - 300} more - narrow the pattern or path]" if len(hits) > 300 else "") if hits else "(no matches)"
         if name == "outline": return True, "\n".join(f"{i}: {l.rstrip()}" for i, l in enumerate(self._text(args["path"]).splitlines(), 1) if _OUTLINE_RE.match(l)) or "(no sections, classes or functions found)"
         if name == "check_files":
@@ -299,6 +306,7 @@ class FilesTools:
         return ok, f"""note: old did not match exactly - applied to the one close block, lines {a}-{a + actual.count(chr(10))} ({ratio:.1%} alike). Where your old differed (- file, + yours) - your new may carry the same slip:\n{diff}\n\n{res}"""
     async def close(self, status) -> dict: return {"proposed": [e["path"] for e in self.shadow.pending() if e.get("author") == self.author]}
 
+_LOOKS = {t["name"] for t in FilesTools.catalog({}) if t["annotations"]["readOnlyHint"]}
 _ALL_SPACES = ("search_code", "find_symbol", "references")   # code map look-ups that need no path: asked of every folder
 _PATH_LINES = ("list_files", "grep")   # results whose every line starts with a path
 

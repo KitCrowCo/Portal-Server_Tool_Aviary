@@ -1,0 +1,71 @@
+{
+  "name": "Prepare prompt (model-agnostic / inline encoder)",
+  "group": "images",
+  "about": [
+    "prompt_text"
+  ],
+  "objective": "Assembles a Sunbird kept prompt plus added words without invoking the Flux2-only text_encoder role. Swaps cleanly with image_prepare_prompt via sDAG substitution.",
+  "roles": {},
+  "params": {
+    "saved": {
+      "label": "Kept prompt",
+      "pick": "image_prompt",
+      "default": "",
+      "hint": "One of Sunbird's kept prompts (Sunbird, Prompts)."
+    },
+    "prompt": {
+      "label": "Words added after the kept prompt",
+      "type": "long",
+      "default": ""
+    },
+    "max_len": {
+      "label": "Prompt tokens kept",
+      "type": "integer",
+      "default": 2048
+    },
+    "truncate": {
+      "label": "Cut a longer prompt",
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "steps": [
+    {
+      "id": "kept",
+      "type": "lib_get",
+      "needs": [
+        "saved"
+      ],
+      "gives": [
+        "saved_rec"
+      ],
+      "config": {
+        "kind": "image_prompt",
+        "id": "{saved}",
+        "give": "saved_rec",
+        "optional": true
+      }
+    },
+    {
+      "id": "assemble",
+      "type": "expr",
+      "needs": [
+        "saved_rec",
+        "prompt"
+      ],
+      "gives": [
+        "prompt_text",
+        "embed",
+        "carried"
+      ],
+      "config": {
+        "expr": "{'prompt_text': ((saved_rec.get('prompt', '') + ' ' + (prompt or '')).strip() if isinstance(saved_rec, dict) else (prompt or '').strip()), 'embed': '', 'carried': True}",
+        "give": [
+          "prompt_text",
+          "embed",
+          "carried"
+        ]
+      }
+    }
+  ]
+}

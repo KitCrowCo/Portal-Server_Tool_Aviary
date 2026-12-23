@@ -1,0 +1,296 @@
+{
+  "name": "Make an SVG (from prompt or picture)",
+  "group": "images",
+  "about": [
+    "source",
+    "preset"
+  ],
+  "objective": "Produces a clean scalable SVG file via VTracer (CPU-only): either vectorizes a picked image directly, or paints a clean transparent RGBA graphic first (e.g. Qwen-Image-2.1 Turbo) and traces it to SVG.",
+  "roles": {
+    "painter": {
+      "needs": [
+        "image_generate"
+      ],
+      "about": "only placed when making an SVG from a prompt (recommended: Qwen-Image-2.1 Turbo with RGBA)"
+    },
+    "vectorizer": {
+      "needs": [
+        "image_to_svg"
+      ],
+      "about": "VTracer CPU vector engine (Magpie/modules/svg)"
+    }
+  },
+  "params": {
+    "source": {
+      "label": "Start from",
+      "pick_from": [
+        [
+          "from_image",
+          "an existing picture (below)"
+        ],
+        [
+          "from_prompt",
+          "the chosen prompt (paint RGBA first, then trace)"
+        ]
+      ],
+      "default": "from_image"
+    },
+    "picked": {
+      "label": "Picture to trace to SVG",
+      "type": "items",
+      "space_from": "from_space",
+      "default": []
+    },
+    "saved": {
+      "label": "Kept prompt (for from_prompt)",
+      "pick": "image_prompt",
+      "default": ""
+    },
+    "prompt": {
+      "label": "Extra prompt words (for from_prompt)",
+      "type": "long",
+      "default": ""
+    },
+    "preset": {
+      "label": "Vector style",
+      "pick_from": [
+        [
+          "icon_clean",
+          "Clean icon / emblem (color, smooth curves)"
+        ],
+        [
+          "illustration",
+          "Detailed flat illustration (color, finer regions)"
+        ],
+        [
+          "diagram_sharp",
+          "Sharp diagram / geometry (polygons, cutout)"
+        ],
+        [
+          "lineart_bw",
+          "Black & white line art (binary, fastest)"
+        ]
+      ],
+      "default": "icon_clean"
+    },
+    "rgba": {
+      "label": "Transparent background (when painting from prompt)",
+      "type": "boolean",
+      "default": true
+    },
+    "width": {
+      "label": "Paint width (from_prompt)",
+      "type": "integer",
+      "default": 768
+    },
+    "height": {
+      "label": "Paint height (from_prompt)",
+      "type": "integer",
+      "default": 768
+    },
+    "seed": {
+      "label": "Seed (-1: new each time)",
+      "type": "integer",
+      "default": -1
+    },
+    "filter_speckle": {
+      "label": "Drop tiny specks (pixels, empty: preset)",
+      "type": "integer",
+      "default": null
+    },
+    "color_precision": {
+      "label": "Color precision 1-8 (empty: preset)",
+      "type": "integer",
+      "default": null
+    },
+    "layer_difference": {
+      "label": "Layer color step (empty: preset)",
+      "type": "integer",
+      "default": null
+    },
+    "from_space": {
+      "label": "Picked from",
+      "pick": "space",
+      "default": "media"
+    },
+    "space": {
+      "label": "Kept in",
+      "pick": "space",
+      "default": "media"
+    },
+    "folder": {
+      "label": "Folder there",
+      "default": "svg"
+    }
+  },
+  "steps": [
+    {
+      "id": "branch",
+      "type": "expr",
+      "needs": [
+        "source"
+      ],
+      "gives": [
+        "go_img",
+        "go_prompt"
+      ],
+      "config": {
+        "expr": "source",
+        "routes": {
+          "from_image": "go_img",
+          "from_prompt": "go_prompt"
+        }
+      }
+    },
+    {
+      "id": "read_pick",
+      "type": "file_uri",
+      "needs": [
+        "go_img",
+        "picked",
+        "from_space"
+      ],
+      "gives": [
+        "raster_uri"
+      ],
+      "config": {
+        "space": "{from_space}",
+        "paths": "{picked}",
+        "give": "raster_uri"
+      }
+    },
+    {
+      "id": "words",
+      "type": "texts",
+      "needs": [
+        "go_prompt",
+        "saved",
+        "prompt"
+      ],
+      "gives": [
+        "prompt_text"
+      ],
+      "config": {
+        "kind": "image_prompt",
+        "ids": "{saved}",
+        "after": "{prompt}",
+        "join": "\n",
+        "give": "prompt_text"
+      }
+    },
+    {
+      "id": "paint_flat",
+      "type": "capability",
+      "once": true,
+      "needs": [
+        "prompt_text",
+        "rgba",
+        "width",
+        "height",
+        "seed"
+      ],
+      "gives": [
+        "raster_file"
+      ],
+      "config": {
+        "role": "painter",
+        "capability": "image_generate",
+        "detached": true,
+        "body": {
+          "prompt": "{prompt_text}",
+          "rgba": "{rgba}",
+          "width": "{width}",
+          "height": "{height}",
+          "seed": "{seed}"
+        },
+        "give": {
+          "raster_file": "result.file_name"
+        }
+      }
+    },
+    {
+      "id": "fetch_raster",
+      "type": "fetch",
+      "needs": [
+        "raster_file",
+        "space"
+      ],
+      "gives": [
+        "saved_raster"
+      ],
+      "config": {
+        "role": "painter",
+        "location": "outputs",
+        "path": "{raster_file}",
+        "space": "{space}",
+        "into": "svg/_source",
+        "give": "saved_raster"
+      }
+    },
+    {
+      "id": "read_painted",
+      "type": "file_uri",
+      "needs": [
+        "saved_raster",
+        "space"
+      ],
+      "gives": [
+        "raster_uri"
+      ],
+      "config": {
+        "space": "{space}",
+        "paths": "{saved_raster}",
+        "give": "raster_uri"
+      }
+    },
+    {
+      "id": "trace",
+      "type": "capability",
+      "once": true,
+      "needs": [
+        "raster_uri",
+        "preset",
+        "filter_speckle",
+        "color_precision",
+        "layer_difference"
+      ],
+      "gives": [
+        "svg_file"
+      ],
+      "config": {
+        "role": "vectorizer",
+        "capability": "image_to_svg",
+        "body": {
+          "image": "{raster_uri}",
+          "preset": "{preset}",
+          "filter_speckle": "{filter_speckle}",
+          "color_precision": "{color_precision}",
+          "layer_difference": "{layer_difference}"
+        },
+        "give": {
+          "svg_file": "result.file_name"
+        }
+      }
+    },
+    {
+      "id": "bring",
+      "type": "fetch",
+      "needs": [
+        "svg_file",
+        "space",
+        "folder"
+      ],
+      "gives": [
+        "svg"
+      ],
+      "config": {
+        "role": "vectorizer",
+        "location": "outputs",
+        "path": "{svg_file}",
+        "space": "{space}",
+        "into": "{folder}",
+        "give": "svg"
+      }
+    }
+  ]
+}

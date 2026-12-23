@@ -1,0 +1,142 @@
+{
+  "name": "Make a 3D model (from turnaround pictures)",
+  "group": "images",
+  "about": [
+    "views",
+    "export_format"
+  ],
+  "objective": "Turns 1 to 4 transparent RGBA pictures (made in Sunbird Make) into a 3D mesh (.stl ready for 3D printing slicers or .glb for Blender/Portal Avatar) via an image_to_3d provider (Pixal3D / trellis.cpp).",
+  "roles": {
+    "sculptor": {
+      "needs": [
+        "image_to_3d"
+      ],
+      "about": "3D mesh generator (Magpie/modules/mesh_gen: Pixal3D on trellis.cpp)"
+    }
+  },
+  "params": {
+    "views": {
+      "label": "Pictures of the object (1 to 4 views: front, side, back)",
+      "type": "items",
+      "space_from": "from_space",
+      "default": [],
+      "hint": "Transparent RGBA images from Qwen-Image-2.1 give the cleanest silhouette."
+    },
+    "export_format": {
+      "label": "File format",
+      "pick_from": [
+        [
+          "stl",
+          "STL (watertight mesh for 3D printing)"
+        ],
+        [
+          "glb",
+          "GLB (textured 3D for Blender / Portal Avatar)"
+        ],
+        [
+          "obj",
+          "OBJ (geometry + material)"
+        ]
+      ],
+      "default": "stl"
+    },
+    "watertight": {
+      "label": "Repair / enforce watertight manifold for 3D printing",
+      "type": "boolean",
+      "default": true
+    },
+    "textured": {
+      "label": "Generate surface textures (GLB/OBJ only; off is faster and leaner)",
+      "type": "boolean",
+      "default": false
+    },
+    "seed": {
+      "label": "Seed (-1: new each time)",
+      "type": "integer",
+      "default": -1
+    },
+    "from_space": {
+      "label": "Picked from",
+      "pick": "space",
+      "default": "media"
+    },
+    "space": {
+      "label": "Kept in",
+      "pick": "space",
+      "default": "media"
+    },
+    "folder": {
+      "label": "Folder there",
+      "default": "models_3d"
+    }
+  },
+  "steps": [
+    {
+      "id": "view_uris_step",
+      "type": "file_uris",
+      "needs": [
+        "views",
+        "from_space"
+      ],
+      "gives": [
+        "view_uris"
+      ],
+      "config": {
+        "space": "{from_space}",
+        "paths": "{views}",
+        "limit": 4,
+        "give": "view_uris"
+      }
+    },
+    {
+      "id": "sculpt",
+      "type": "capability",
+      "once": true,
+      "needs": [
+        "view_uris",
+        "export_format",
+        "watertight",
+        "textured",
+        "seed"
+      ],
+      "gives": [
+        "mesh_file"
+      ],
+      "config": {
+        "role": "sculptor",
+        "capability": "image_to_3d",
+        "detached": true,
+        "body": {
+          "images": "{view_uris}",
+          "export_format": "{export_format}",
+          "watertight": "{watertight}",
+          "textured": "{textured}",
+          "seed": "{seed}"
+        },
+        "give": {
+          "mesh_file": "result.file_name"
+        }
+      }
+    },
+    {
+      "id": "bring",
+      "type": "fetch",
+      "needs": [
+        "mesh_file",
+        "space",
+        "folder"
+      ],
+      "gives": [
+        "mesh"
+      ],
+      "config": {
+        "role": "sculptor",
+        "location": "outputs",
+        "path": "{mesh_file}",
+        "space": "{space}",
+        "into": "{folder}",
+        "give": "mesh"
+      }
+    }
+  ]
+}

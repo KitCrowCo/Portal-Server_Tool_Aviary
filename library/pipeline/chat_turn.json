@@ -225,7 +225,7 @@
    "type": "list",
    "items": "text",
    "default": [],
-   "hint": "Adapter files the answering model is started with. A stream gets its identity's own (Who it is); a machine without the file leaves it out.",
+   "hint": "Adapter files the answering model is loaded with. Empty: the model as it is loaded; \"none\": without any. A machine without the file leaves it out.",
    "internal": true
   },
   "draft": {

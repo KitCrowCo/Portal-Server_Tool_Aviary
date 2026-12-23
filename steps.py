@@ -3,6 +3,7 @@ None of them knows a machine, a model or a program: work on a provider goes thro
 import mimetypes, re, sys, json, math, time, base64, random, asyncio, fnmatch, hashlib, statistics
 from types import SimpleNamespace
 from . import plan as P, providers, text, poses
+from .expressions import value_of
 
 def _dig(d, path: str):
     for k in path.split("."): d = d.get(k) if isinstance(d, dict) else None
@@ -327,7 +328,7 @@ _SAFE = {"len": len, "str": str, "int": int, "float": float, "bool": bool, "min"
 async def expr(config: dict, inputs: dict, ctx) -> dict:
     """A value worked out from the inputs by one Python expression (an expression only, with a short list of plain builtins; the inputs are its names). config: {"expr", "give": name}.
     With "routes": {value as text: name} (and "else": name) it is how a plan branches: the value is given under the one name it picks, and the steps waiting on the other names are never reached."""
-    value = eval(config["expr"], {"__builtins__": _SAFE, **inputs})   # inputs as globals: a comprehension cannot see eval's locals before Python 3.12
+    value = value_of(config["expr"], inputs, _SAFE)
     if "routes" not in config: return {config.get("give", "value"): value}
     if not (name := config["routes"].get(str(value), config.get("else"))): raise ValueError(f"""no route for {value!r}: {sorted(config["routes"])}""")
     return {name: value}
@@ -418,6 +419,41 @@ async def file_uri(config: dict, inputs: dict, ctx) -> dict:
     fm, picked = ctx.director.aviary.space(P.render(config["space"], inputs), ctx.run.meta.get("owner", ""))[0], P.render(config["paths"], inputs) or []
     first = next((fm.resolve(x) for x in (picked if isinstance(picked, list) else [picked]) if x and fm.resolve(x).is_file()), None)
     return {config.get("give", "uri"): f"""data:{mimetypes.guess_type(first.name)[0] or "application/octet-stream"};base64,{base64.b64encode(first.read_bytes()).decode()}""" if first else None}
+
+async def file_uris(config: dict, inputs: dict, ctx) -> dict:
+    """Every picked file as a data URI list (for multi-reference images and multi-view 3D inputs); returns [] when none was picked. config: {"space", "paths": picked list (template), "limit": optional max count, "give"}."""
+    fm, picked = ctx.director.aviary.space(P.render(config["space"], inputs), ctx.run.meta.get("owner", ""))[0], P.render(config["paths"], inputs) or []
+    items = [x for x in (picked if isinstance(picked, list) else [picked]) if x]
+    limit = int(config.get("limit") or 0)
+    if limit > 0: items = items[:limit]
+    out = []
+    for x in items:
+        p = fm.resolve(x)
+        if p.is_file():
+            mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+            out.append(f"""data:{mime};base64,{base64.b64encode(p.read_bytes()).decode()}""")
+    return {config.get("give", "uris"): out}
+
+async def bound_info(config: dict, inputs: dict, ctx) -> dict:
+    """Inspects a role's placed binding (adapter, asset, provider, native_encode) without running a model, placing the role first if needed so downstream routing can adapt per backend (e.g. sd_cpp native encoding vs Flux2 external vault encoding)."""
+    role = config["role"]
+    bound = ctx.run.meta.setdefault("bound", {})
+    b = bound.get(role)
+    if b is None:
+        from . import roles as _R
+        av = ctx.director.aviary
+        need = (ctx.run.plan.get("roles") or {}).get(role) or {}
+        pin = (ctx.run.meta.get("pins") or {}).get(role)
+        profs = list(ctx.run.meta.get("profiles") or ["default"])
+        b = await _R.place(av.lib, role, need, _R.candidates(av.lib, role, profs), pin, ctx.run.meta.get("case"), str(ctx.run.meta.get("owner") or ""))
+        bound[role] = b
+    facts = b.get("asset_facts") if isinstance(b.get("asset_facts"), dict) else {}
+    adapter = str(b.get("adapter") or "")
+    native_encode = bool(facts.get("native_encode")) or adapter == "sd_cpp_image"
+    info = {"adapter": adapter, "asset": str(b.get("asset") or ""), "provider": str(b.get("provider") or ""), "native_encode": native_encode, "facts": facts}
+    give = config.get("give") or {"native_encode": "native_encode"}
+    if isinstance(give, str): return {give: info}
+    return {k: info.get(v) for k, v in give.items()}
 
 async def file_list(config: dict, inputs: dict, ctx) -> dict:
     """Paths of the files in a space, relative to it. config: {"space", "under": one folder, or "paths": picked files and folders (a folder stands for every file in it), "extensions": [".md", ...], "skip": [patterns], "give": name}. Hidden names and __pycache__ are left out."""
@@ -579,6 +615,6 @@ async def turns(config: dict, inputs: dict, ctx) -> dict:
             ctx.run.keep_live(f"{sid}:notes", notes)
     return {give["transcript"]: log, give["notes"]: notes, give["ended"]: "judge" if over() else "rounds"}
 
-TYPES = {**{f.__name__: f for f in poses.STEPS}, "turns": turns, "draw": draw, "json_read": json_read, "carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "blocks": blocks, "lib_get": lib_get, "lib_put": lib_put, "kept_encoding": kept, "lib_note": lib_note, "file_uri": file_uri}   # "agent" is agent_loop.agent, added by Aviary (it imports this file)
-for _f in (*poses.STEPS, capability, describe, fill, digest, shape, expr, regex, chunk, file_read, file_list, texts, blocks, lib_get, kept, file_uri, json_read, draw): _f.warm = True   # run in a warm run as in any other (director.py): they only read, or warm instead of working (capability)
+TYPES = {**{f.__name__: f for f in poses.STEPS}, "turns": turns, "draw": draw, "json_read": json_read, "carry": carry, "fetch": fetch, "capability": capability, "describe": describe, "fill": fill, "digest": digest, "shape": shape, "expr": expr, "regex": regex, "chunk": chunk, "pipeline": pipeline, "python": python, "file_read": file_read, "file_list": file_list, "file_write": file_write, "texts": texts, "blocks": blocks, "lib_get": lib_get, "lib_put": lib_put, "kept_encoding": kept, "lib_note": lib_note, "file_uri": file_uri, "file_uris": file_uris, "bound_info": bound_info}   # "agent" is agent_loop.agent, added by Aviary (it imports this file)
+for _f in (*poses.STEPS, capability, describe, fill, digest, shape, expr, regex, chunk, file_read, file_list, texts, blocks, lib_get, kept, file_uri, file_uris, bound_info, json_read, draw): _f.warm = True   # run in a warm run as in any other (director.py): they only read, or warm instead of working (capability)
 

@@ -1,533 +1,600 @@
 {
- "name": "Pose a character (pose picture + who)",
- "group": "images",
- "about": [
-  "prompt_text",
-  "pose",
-  "character"
- ],
- "objective": "A picture of a character in a pose from a picture or the 3D OpenPose editor bridge; uses the shared image_prepare_prompt sDAG sub-pipeline.",
- "roles": {
-  "encoder": {
-   "needs": [
-    "text_encode"
-   ],
-   "about": "the encoder model and machine - only placed when no kept encoding matches"
-  },
-  "painter": {
-   "needs": [
-    "image_generate"
-   ],
-   "about": "the image model and machine that paints"
-  },
-  "poser": {
-   "needs": [
-    "pose_read"
-   ],
-   "about": "the pose bridge the pose is read from - only when the pose comes from the editor"
-  }
- },
- "params": {
-  "saved": {
-   "label": "Kept prompt",
-   "pick": "image_prompt",
-   "default": "",
-   "hint": "One of Sunbird's kept prompts (Sunbird, Prompts)."
-  },
-  "pose_from": {
-   "label": "The pose comes from",
-   "pick_from": [
-    [
-     "picture",
-     "a picture (below)"
-    ],
-    [
-     "bridge",
-     "the pose editor (pose bridge)"
-    ]
-   ],
-   "default": "picture"
-  },
-  "bridge_pose": {
-   "label": "Pose in the editor",
-   "pick_assets": "pose",
-   "one": true,
-   "default": ""
-  },
-  "pose_width": {
-   "label": "Pose picture width (0: the pose's own)",
-   "type": "integer",
-   "default": 0
-  },
-  "pose_height": {
-   "label": "Pose picture height (0: the pose's own)",
-   "type": "integer",
-   "default": 0
-  },
-  "pose": {
-   "label": "The pose (a picture)",
-   "type": "items",
-   "space_from": "from_space",
-   "default": []
-  },
-  "character": {
-   "label": "Who (a picture of the character)",
-   "type": "items",
-   "space_from": "from_space",
-   "default": []
-  },
-  "pose_as": {
-   "label": "The pose picture is used as",
-   "pick_from": [
-    [
-     "start",
-     "the start of the painting"
-    ],
-    [
-     "reference",
-     "a second reference"
-    ],
-    [
-     "both",
-     "both: the start and a second reference"
-    ]
-   ],
-   "default": "start"
-  },
-  "pose_words": {
-   "label": "Words for the references",
-   "type": "long",
-   "default": "The same character as in the first reference picture, in exactly the pose of the figure in the second reference picture."
-  },
-  "prompt": {
-   "label": "Words added after the kept prompt",
-   "type": "long",
-   "default": "",
-   "hint": "Optional. With a kept prompt chosen, these are added after it (and it is encoded again, since the text is new). Without one, they are the whole prompt."
-  },
-  "strength": {
-   "label": "How far from the pose picture (0 to 1)",
-   "type": "number",
-   "default": 0.9
-  },
-  "steps": {
-   "label": "Steps",
-   "type": "integer",
-   "default": 4
-  },
-  "seed": {
-   "label": "Seed (-1: a new one each time)",
-   "type": "integer",
-   "default": -1
-  },
-  "from_space": {
-   "label": "Picked from",
-   "pick": "space",
-   "default": "media"
-  },
-  "space": {
-   "label": "Kept in",
-   "pick": "space",
-   "default": "media"
-  },
-  "folder": {
-   "label": "Folder there",
-   "default": "images"
-  },
-  "max_len": {
-   "label": "Prompt tokens kept",
-   "type": "integer",
-   "default": 512,
-   "hint": "Longer prompts are cut here at encoding."
-  },
-  "truncate": {
-   "label": "Cut a longer prompt",
-   "type": "boolean",
-   "default": true
-  },
-  "loras": {
-   "label": "LoRAs, each at its own strength",
-   "pick_assets": "image_lora",
-   "strengths": true,
-   "default": {},
-   "hint": "A strength beside each LoRA the machines offer (lora/flux2): empty or 0 leaves it out, 1 is full effect. At most three at once."
-  },
-  "guidance": {
-   "label": "Guidance",
-   "type": "number",
-   "default": 1.0
-  },
-  "shift": {
-   "label": "Shift (empty: the model's own)",
-   "type": "number",
-   "default": null
-  },
-  "offload": {
-   "label": "Memory saving",
-   "pick_from": [
-    [
-     "none",
-     "none (fastest, most memory)"
-    ],
-    [
-     "vae_cpu",
-     "decoder on the processor (about 1 GB less)"
-    ],
-    [
-     "sequential",
-     "block by block (slowest, least memory)"
-    ]
-   ],
-   "default": "none",
-   "hint": "What the painter keeps on the graphics side while it works."
-  },
-  "vae_tiling": {
-   "label": "Decode in tiles",
-   "type": "boolean",
-   "default": true
-  }
- },
- "steps": [
-  {
-   "id": "pose_prefix",
-   "type": "expr",
-   "needs": [
-    "pose_as",
-    "pose_words"
-   ],
-   "gives": [
-    "ref_prefix"
-   ],
-   "config": {
-    "expr": "'' if pose_as == 'start' else str(pose_words or '')",
-    "give": "ref_prefix"
-   }
-  },
-  {
-   "id": "prep",
-   "type": "sub",
-   "pipeline": "image_prepare_prompt",
-   "needs": [
-    "saved",
-    "prompt",
-    "ref_prefix",
-    "max_len",
-    "truncate"
-   ],
-   "gives": [
+  "name": "Pose a character (pose picture + who)",
+  "group": "images",
+  "about": [
     "prompt_text",
-    "embed",
-    "carried"
-   ],
-   "in": {
-    "saved": "saved",
-    "prompt": "prompt",
-    "prefix": "ref_prefix",
-    "max_len": "max_len",
-    "truncate": "truncate"
-   },
-   "out": {
-    "prompt_text": "prompt_text",
-    "embed": "embed",
-    "carried": "carried"
-   },
-   "roles": {
-    "encoder": "encoder",
-    "painter": "painter"
-   }
-  },
-  {
-   "id": "source",
-   "type": "expr",
-   "needs": [
-    "pose_from"
-   ],
-   "gives": [
-    "go_file",
-    "go_bridge"
-   ],
-   "config": {
-    "expr": "pose_from",
-    "routes": {
-     "picture": "go_file",
-     "bridge": "go_bridge"
-    }
-   }
-  },
-  {
-   "id": "which",
-   "type": "expr",
-   "needs": [
-    "go_bridge",
-    "bridge_pose"
-   ],
-   "gives": [
-    "pose_name"
-   ],
-   "config": {
-    "expr": "bridge_pose or 'active'",
-    "give": "pose_name"
-   }
-  },
-  {
-   "id": "bridge_read",
-   "type": "capability",
-   "needs": [
-    "pose_name"
-   ],
-   "gives": [
-    "pose_record"
-   ],
-   "config": {
-    "role": "poser",
-    "capability": "pose_read",
-    "model": false,
-    "body": {
-     "pose": "{pose_name}"
-    },
-    "give": {
-     "pose_record": "result"
-    }
-   }
-  },
-  {
-   "id": "draw_pose",
-   "type": "pose_draw",
-   "needs": [
-    "pose_record",
-    "pose_width",
-    "pose_height"
-   ],
-   "gives": [
-    "b64"
-   ],
-   "config": {
-    "pose": "{pose_record}",
-    "width": "{pose_width}",
-    "height": "{pose_height}",
-    "give": {
-     "b64": "b64"
-    }
-   }
-  },
-  {
-   "id": "list",
-   "type": "file_list",
-   "needs": [
-    "go_file",
     "pose",
-    "from_space"
-   ],
-   "gives": [
-    "files"
-   ],
-   "config": {
-    "space": "{from_space}",
-    "paths": "{pose}",
-    "extensions": [
-     ".png",
-     ".jpg",
-     ".jpeg",
-     ".webp"
-    ],
-    "give": "files"
-   }
-  },
-  {
-   "id": "first",
-   "type": "expr",
-   "needs": [
-    "files"
-   ],
-   "gives": [
-    "path"
-   ],
-   "config": {
-    "expr": "files[0]",
-    "give": "path"
-   }
-  },
-  {
-   "id": "read",
-   "type": "file_read",
-   "needs": [
-    "path",
-    "from_space"
-   ],
-   "gives": [
-    "b64"
-   ],
-   "config": {
-    "space": "{from_space}",
-    "path": "{path}",
-    "base64": true,
-    "give": "b64"
-   }
-  },
-  {
-   "id": "list_who",
-   "type": "file_list",
-   "needs": [
-    "character",
-    "from_space"
-   ],
-   "gives": [
-    "who_files"
-   ],
-   "config": {
-    "space": "{from_space}",
-    "paths": "{character}",
-    "extensions": [
-     ".png",
-     ".jpg",
-     ".jpeg",
-     ".webp"
-    ],
-    "give": "who_files"
-   }
-  },
-  {
-   "id": "first_who",
-   "type": "expr",
-   "needs": [
-    "who_files"
-   ],
-   "gives": [
-    "who_path"
-   ],
-   "config": {
-    "expr": "who_files[0]",
-    "give": "who_path"
-   }
-  },
-  {
-   "id": "read_who",
-   "type": "file_read",
-   "needs": [
-    "who_path",
-    "from_space"
-   ],
-   "gives": [
-    "who_b64"
-   ],
-   "config": {
-    "space": "{from_space}",
-    "path": "{who_path}",
-    "base64": true,
-    "give": "who_b64"
-   }
-  },
-  {
-   "id": "lora_list",
-   "type": "expr",
-   "needs": [
-    "loras"
-   ],
-   "gives": [
-    "lora_list"
-   ],
-   "config": {
-    "expr": "[{'path': n, 'scale': float(s)} for n, s in loras.items() if s and float(s)] if isinstance(loras, dict) else [{'path': n, 'scale': 1.0} for n in loras or []]",
-    "give": "lora_list"
-   }
-  },
-  {
-   "id": "start_img",
-   "type": "expr",
-   "needs": [
-    "b64",
-    "pose_as"
-   ],
-   "gives": [
-    "start_image"
-   ],
-   "config": {
-    "expr": "'' if pose_as == 'reference' else 'data:image/png;base64,' + b64",
-    "give": "start_image"
-   }
-  },
-  {
-   "id": "refs",
-   "type": "expr",
-   "needs": [
-    "b64",
-    "who_b64",
-    "pose_as"
-   ],
-   "gives": [
-    "references"
-   ],
-   "config": {
-    "expr": "['data:image/png;base64,' + who_b64] + (['data:image/png;base64,' + b64] if pose_as != 'start' else [])",
-    "give": "references"
-   }
-  },
-  {
-   "id": "paint",
-   "type": "capability",
-   "once": true,
-   "needs": [
-    "embed",
-    "prompt_text",
-    "strength",
-    "steps",
-    "seed",
-    "carried",
-    "lora_list",
-    "guidance",
-    "shift",
-    "offload",
-    "vae_tiling",
-    "start_image",
-    "references"
-   ],
-   "gives": [
-    "file_name"
-   ],
-   "config": {
-    "role": "painter",
-    "capability": "image_generate",
-    "detached": true,
-    "body": {
-     "prompt": "{prompt_text}",
-     "embed_job_id": "{embed}",
-     "image": "{start_image}",
-     "strength": "{strength}",
-     "width": 0,
-     "height": 0,
-     "steps": "{steps}",
-     "seed": "{seed}",
-     "guidance_scale": "{guidance}",
-     "loras": "{lora_list}",
-     "shift": "{shift}",
-     "offload_mode": "{offload}",
-     "vae_tiling": "{vae_tiling}",
-     "reference_images": "{references}"
+    "character"
+  ],
+  "objective": "A picture of a character in a pose from a picture or the 3D OpenPose editor bridge; uses the shared image_prepare_prompt sDAG sub-pipeline.",
+  "roles": {
+    "encoder": {
+      "needs": [
+        "text_encode"
+      ],
+      "about": "the encoder model and machine - only placed when no kept encoding matches"
     },
-    "give": {
-     "file_name": "result.file_name"
+    "painter": {
+      "needs": [
+        "image_generate"
+      ],
+      "about": "the image model and machine that paints"
+    },
+    "poser": {
+      "needs": [
+        "pose_read"
+      ],
+      "about": "the pose bridge the pose is read from - only when the pose comes from the editor"
     }
-   }
   },
-  {
-   "id": "bring",
-   "type": "fetch",
-   "needs": [
-    "file_name",
-    "space",
-    "folder"
-   ],
-   "gives": [
-    "made"
-   ],
-   "config": {
-    "role": "painter",
-    "location": "outputs",
-    "path": "{file_name}",
-    "space": "{space}",
-    "into": "{folder}",
-    "give": "made"
-   }
-  }
- ]
+  "params": {
+    "saved": {
+      "label": "Kept prompt",
+      "pick": "image_prompt",
+      "default": "",
+      "hint": "One of Sunbird's kept prompts (Sunbird, Prompts)."
+    },
+    "pose_from": {
+      "label": "The pose comes from",
+      "pick_from": [
+        [
+          "picture",
+          "a picture (below)"
+        ],
+        [
+          "bridge",
+          "the pose editor (pose bridge)"
+        ]
+      ],
+      "default": "picture"
+    },
+    "bridge_pose": {
+      "label": "Pose in the editor",
+      "pick_assets": "pose",
+      "one": true,
+      "default": ""
+    },
+    "pose_width": {
+      "label": "Pose picture width (0: the pose's own)",
+      "type": "integer",
+      "default": 0
+    },
+    "pose_height": {
+      "label": "Pose picture height (0: the pose's own)",
+      "type": "integer",
+      "default": 0
+    },
+    "pose": {
+      "label": "The pose (a picture)",
+      "type": "items",
+      "space_from": "from_space",
+      "default": []
+    },
+    "character": {
+      "label": "Who (a picture of the character)",
+      "type": "items",
+      "space_from": "from_space",
+      "default": []
+    },
+    "pose_as": {
+      "label": "The pose picture is used as",
+      "pick_from": [
+        [
+          "start",
+          "the start of the painting"
+        ],
+        [
+          "reference",
+          "a second reference"
+        ],
+        [
+          "both",
+          "both: the start and a second reference"
+        ]
+      ],
+      "default": "start"
+    },
+    "pose_words": {
+      "label": "Words for the references",
+      "type": "long",
+      "default": "The same character as in the first reference picture, in exactly the pose of the figure in the second reference picture."
+    },
+    "prompt": {
+      "label": "Words added after the kept prompt",
+      "type": "long",
+      "default": "",
+      "hint": "Optional. With a kept prompt chosen, these are added after it (and it is encoded again, since the text is new). Without one, they are the whole prompt."
+    },
+    "strength": {
+      "label": "How far from the pose picture (0 to 1)",
+      "type": "number",
+      "default": 0.9
+    },
+    "steps": {
+      "label": "Steps (0: Auto)",
+      "type": "integer",
+      "default": 0
+    },
+    "seed": {
+      "label": "Seed (-1: a new one each time)",
+      "type": "integer",
+      "default": -1
+    },
+    "from_space": {
+      "label": "Picked from",
+      "pick": "space",
+      "default": "media"
+    },
+    "space": {
+      "label": "Kept in",
+      "pick": "space",
+      "default": "media"
+    },
+    "folder": {
+      "label": "Folder there",
+      "default": "images"
+    },
+    "max_len": {
+      "label": "Prompt tokens kept",
+      "type": "integer",
+      "default": 2048
+    },
+    "truncate": {
+      "label": "Cut a longer prompt",
+      "type": "boolean",
+      "default": false
+    },
+    "loras": {
+      "label": "LoRAs, each at its own strength",
+      "pick_assets": "image_lora",
+      "strengths": true,
+      "default": {},
+      "hint": "A strength beside each LoRA the machines offer (lora/flux2): empty or 0 leaves it out, 1 is full effect. At most three at once."
+    },
+    "guidance": {
+      "label": "Guidance / CFG (empty: Auto)",
+      "type": "number",
+      "default": null
+    },
+    "shift": {
+      "label": "Shift (empty: the model's own)",
+      "type": "number",
+      "default": null
+    },
+    "offload": {
+      "label": "Memory saving",
+      "pick_from": [
+        [
+          "",
+          "Auto (node default)"
+        ],
+        [
+          "clip_cpu",
+          "text encoder on CPU (recommended for 32 GB APU)"
+        ],
+        [
+          "none",
+          "none (fastest, most memory)"
+        ],
+        [
+          "vae_cpu",
+          "decoder on CPU"
+        ],
+        [
+          "sequential",
+          "offload to CPU (lowest GPU RAM)"
+        ]
+      ],
+      "default": ""
+    },
+    "vae_tiling": {
+      "label": "Decode in tiles",
+      "type": "boolean",
+      "default": true
+    },
+    "negative_prompt": {
+      "label": "What to avoid (negative prompt)",
+      "type": "long",
+      "default": ""
+    },
+    "rgba": {
+      "label": "Transparent background (RGBA PNG)",
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "steps": [
+    {
+      "id": "pose_prefix",
+      "type": "expr",
+      "needs": [
+        "pose_as",
+        "pose_words"
+      ],
+      "gives": [
+        "ref_prefix"
+      ],
+      "config": {
+        "expr": "'' if pose_as == 'start' else str(pose_words or '')",
+        "give": "ref_prefix"
+      }
+    },
+    {
+      "id": "prep",
+      "type": "sub",
+      "pipeline": "image_prepare_prompt",
+      "needs": [
+        "saved",
+        "prompt",
+        "ref_prefix",
+        "max_len",
+        "truncate"
+      ],
+      "gives": [
+        "prompt_text",
+        "embed",
+        "carried",
+        "native_encode"
+      ],
+      "in": {
+        "saved": "saved",
+        "prompt": "prompt",
+        "prefix": "ref_prefix",
+        "max_len": "max_len",
+        "truncate": "truncate"
+      },
+      "out": {
+        "prompt_text": "prompt_text",
+        "embed": "embed",
+        "carried": "carried",
+        "native_encode": "native_encode"
+      },
+      "roles": {
+        "encoder": "encoder",
+        "painter": "painter"
+      }
+    },
+    {
+      "id": "source",
+      "type": "expr",
+      "needs": [
+        "pose_from"
+      ],
+      "gives": [
+        "go_file",
+        "go_bridge"
+      ],
+      "config": {
+        "expr": "pose_from",
+        "routes": {
+          "picture": "go_file",
+          "bridge": "go_bridge"
+        }
+      }
+    },
+    {
+      "id": "which",
+      "type": "expr",
+      "needs": [
+        "go_bridge",
+        "bridge_pose"
+      ],
+      "gives": [
+        "pose_name"
+      ],
+      "config": {
+        "expr": "bridge_pose or 'active'",
+        "give": "pose_name"
+      }
+    },
+    {
+      "id": "bridge_read",
+      "type": "capability",
+      "needs": [
+        "pose_name"
+      ],
+      "gives": [
+        "pose_record"
+      ],
+      "config": {
+        "role": "poser",
+        "capability": "pose_read",
+        "model": false,
+        "body": {
+          "pose": "{pose_name}"
+        },
+        "give": {
+          "pose_record": "result"
+        }
+      }
+    },
+    {
+      "id": "draw_pose",
+      "type": "pose_draw",
+      "needs": [
+        "pose_record",
+        "pose_width",
+        "pose_height"
+      ],
+      "gives": [
+        "b64"
+      ],
+      "config": {
+        "pose": "{pose_record}",
+        "width": "{pose_width}",
+        "height": "{pose_height}",
+        "give": {
+          "b64": "b64"
+        }
+      }
+    },
+    {
+      "id": "list",
+      "type": "file_list",
+      "needs": [
+        "go_file",
+        "pose",
+        "from_space"
+      ],
+      "gives": [
+        "files"
+      ],
+      "config": {
+        "space": "{from_space}",
+        "paths": "{pose}",
+        "extensions": [
+          ".png",
+          ".jpg",
+          ".jpeg",
+          ".webp"
+        ],
+        "give": "files"
+      }
+    },
+    {
+      "id": "first",
+      "type": "expr",
+      "needs": [
+        "files"
+      ],
+      "gives": [
+        "path"
+      ],
+      "config": {
+        "expr": "files[0]",
+        "give": "path"
+      }
+    },
+    {
+      "id": "read",
+      "type": "file_read",
+      "needs": [
+        "path",
+        "from_space"
+      ],
+      "gives": [
+        "b64"
+      ],
+      "config": {
+        "space": "{from_space}",
+        "path": "{path}",
+        "base64": true,
+        "give": "b64"
+      }
+    },
+    {
+      "id": "list_who",
+      "type": "file_list",
+      "needs": [
+        "character",
+        "from_space"
+      ],
+      "gives": [
+        "who_files"
+      ],
+      "config": {
+        "space": "{from_space}",
+        "paths": "{character}",
+        "extensions": [
+          ".png",
+          ".jpg",
+          ".jpeg",
+          ".webp"
+        ],
+        "give": "who_files"
+      }
+    },
+    {
+      "id": "first_who",
+      "type": "expr",
+      "needs": [
+        "who_files"
+      ],
+      "gives": [
+        "who_path"
+      ],
+      "config": {
+        "expr": "who_files[0]",
+        "give": "who_path"
+      }
+    },
+    {
+      "id": "read_who",
+      "type": "file_read",
+      "needs": [
+        "who_path",
+        "from_space"
+      ],
+      "gives": [
+        "who_b64"
+      ],
+      "config": {
+        "space": "{from_space}",
+        "path": "{who_path}",
+        "base64": true,
+        "give": "who_b64"
+      }
+    },
+    {
+      "id": "lora_list",
+      "type": "expr",
+      "needs": [
+        "loras"
+      ],
+      "gives": [
+        "lora_list"
+      ],
+      "config": {
+        "expr": "[{'path': n, 'scale': float(s)} for n, s in loras.items() if s and float(s)] if isinstance(loras, dict) else [{'path': n, 'scale': 1.0} for n in loras or []]",
+        "give": "lora_list"
+      }
+    },
+    {
+      "id": "start_img",
+      "type": "expr",
+      "needs": [
+        "b64",
+        "pose_as"
+      ],
+      "gives": [
+        "start_image"
+      ],
+      "config": {
+        "expr": "'' if pose_as == 'reference' else 'data:image/png;base64,' + b64",
+        "give": "start_image"
+      }
+    },
+    {
+      "id": "refs",
+      "type": "expr",
+      "needs": [
+        "b64",
+        "who_b64",
+        "pose_as"
+      ],
+      "gives": [
+        "references"
+      ],
+      "config": {
+        "expr": "['data:image/png;base64,' + who_b64] + (['data:image/png;base64,' + b64] if pose_as != 'start' else [])",
+        "give": "references"
+      }
+    },
+    {
+      "id": "steps_v",
+      "type": "expr",
+      "needs": [
+        "steps",
+        "native_encode"
+      ],
+      "gives": [
+        "steps_send"
+      ],
+      "config": {
+        "expr": "int(steps) if steps and int(steps) > 0 else (None if native_encode else 4)",
+        "give": "steps_send"
+      }
+    },
+    {
+      "id": "cfg_v",
+      "type": "expr",
+      "needs": [
+        "guidance",
+        "native_encode"
+      ],
+      "gives": [
+        "cfg_send"
+      ],
+      "config": {
+        "expr": "float(guidance) if guidance is not None else (None if native_encode else 1.0)",
+        "give": "cfg_send"
+      }
+    },
+    {
+      "id": "off_v",
+      "type": "expr",
+      "needs": [
+        "offload",
+        "native_encode"
+      ],
+      "gives": [
+        "offload_send"
+      ],
+      "config": {
+        "expr": "(offload or None) if native_encode else (offload if offload in ('none', 'vae_cpu', 'sequential') else 'none')",
+        "give": "offload_send"
+      }
+    },
+    {
+      "id": "paint",
+      "type": "capability",
+      "once": true,
+      "needs": [
+        "embed",
+        "prompt_text",
+        "negative_prompt",
+        "rgba",
+        "strength",
+        "steps_send",
+        "seed",
+        "carried",
+        "lora_list",
+        "cfg_send",
+        "shift",
+        "offload_send",
+        "vae_tiling",
+        "start_image",
+        "references"
+      ],
+      "gives": [
+        "file_name"
+      ],
+      "config": {
+        "role": "painter",
+        "capability": "image_generate",
+        "detached": true,
+        "body": {
+          "prompt": "{prompt_text}",
+          "embed_job_id": "{embed}",
+          "image": "{start_image}",
+          "strength": "{strength}",
+          "width": 0,
+          "height": 0,
+          "steps": "{steps_send}",
+          "seed": "{seed}",
+          "guidance_scale": "{cfg_send}",
+          "loras": "{lora_list}",
+          "shift": "{shift}",
+          "offload_mode": "{offload_send}",
+          "vae_tiling": "{vae_tiling}",
+          "reference_images": "{references}",
+          "negative_prompt": "{negative_prompt}",
+          "rgba": "{rgba}"
+        },
+        "give": {
+          "file_name": "result.file_name"
+        }
+      }
+    },
+    {
+      "id": "bring",
+      "type": "fetch",
+      "needs": [
+        "file_name",
+        "space",
+        "folder"
+      ],
+      "gives": [
+        "made"
+      ],
+      "config": {
+        "role": "painter",
+        "location": "outputs",
+        "path": "{file_name}",
+        "space": "{space}",
+        "into": "{folder}",
+        "give": "made"
+      }
+    }
+  ]
 }
